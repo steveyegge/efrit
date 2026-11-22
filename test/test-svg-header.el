@@ -226,3 +226,132 @@ own header; a function that errors or returns nil is skipped."
         (should (equal " G 3 unread second" (substring-no-properties (efrit-agent-svg-header))))))))
 
 
+
+(ert-deftest test-svg-header-settings-pills-are-click-targets ()
+  "The model, the approval level and the folder glyph are buttons in the
+header: the build records each one's x extent, a click's x maps back to
+it, the targets survive a cache hit, and a change of level rebuilds
+\(the level is in the model alist).  The mode-line segment names the
+same three."
+  (require 'efrit-agent-settings)
+  (test-svg--in-agent-buffer
+    (let ((efrit-default-model "m-default")
+          (efrit-approval-default 'verify)
+          (efrit-current-session-id nil))
+      (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
+      (efrit-session-set-model "m-own")
+      (let* ((model (efrit-agent-svg--model))
+             (svg (efrit-agent-svg--build model))
+             (targets efrit-agent-settings--header-targets))
+        (should (equal "m-own" (alist-get :model model)))
+        (should (equal "verify" (alist-get :approval model)))
+        ;; row 0: model, approval (boxes); row 1: directory, mode,
+        ;; target (boxes) and session (plain); the usage is absent
+        ;; (no request yet) and so is its target
+        (should (equal '(session target mode directory approval model) (mapcar #'cdr targets)))
+        ;; every extent is non-empty; the row is recorded with it
+        ;; (the folder button on row 1 spans the directory name, so its x
+        ;; overlaps row 0's buttons: the lookup needs the y, as a click has)
+        (pcase-dolist (`((,x0 ,x1 . ,row) . ,what) targets)
+          (should (< x0 x1))
+          (should (= row (if (memq what '(model approval usage)) 0 1)))
+          (should (eq what (efrit-agent-settings-header-target-at (1+ x0) nil (if (= row 0) 5 35) 40))))
+        (should-not (efrit-agent-settings-header-target-at 0))
+        ;; the folder button spans the glyph AND the directory name,
+        ;; so it is wider than the glyph alone
+        (pcase-let ((`((,x0 ,x1 . ,_) . ,_) (rassq 'directory targets)))
+          (should (> (- x1 x0) (* 3 (string-pixel-width efrit-agent-settings-folder-glyph)))))
+        ;; the rows carry the texts
+        (let ((texts (mapconcat (lambda (n) (format "%S" n)) (dom-by-tag svg 'text) " ")))
+          (should (string-match-p "m-own" texts))
+          (should (string-match-p "verify" texts))
+          ;; `svg--encode-text' writes non-ASCII as a character reference
+          (should (string-match-p (regexp-quote (svg--encode-text efrit-agent-settings-folder-glyph)) texts))))
+      ;; the cache keeps the targets with the string
+      (when (and (display-graphic-p) (image-type-available-p 'svg))
+        (let ((efrit-agent-header-style 'graphical))
+          (efrit-agent-svg-header)
+          (let ((targets efrit-agent-settings--header-targets))
+            (setq efrit-agent-settings--header-targets nil)
+            (efrit-agent-svg-header)
+            (should (equal targets efrit-agent-settings--header-targets)))))
+      ;; a new level is a new model alist, so a new image
+      (let ((before (efrit-agent-svg--model)))
+        (efrit-approval-set 'auto)
+        (should-not (equal before (efrit-agent-svg--model)))
+        (should (equal "auto" (alist-get :approval (efrit-agent-svg--model)))))
+      ;; the mode-line segment: [level ▾] [model ▾] [folder ▾], each boxed with a mouse map
+      (let ((segment (efrit-agent-settings-mode-line))
+            (c efrit-agent-settings-chevron))
+        (should (equal (format "  auto %s   m-own %s   %s %s   ⧉ %s " c c efrit-agent-settings-folder-glyph c c)
+                       (substring-no-properties segment)))
+        (should (get-text-property 1 'local-map segment))
+        (should (string-match-p "approval level" (get-text-property 1 'help-echo segment)))
+        (should (memq 'efrit-agent-settings-button (ensure-list (get-text-property 1 'face segment))))))))
+
+(ert-deftest test-svg-header-pills-scale-clicks-and-make-a-session ()
+  "A click's x is in screen pixels of the image as shown; the targets are
+in canvas units (0.23.2: the buttons are boxes with chevrons).  The lookup scales by the rendered width, so a header
+drawn 900 wide and shown 1800 wide (HiDPI, a resize) still finds the
+pill (2026-11-21: a click on `verify' opened the model menu).  The
+lozenges are drawn before the row's text; a button used before the
+first message creates the agent's session instead of refusing."
+  (require 'efrit-agent-settings)
+  (test-svg--in-agent-buffer
+    (let ((efrit-approval-default 'verify) (efrit-current-session-id nil))
+      (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
+      (let* ((svg (efrit-agent-svg--build (efrit-agent-svg--model)))
+             (canvas efrit-agent-settings--header-width)
+             (approval (car (rassq 'approval efrit-agent-settings--header-targets)))
+             (model (car (rassq 'model efrit-agent-settings--header-targets)))
+             (directory (car (rassq 'directory efrit-agent-settings--header-targets)))
+             (mid (lambda (ext) (/ (+ (car ext) (cadr ext)) 2.0))))
+        (should (numberp canvas))
+        ;; canvas units: each pill's middle is itself
+        (should (eq 'approval (efrit-agent-settings-header-target-at (funcall mid approval))))
+        (should (eq 'model (efrit-agent-settings-header-target-at (funcall mid model))))
+        ;; shown at twice the width: a screen x of 2*mid still lands on it
+        (should (eq 'approval (efrit-agent-settings-header-target-at (* 2 (funcall mid approval)) (* 2 canvas))))
+        (should (eq 'model (efrit-agent-settings-header-target-at (* 2 (funcall mid model)) (* 2 canvas))))
+        ;; without scaling, that screen x would miss or hit the wrong pill
+        (should-not (eq 'approval (efrit-agent-settings-header-target-at (* 2 (funcall mid approval)))))
+        ;; the row: the model button is on row 0, the folder button on
+        ;; row 1.  With a y the lookup honours it: the model's x on the
+        ;; bottom row is not the model (2026-11-21: the directory name
+        ;; opened the model menu), the folder's x on the top row is not
+        ;; the folder.  A 40 px tall image: y 5 is row 0, y 35 row 1.
+        (should (eq 'model (efrit-agent-settings-header-target-at (funcall mid model) canvas 5 40)))
+        (should-not (efrit-agent-settings-header-target-at (funcall mid model) canvas 35 40))
+        (should (eq 'directory (efrit-agent-settings-header-target-at (funcall mid directory) canvas 35 40)))
+        (should-not (eq 'directory (efrit-agent-settings-header-target-at (funcall mid directory) canvas 5 40)))
+        ;; each button is a rounded box drawn before its row's text and a
+        ;; chevron (a polygon) drawn after it
+        (let* ((kids (dom-children svg))
+               (boxes (cl-remove-if-not (lambda (n) (and (consp n) (eq (dom-tag n) 'rect) (dom-attr n 'rx)
+                                                         (dom-attr n 'stroke)))
+                                        kids))
+               (chevrons (cl-remove-if-not (lambda (n) (and (consp n) (eq (dom-tag n) 'polygon))) kids))
+               (first-box (cl-position (car boxes) kids))
+               (first-row (cl-position-if (lambda (n) (and (consp n) (eq (dom-tag n) 'text)
+                                                           (not (equal (car (dom-children n)) efrit-agent-header-icon-text))))
+                                          kids))
+               (last-chevron (cl-position (car (last chevrons)) kids)))
+          ;; five boxed buttons: model, approval, folder, mode, target;
+          ;; the session id is a plain click target without a box
+          (should (= 5 (length boxes)))
+          (should (= 5 (length chevrons)))
+          (should (< first-box first-row last-chevron))
+          (should (rassq 'session efrit-agent-settings--header-targets))
+          ;; every chevron sits inside its button's recorded extent
+          (dolist (c chevrons)
+            ;; points "X Y, X Y, X Y": the first number is the left corner
+            (let ((x (string-to-number (dom-attr c 'points))))
+              (should (efrit-agent-settings-header-target-at (1+ x))))))))
+    ;; a fresh agent buffer: the button makes the session, then sets on it
+    (with-temp-buffer
+      (efrit-agent-mode)
+      (should-not efrit-agent--repl-session)
+      (let ((efrit-current-session-id nil) (efrit-approval-default 'verify))
+        (efrit-agent-settings--in-buffer nil (lambda () (efrit-approval-set 'auto)))
+        (should efrit-agent--repl-session)
+        (should (eq 'auto (efrit-approval-level efrit-agent--repl-session)))))))

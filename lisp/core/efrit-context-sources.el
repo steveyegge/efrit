@@ -137,6 +137,11 @@ recent buffer in `buffer-list' that is not efrit's and not hidden."
     (concat
      (format "Buffer: %s" (buffer-name))
      (when file (format "\nFile: %s" (abbreviate-file-name file)))
+     ;; the model reads "Project root" a few lines down and takes the
+     ;; file to be in it; say when it is not, since writes there need
+     ;; a grant and grants are saved against the root
+     (when (and file (efrit-context-target-outside-root-p buf))
+       "\nNote: this file is OUTSIDE the project root below; the agent's tools, grants and shell run in the root, not here")
      (format "\nMode: %s" major-mode)
      (let ((flags (delq nil (list (and (buffer-modified-p) "modified")
                                   (and buffer-read-only "read-only")
@@ -426,16 +431,35 @@ found by the agent itself).  Nothing to do when no agent is on screen."
 (add-hook 'post-command-hook #'efrit-context--schedule-refresh)
 (declare-function efrit-agent-buffers "efrit-agent-core")
 
+(defun efrit-context-target-outside-root-p (&optional target root)
+  "Non-nil when TARGET (the target buffer) visits a file outside ROOT.
+ROOT defaults to the agent's project root (`efrit-tool--get-project-root',
+bound to the session's root while a turn runs).  The two are shown
+side by side and are easy to confuse: the root is where tools run and
+grants are saved, the target is what \"this file\" means.  A target
+outside the root is the shape of the 2026-10-16 incident (an agent
+rooted in a Drive folder editing ~/.tmux.conf) and tzz asked for the
+relation to be visible (2026-11-21).  A buffer without a file is
+never outside."
+  (when-let* ((buf (or target (efrit-context-target-buffer)))
+              (file (and (buffer-live-p buf) (buffer-local-value 'buffer-file-name buf)))
+              (root (or root (and (fboundp 'efrit-tool--get-project-root)
+                                  (ignore-errors (efrit-tool--get-project-root))))))
+    (not (file-in-directory-p file root))))
+
 (defun efrit-context-describe (&optional target)
   "A short label of what the next turn's context will carry, or nil.
 For example \"⧉ foo.el:120\", \"⧉ foo.el:120, 3 lines\", or
-\"⧉ foo.el (dismissed)\"."
+\"⧉ foo.el (dismissed)\".  A target outside the agent's root says so:
+\"⧉ foo.el:120 (outside the agent's directory)\"
+\(`efrit-context-target-outside-root-p')."
   (when-let* ((buf (or target (efrit-context-target-buffer))))
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (let* ((name (if buffer-file-name (file-name-nondirectory buffer-file-name) (buffer-name)))
                (pins (length (efrit-context-pins)))
                (pin-note (if (> pins 0) (format " +%d pin%s" pins (if (= pins 1) "" "s")) ""))
+               (outside (if (efrit-context-target-outside-root-p buf) " (outside the agent's directory)" ""))
                (base (cond
                       ((efrit-context-dismissed-p buf) (format "⧉ %s (dismissed)" name))
                       ((not (cl-intersection efrit-context--file-bound-sources efrit-context-sources)) nil)
@@ -443,7 +467,7 @@ For example \"⧉ foo.el:120\", \"⧉ foo.el:120, 3 lines\", or
                        (format "⧉ %s:%d, %d lines" name (line-number-at-pos (region-beginning))
                                (count-lines (region-beginning) (region-end))))
                       (t (format "⧉ %s:%d" name (line-number-at-pos))))))
-          (cond (base (concat base pin-note))
+          (cond (base (concat base outside pin-note))
                 ((> pins 0) (concat "⧉" pin-note))))))))
 
 ;;; Pinned context: references sent with every turn until cleared

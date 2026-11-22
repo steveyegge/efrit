@@ -17,9 +17,12 @@
 ;;    replied with another request_user_input, same options, no text:
 ;;    the user's question was never answered and the menu came back
 ;;    as if nothing had been typed.  `efrit-questions-answer-first-p'
-;;    spots that shape (the user's last message asks something, the
-;;    response is a bare request_user_input) and the loop refuses the
-;;    tool call with an instruction to answer in text first.
+;;    spots that shape (the user's last message replied to a
+;;    request_user_input and asks something, the response is a bare
+;;    request_user_input) and the loop refuses the tool call with an
+;;    instruction to answer in text first.  A question the user
+;;    OPENED with does not arm it (2026-11-21: "yolo mode?" had the
+;;    model's own first question refused twice; nobody was asked).
 ;;
 ;; 2. The model wrote its choices as prose in a final message ("Three
 ;;    options: 1. ... 2. ... 3. ...  Which one?") and ended the turn
@@ -89,6 +92,32 @@ of the response that will be accepted."
           efrit-questions-answer-first-message
           (string-trim (or (efrit-questions--last-user-text messages) ""))))
 
+(defun efrit-questions--user-text-answers-a-question-p (messages)
+  "Non-nil when the last user text in MESSAGES came after a request_user_input.
+The guard is about a user who replied to the model's question with a
+question of their own.  A user whose opening prompt happens to end in
+a question mark (\"yolo mode?\", 2026-11-21) was not asked anything:
+the model may ask back after its tool rounds, and refusing that twice
+left the turn with no question and no answer."
+  (let ((asked nil) (answers nil))
+    (cl-loop for m across (vconcat messages)
+             for role = (efrit-questions--get m "role")
+             for content = (efrit-questions--get m "content")
+             do (cond
+                 ((equal role "assistant")
+                  (when (cl-some (lambda (b) (and (equal (efrit-questions--get b "type") "tool_use")
+                                                  (equal (efrit-questions--get b "name") "request_user_input")))
+                                 (append (if (stringp content) nil content) nil))
+                    (setq asked t)))
+                 ((equal role "user")
+                  (when (or (stringp content)
+                            (cl-some (lambda (b) (equal (efrit-questions--get b "type") "text"))
+                                     (append content nil)))
+                    ;; the user's text: it answers a question only if one was asked before it
+                    (setq answers asked
+                          asked nil)))))
+    answers))
+
 (defun efrit-questions--already-refused-p (messages)
   "Non-nil when a refusal was already returned since the user's last text.
 The refusal is a tool_result; the user message that carries it holds
@@ -116,11 +145,12 @@ long as the model re-asked: 19 rows on 2026-10-21."
 (defun efrit-questions-answer-first-p (messages content)
   "Non-nil when CONTENT asks the user again without answering what they asked.
 MESSAGES is the conversation so far; CONTENT the new response.  True
-when the user's last message asks a question and CONTENT is a
-`request_user_input' with no text before it.  Refused at most once
-per user message: if the model re-asks after the refusal, the
-question goes through (its prompt may hold the answer) rather than
-loop."
+when the user's last message replied to a `request_user_input' with a
+question of their own and CONTENT is another `request_user_input'
+with no text before it.  A question the user opened with is not a
+reply: the model may ask back.  Refused at most once per user
+message: if the model re-asks after the refusal, the question goes
+through (its prompt may hold the answer) rather than loop."
   (let ((uses (cl-loop for item across content
                        for use = (efrit-content-item-as-tool-use item)
                        when use collect use)))
@@ -128,6 +158,7 @@ loop."
          (cl-every (lambda (u) (equal (nth 1 u) "request_user_input")) uses)
          (string-empty-p (efrit-questions--content-text content))
          (efrit-questions-user-asked-p (efrit-questions--last-user-text messages))
+         (efrit-questions--user-text-answers-a-question-p messages)
          (not (efrit-questions--already-refused-p messages)))))
 
 ;;;; Choices written as prose

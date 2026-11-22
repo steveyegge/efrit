@@ -47,9 +47,15 @@ listed; add them here when the endpoint has that enabled."
 
 (defvar efrit-default-model)
 
+(declare-function efrit-session-model "efrit-approval" (&optional session))
+
 (defun efrit-usage-window (&optional model)
-  "The context window of MODEL (default `efrit-default-model'), in tokens."
-  (let ((model (or model (bound-and-true-p efrit-default-model) "")))
+  "The context window of MODEL, in tokens.
+MODEL defaults to the session's model where one is in force
+\(`efrit-session-model'), else `efrit-default-model'."
+  (let ((model (or model
+                   (and (fboundp 'efrit-session-model) (efrit-session-model))
+                   (bound-and-true-p efrit-default-model) "")))
     (or (cdr (seq-find (lambda (cell) (string-match-p (car cell) model))
                        efrit-usage-context-windows))
         efrit-usage-context-window)))

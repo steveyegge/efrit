@@ -62,9 +62,28 @@ A structured, real-time view of agentic sessions with:
 - Code blocks in answers are things: `C-c C-b` copies the block at
   point raw (off a block, pick one by completion), `C-c C-j` inserts
   it at point in the other window without leaving the agent buffer.
-- Presets bundle settings (model, reviewer, default grants, verbosity,
-  rows): `/preset fast`, `/preset careful`, menu `P`; add your own to
-  `efrit-presets`.
+- Four approval levels say how much an agent may do unasked: `manual`
+  (ask about everything), `verify` (edits free, the reviewer vouches for
+  the rest), `auto` (everything in the project free, reviewed), `YOLO`
+  (no prompts, no review).  Per agent buffer, kept across resume.  Click
+  the level in the header or the mode line, `/preset auto`, menu `P`;
+  the dialog explains each level and has the decision-model advisor as
+  a checkbox.  `efrit-approval-default` is the level of a new agent.
+- The model is per agent too: click it in the header or the mode line,
+  `/model NAME`, `/model default`; `efrit-default-model` stays the
+  default.  A long list is grouped by family (`claude ▸`, `gpt ▸`), the
+  gateway's bare aliases (`smart`, `fast`) in their own section, the
+  models you chose last on top.
+- Two places, two buttons: `📁 ~/src/foo` is the agent's directory,
+  where its tools, shell and grants run (`/cd`, or the button: change
+  it, open it in Dired, or move to the target file's project); `⧉
+  foo.el:120` is the buffer you work in, what "this file" and "here"
+  mean to the model (the button: go to it, show another buffer there,
+  dismiss its context).  When the target file is outside the agent's
+  directory the ⧉ turns to the warning face, the label says so, and the
+  model is told.  `smart ▾` sets how tool results unfold in this agent;
+  the session id has a small menu (copy, rename, dashboard); the usage
+  readout reports on click.  The key hint opens the agent's menu.
 - Optional desktop notification when a slow turn ends while you are in
   another buffer (`efrit-notify-enabled`; through `alert` when
   installed, else `notifications-notify`, else the echo area).

@@ -18,8 +18,19 @@
            items)))
 
 (defun test-questions--messages (&rest turns)
-  "API messages from TURNS: (ROLE . TEXT)."
-  (vconcat (mapcar (lambda (t) `((role . ,(car t)) (content . ,(cdr t)))) turns)))
+  "API messages from TURNS: (ROLE . TEXT), or (ROLE . ask) for an
+assistant request_user_input, (ROLE . tool) for an assistant read_file."
+  (vconcat (mapcar (lambda (t)
+                     `((role . ,(car t))
+                       (content . ,(pcase (cdr t)
+                                     ('ask (vector '((type . "tool_use") (id . "q1") (name . "request_user_input") (input . nil))))
+                                     ('tool (vector '((type . "tool_use") (id . "r1") (name . "read_file") (input . nil))))
+                                     (text text)))))
+                   turns)))
+
+(defconst test-questions--tool-results
+  (vector `((role . "user") (content . ,(vector '((type . "tool_result") (tool_use_id . "r1") (content . "x"))))))
+  "A user message of tool results only.")
 
 (ert-deftest test-questions-user-asked-p ()
   (should (efrit-questions-user-asked-p "which of the two is missing those features?"))
@@ -30,11 +41,12 @@
   (should-not (efrit-questions-user-asked-p "")))
 
 (ert-deftest test-questions-answer-first-refuses-a-bare-re-ask ()
-  "A bare request_user_input after the user asked something is refused;
-one with text before it, or after a plain answer, is not."
-  (let ((asked (test-questions--messages '("user" . "drop wgrep") '("assistant" . "ok")
+  "A bare request_user_input after the user replied to a question with a
+question is refused; one with text before it, or after a plain answer,
+is not."
+  (let ((asked (test-questions--messages '("user" . "drop wgrep") '("assistant" . ask)
                                          '("user" . "which of the two is missing those features?")))
-        (answered (test-questions--messages '("user" . "drop wgrep") '("assistant" . "ok")
+        (answered (test-questions--messages '("user" . "drop wgrep") '("assistant" . ask)
                                             '("user" . "Keep wgrep as is"))))
     (should (efrit-questions-answer-first-p asked (test-questions--content '("request_user_input"))))
     (should-not (efrit-questions-answer-first-p
@@ -44,20 +56,43 @@ one with text before it, or after a plain answer, is not."
     (should-not (efrit-questions-answer-first-p asked (test-questions--content '("read_file"))))
     ;; a tool-result-only user message is not the user's text: the
     ;; question before it still stands
-    (let ((tool-results (vconcat (list `((role . "user")
-                                         (content . ,(vector `((type . "tool_result") (content . "x")))))))))
-      (should (efrit-questions-answer-first-p
-               (vconcat asked tool-results) (test-questions--content '("request_user_input")))))
+    (should (efrit-questions-answer-first-p
+             (vconcat asked (test-questions--messages '("assistant" . tool)) test-questions--tool-results)
+             (test-questions--content '("request_user_input"))))
     ;; but only one refusal per user message: after it the re-ask goes through
     (let ((refused (vconcat (list `((role . "user")
                                     (content . ,(vector `((type . "tool_result")
                                                           (content . ,efrit-questions-answer-first-message)))))))))
       (should-not (efrit-questions-answer-first-p
-                   (vconcat asked refused) (test-questions--content '("request_user_input"))))
-      ;; a new user text resets the bound
+                   (vconcat asked (test-questions--messages '("assistant" . ask)) refused)
+                   (test-questions--content '("request_user_input"))))
+      ;; a new user text after another question resets the bound
       (should (efrit-questions-answer-first-p
-               (vconcat asked refused (test-questions--messages '("user" . "why two?")))
+               (vconcat asked (test-questions--messages '("assistant" . ask)) refused
+                        (test-questions--messages '("assistant" . ask) '("user" . "why two?")))
                (test-questions--content '("request_user_input")))))))
+
+(ert-deftest test-questions-answer-first-lets-the-model-ask-about-an-opening-question ()
+  "The user's opening prompt ends in a question mark; the model runs
+tools and then asks back.  Nobody asked the user anything, so this is
+the model's first question, not a re-ask: it goes through.  The exact
+shape of 2026-11-21 (\"yolo mode?\" in a YOLO session: two refusals,
+no question shown, no answer given)."
+  (let ((opening (vconcat (test-questions--messages '("user" . "yolo mode?") '("assistant" . tool))
+                          test-questions--tool-results
+                          (test-questions--messages '("assistant" . tool))
+                          test-questions--tool-results)))
+    (should-not (efrit-questions--user-text-answers-a-question-p opening))
+    (should-not (efrit-questions-answer-first-p opening (test-questions--content '("request_user_input"))))
+    ;; the same prompt as a reply to the model's question is a re-ask
+    (should (efrit-questions-answer-first-p
+             (vconcat (test-questions--messages '("user" . "go") '("assistant" . ask) '("user" . "yolo mode?")))
+             (test-questions--content '("request_user_input"))))
+    ;; a later turn: the user answered a question long ago, then opened a new one
+    (should-not (efrit-questions-answer-first-p
+                 (vconcat (test-questions--messages '("user" . "go") '("assistant" . ask) '("user" . "which?")
+                                                    '("assistant" . "the first") '("user" . "and why?")))
+                 (test-questions--content '("request_user_input"))))))
 
 (ert-deftest test-questions-answer-first-result-quotes-the-question ()
   (let ((text (efrit-questions-answer-first-result

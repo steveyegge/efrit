@@ -98,6 +98,15 @@ Returns (ANSWER . WHY).  DEFAULT is what a refused prompt returns."
                        (:face . warning) (:kind . unattended))))
     (setq efrit-unattended--answers nil)))
 
+;; The YOLO approval level answers prompts by policy for one session
+;; without the global mode (`efrit-prompt--policy' loads this file
+;; for `efrit-unattended-answer').  The record and the summary must
+;; run then too, so they are subscribed at load, not only when the
+;; mode turns on; each is a no-op when nothing was answered.
+(efrit-subscribe 'prompt-answered-unattended #'efrit-unattended--record)
+(efrit-subscribe 'turn-start #'efrit-unattended--on-turn-start)
+(efrit-subscribe 'turn-complete #'efrit-unattended--on-turn-complete)
+
 ;;;###autoload
 (define-minor-mode efrit-unattended-mode
   "Answer efrit's prompts by policy so a turn never waits for an absent user.
@@ -110,15 +119,9 @@ previews.  Each answer is noted; the turn's end carries a summary."
   (if efrit-unattended-mode
       (progn
         (setq efrit-prompt-policy-function #'efrit-unattended-answer)
-        (efrit-subscribe 'prompt-answered-unattended #'efrit-unattended--record)
-        (efrit-subscribe 'turn-start #'efrit-unattended--on-turn-start)
-        (efrit-subscribe 'turn-complete #'efrit-unattended--on-turn-complete)
         (message "efrit: unattended — prompts are answered by policy (deny / raise / drop); the transcript lists each"))
     (when (eq efrit-prompt-policy-function #'efrit-unattended-answer)
       (setq efrit-prompt-policy-function nil))
-    (efrit-unsubscribe 'prompt-answered-unattended #'efrit-unattended--record)
-    (efrit-unsubscribe 'turn-start #'efrit-unattended--on-turn-start)
-    (efrit-unsubscribe 'turn-complete #'efrit-unattended--on-turn-complete)
     (message "efrit: attended again")))
 
 (provide 'efrit-unattended)

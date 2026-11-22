@@ -112,5 +112,68 @@
                              (alist-get 'content
                                         (car (last (efrit-repl-session-api-messages session))))))))
 
+(ert-deftest test-ctx-target-outside-the-agents-directory ()
+  "The agent's directory (where tools and grants run) and the target
+file (what \"this file\" means) are two things.  When the target is
+outside the directory, the label says so, the editor context carries a
+note for the model, and the ⧉ menu offers to adopt the file's project
+\(tzz 2026-11-21: the two were confused; 2026-10-16: grants saved
+against the wrong project)."
+  (require 'efrit-agent)
+  (require 'efrit-agent-settings)
+  (require 'efrit-tool-utils)
+  (let* ((root (make-temp-file "efrit-root-" t))
+         (elsewhere (make-temp-file "efrit-elsewhere-" t))
+         (inside (expand-file-name "in.el" root))
+         (outside (expand-file-name "out.el" elsewhere)))
+    (unwind-protect
+        (progn
+          (with-temp-file inside (insert ";; in\n"))
+          (with-temp-file outside (insert ";; out\n"))
+          (let ((in-buf (find-file-noselect inside))
+                (out-buf (find-file-noselect outside))
+                (efrit-project-root (file-name-as-directory root))
+                (efrit-context-sources '(buffer project)))
+            (unwind-protect
+                (progn
+                  ;; inside: nothing special
+                  (should-not (efrit-context-target-outside-root-p in-buf))
+                  (should-not (string-match-p "outside" (efrit-context-describe in-buf)))
+                  (should-not (string-match-p "OUTSIDE" (efrit-context-snapshot in-buf)))
+                  ;; outside: the label, the note, the warning face in the header model
+                  (should (efrit-context-target-outside-root-p out-buf))
+                  (should (string-match-p "out\\.el:1 (outside the agent's directory)"
+                                          (efrit-context-describe out-buf)))
+                  (let ((snap (efrit-context-snapshot out-buf)))
+                    (should (string-match-p "OUTSIDE the project root" snap))
+                    (should (string-match-p (format "Project root: %s" (regexp-quote (abbreviate-file-name efrit-project-root))) snap)))
+                  ;; a buffer with no file is never outside
+                  (with-temp-buffer
+                    (should-not (efrit-context-target-outside-root-p (current-buffer))))
+                  ;; the ⧉ menu, with the outside file as the target: an
+                  ;; "adopt its project" entry; adopting moves the agent
+                  (with-temp-buffer
+                    (efrit-agent-mode)
+                    (setq default-directory (file-name-as-directory root))
+                    (cl-letf (((symbol-function 'efrit-context-target-buffer) (lambda (&optional _) out-buf))
+                              ((symbol-function 'efrit-agent-set-directory)
+                               (lambda (d) (setq efrit-project-root (file-name-as-directory d)) d)))
+                      (let* ((menu (efrit-agent-settings--target-menu))
+                             (keys (delq nil (mapcar (lambda (e) (and (consp e) (car e))) (cdr menu)))))
+                        (should (memq 'adopt keys))
+                        (should (memq 'visit keys))
+                        (should (memq 'dismiss keys))
+                        (should (string-match-p "outside the agent's" (nth 1 (cdr (assq 'what (cdr menu))))))
+                        ;; the directory menu names the problem too
+                        (let ((dmenu (efrit-agent-settings--directory-menu)))
+                          (should (assq 'adopt (cdr dmenu)))
+                          (should (string-match-p "NOT in it" (nth 1 (cdr (assq 'what (cdr dmenu)))))))
+                        (efrit-agent-settings-adopt-target-project)
+                        (should (file-equal-p efrit-project-root elsewhere))
+                        ;; now the target is inside: no adopt entry
+                        (should-not (assq 'adopt (cdr (efrit-agent-settings--target-menu))))))))
+              (kill-buffer in-buf) (kill-buffer out-buf))))
+      (delete-directory root t) (delete-directory elsewhere t))))
+
 (provide 'test-context-sources)
 ;;; test-context-sources.el ends here

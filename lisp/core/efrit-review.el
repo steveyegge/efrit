@@ -54,6 +54,7 @@
 (require 'efrit-sandbox)
 (require 'efrit-grant-history)
 (require 'efrit-review-confidence)
+(require 'efrit-approval)
 
 (defvar efrit-default-model)
 
@@ -187,9 +188,15 @@ review outcome rather than a tool failure.")
   (efrit-settings-get (or root (efrit-settings-project-root)) efrit-review-settings-section))
 
 (defun efrit-review-enabled-p (&optional root)
-  "Whether review is on for ROOT: the project override, else `efrit-review-enabled'."
+  "Whether review is on for ROOT.
+The project override, else `efrit-review-enabled'; and, as a
+session's code or in an agent buffer, the session's approval level
+must allow it too (`efrit-approval-review-p': YOLO turns the reviewer
+off for that agent only, 0.23.0)."
   (let ((flag (plist-get (efrit-review-project-override root) :enabled)))
-    (if (eq flag 'unset) efrit-review-enabled flag)))
+    (and (if (eq flag 'unset) efrit-review-enabled flag)
+         (or (not (efrit-approval--session))
+             (efrit-approval-review-p)))))
 
 (defun efrit-review-effective-classes (&optional root)
   "Classes reviewed for ROOT: the project override, else `efrit-review-classes'."

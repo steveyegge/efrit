@@ -59,6 +59,7 @@
 (require 'efrit-tool-utils)   ; efrit-project-root, efrit-tool--get-project-root
 (require 'efrit-settings)
 (require 'efrit-events)
+(require 'efrit-approval)
 (require 'vc)
 (require 'url-parse)
 
@@ -356,9 +357,19 @@ An invalid list in the file counts as unset."
       'unset)))
 
 (defun efrit-sandbox-effective-default-grants (&optional root)
-  "Capabilities granted on ROOT without asking: the project override, else the option."
-  (let ((project (efrit-sandbox-project-default-grants root)))
-    (if (eq project 'unset) efrit-sandbox-default-project-grants project)))
+  "Capabilities granted on ROOT without asking.
+The session's approval level (`efrit-approval-grants') when the
+check runs as a session's code or in an agent buffer; else the
+project override, else the option.  The level is the user's choice
+for this agent; a settings.json written at another level does not
+narrow it (0.23.0)."
+  (let ((level (and (fboundp 'efrit-approval--session)
+                    (efrit-approval--session)
+                    (efrit-approval-grants))))
+    (if level
+        level
+      (let ((project (efrit-sandbox-project-default-grants root)))
+        (if (eq project 'unset) efrit-sandbox-default-project-grants project)))))
 
 (defun efrit-sandbox-set-project-default-grants (grants &optional root)
   "Write GRANTS (a list of capabilities, possibly empty) as ROOT's default grants.

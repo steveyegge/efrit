@@ -211,8 +211,11 @@
 (declare-function efrit-resume-session "efrit-agent")
 (defvar efrit-rewrite--start-marker)
 (defvar efrit-rewrite--end-marker)
-(defvar efrit-presets)
-(defvar efrit-preset-current)
+(declare-function efrit-approval-level "efrit-approval")
+(declare-function efrit-approval-set "efrit-approval")
+(declare-function efrit-repl-session-create "efrit-repl-session")
+(defvar efrit-approval-default)
+(defvar efrit-repl-session--registry)
 (defvar efrit-review-enabled)
 (defvar efrit-agent-display-mode)
 (defvar efrit-default-model)
@@ -1722,21 +1725,31 @@ was failing every time.)"
                  (format "turns %d → %d, history %d → %d, %s" turns-before (length (efrit-agent--turn-starts))
                          history-before (length (efrit-repl-session-api-messages (efrit-testdrive--session)))
                          (efrit-testdrive--turn-note ev))))))))))
-  (efrit-testdrive--step 7 "A preset sets only the settings it names; /preset applies it from the input"
+  (efrit-testdrive--step 7 "The approval level is per agent: /preset auto frees the shell here, the reviewer stays on, another agent is untouched"
     (require 'efrit-presets)
-    (let ((efrit-presets '((drive-quiet :review nil :display-mode minimal)))
-          (efrit-review-enabled t) (efrit-agent-display-mode 'smart)
-          (efrit-default-model efrit-default-model) (efrit-preset-current nil))
-      (with-current-buffer (efrit-testdrive--agent-buffer)
-        (efrit-testdrive--type-input "/preset drive-quiet")
-        (goto-char (point-max))
-        (efrit-agent-input-send))
-      (efrit-testdrive--check
-       (and (eq 'drive-quiet efrit-preset-current) (not efrit-review-enabled)
-            (eq 'minimal efrit-agent-display-mode))
-       (format "current %s, review %s, rows %s, model unchanged %s"
-               efrit-preset-current efrit-review-enabled efrit-agent-display-mode
-               (equal efrit-default-model (default-value 'efrit-default-model))))))
+    (let* ((buffer (efrit-testdrive--agent-buffer))
+           (session (efrit-testdrive--session))
+           (before (efrit-approval-level session))
+           (other (efrit-repl-session-create temporary-file-directory)))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (efrit-testdrive--type-input "/preset auto")
+              (goto-char (point-max))
+              (efrit-agent-input-send))
+            (efrit-testdrive--check
+             (and (eq 'auto (efrit-approval-level session))
+                  (with-current-buffer buffer
+                    (and (memq 'shell (efrit-sandbox-effective-default-grants))
+                         (efrit-review-enabled-p)))
+                  (eq efrit-approval-default (efrit-approval-level other)))
+             (format "this agent %s (grants %s, review %s), the other agent %s"
+                     (efrit-approval-level session)
+                     (with-current-buffer buffer (efrit-sandbox-effective-default-grants))
+                     (with-current-buffer buffer (efrit-review-enabled-p))
+                     (efrit-approval-level other))))
+        (efrit-approval-set before session)
+        (remhash (efrit-repl-session-id other) efrit-repl-session--registry))))
   (efrit-testdrive--step 7 "A code block in the answer is copied raw and inserted into the other window"
     (let ((ev (efrit-testdrive--turn "Reply with exactly one fenced code block, language sh, whose only line is `echo DELTA`, and nothing else.")))
       (if (not ev)

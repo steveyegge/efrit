@@ -32,6 +32,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'efrit-log)
+(require 'efrit-approval)
 
 (declare-function efrit-decisions-available-p "efrit-decisions")
 (declare-function efrit-decide-many "efrit-decisions" (inputs questions callback &rest args))
@@ -82,10 +83,13 @@
           (truncate-string-to-width call-text efrit-review-advisor-max-chars nil nil "…")))
 
 (defun efrit-review-advisor-available-p ()
-  "Non-nil when the advisor can be asked: enabled and a decision backend exists."
+  "Non-nil when the advisor can be asked: enabled, a decision backend
+exists, and the session's checkbox is on (`efrit-approval-advisor-p')."
   (and efrit-review-advisor-enabled
        (require 'efrit-decisions nil t)
-       (efrit-decisions-available-p)))
+       (efrit-decisions-available-p)
+       (or (not (efrit-approval--session))
+           (efrit-approval-advisor-wanted-p))))
 
 (defun efrit-review-advisor-format (answers err)
   "The [ADVISOR …] line for one call from ANSWERS, or from ERR when it failed."

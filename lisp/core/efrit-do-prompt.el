@@ -392,6 +392,27 @@ Returns a string (possibly empty) ready to splice into the prompt."
    "  - eval_sexp: (load-file \"path.el\") to test loading\n"
    "  - get_diagnostics after editing to check for issues\n\n"))
 
+(declare-function efrit-approval-level "efrit-approval" (&optional session))
+(declare-function efrit-approval-describe "efrit-approval" (level))
+(declare-function efrit-approval-level-names "efrit-approval")
+
+(defun efrit-do--approval-guidance ()
+  "One prompt line naming the session's approval level and its effect.
+The level is a value, not a symbol: the model found no \"yolo\" with
+emacs_apropos and told the user it did not exist (2026-11-21).  It
+also explains what the user sees (no prompts, no review rows) so the
+model does not report a missing prompt as a fault."
+  (if (not (require 'efrit-approval nil t))
+      ""
+    (format (concat
+             "- APPROVAL LEVEL of this session: %s. The levels are %s; the user sets one per\n"
+             "  agent buffer with the header button, the efrit menu (P) or /approval. The level\n"
+             "  decides which grants are free, whether the reviewer runs and whether prompts\n"
+             "  wait for the user or are answered by policy. It is session state, not a\n"
+             "  symbol: read it with this line, not with emacs_apropos\n")
+            (efrit-approval-describe (efrit-approval-level))
+            (mapconcat #'symbol-name (efrit-approval-level-names) ", "))))
+
 (defun efrit-do--remote-root-guidance ()
   "Return prompt text describing a remote (Tramp) project root, or \"\".
 Pure context: it states facts about where paths and processes land
@@ -469,6 +490,7 @@ If SESSION-ID is provided, include session continuation protocol with WORK-LOG."
           "- SANDBOX: you may READ inside the project root without asking. Writing anywhere,\n"
           "  reading outside the root, evaluating Lisp, running shell commands and network access\n"
           "  each need a grant; efrit asks the user the first time and remembers per project.\n"
+          (efrit-do--approval-guidance)
           "  If a result says 'sandbox denied' or 'permission denied', the user said no to that\n"
           "  access: do not retry it or reach it another way. Carry on with the rest of the task\n"
           "  without it; if the task cannot proceed, say what you need and stop. Prefer read-only tools (read_file,\n"

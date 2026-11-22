@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.22.4
+;; Version: 0.24.0
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -53,12 +53,14 @@
 (declare-function efrit-agent--status-string "efrit-agent-core")
 (declare-function efrit-agent--format-elapsed "efrit-agent-core")
 (require 'efrit-agent-spinner)
+(require 'efrit-agent-settings)
 (defvar efrit-agent--spinner-index)
 (declare-function efrit-agent--format-header-line "efrit-agent-render")
 (declare-function efrit-agent--usage-segment "efrit-agent-render")
 (declare-function efrit-agent-input-hint "efrit-agent-render")
 (declare-function efrit-agent-agents-hint "efrit-agent-render")
 (declare-function efrit-context-describe "efrit-context-sources")
+(declare-function efrit-context-target-outside-root-p "efrit-context-sources" (&optional target root))
 (declare-function efrit-repl-session-id "efrit-repl-session")
 (declare-function efrit-tool--get-project-root "efrit-tool-utils")
 
@@ -195,7 +197,10 @@ kept coarse so the cache repeats: see `efrit-agent-header-elapsed-step'."
          (usage (and (fboundp 'efrit-agent--usage-segment)
                      (efrit-agent--usage-segment))))
     `((:name . "efrit")
-      (:model . ,(and (boundp 'efrit-default-model) efrit-default-model))
+      ;; the session's own model when it chose one (efrit-session-model)
+      (:model . ,(efrit-agent-settings-model-label))
+      (:approval . ,(efrit-agent-settings-approval-label))
+      (:folder . ,efrit-agent-settings-folder-glyph)
       (:usage . ,(and usage (substring-no-properties usage)))
       (:usage-face . ,(and usage (get-text-property 0 'face usage)))
       ;; Key hint while nothing is running: the chat-client convention
@@ -223,9 +228,12 @@ kept coarse so the cache repeats: see `efrit-agent-header-elapsed-step'."
       (:session . ,(when-let* ((id (efrit-agent-svg--session-id)))
                      (truncate-string-to-width id 12 nil nil "…")))
       ;; what the next turn carries as editor context (target file,
-      ;; point or region), or that it was dismissed
+      ;; point or region), or that it was dismissed; drawn in the
+      ;; warning face when that file is outside the agent's directory
       (:context . ,(and (fboundp 'efrit-context-describe)
                         (ignore-errors (efrit-context-describe))))
+      (:context-outside . ,(and (fboundp 'efrit-context-target-outside-root-p)
+                                (ignore-errors (efrit-context-target-outside-root-p))))
       (:width . ,(efrit-agent-svg--window-width))
       (:char-height . ,(frame-char-height))
       (:font-size . ,(efrit-agent-svg--font-size))
@@ -234,11 +242,68 @@ kept coarse so the cache repeats: see `efrit-agent-header-elapsed-step'."
 
 ;;; Rendering
 
-(defun efrit-agent-svg--row (x y font-size family segments)
-  "Build a text NODE at X,Y from SEGMENTS, a list of (TEXT . FACE).
+(defvar efrit-agent-svg--buttons nil
+  "Buttons the row builder queued for the current build: (X0 X1 FACE BUTTON CHEVRON-X).
+Bound by `efrit-agent-svg--build'; the boxes are drawn under the row
+before its text node is appended, the chevrons after it.")
+
+(defface efrit-agent-header-button
+  '((((background dark)) :background "#3a3a3a" :foreground "#6a6a6a")
+    (t :background "#e8e8e8" :foreground "#b0b0b0"))
+  "The dropdown buttons in the header (model, approval level, folder):
+background = the box, foreground = its 1 px border."
+  :group 'efrit-agent-header)
+
+(defface efrit-agent-header-chevron
+  '((t :inherit shadow))
+  "The ▾ at the right edge of a header button."
+  :group 'efrit-agent-header)
+
+(defcustom efrit-agent-header-button-radius 4
+  "Corner radius of the header's dropdown buttons, in SVG units."
+  :type 'integer
+  :group 'efrit-agent-header)
+
+(defun efrit-agent-svg--draw-buttons (svg y font-size)
+  "Draw the queued buttons' boxes for the row at baseline Y into SVG.
+A rounded rectangle in `efrit-agent-header-button' with a 1 px border
+in that face's foreground, 1.35 em tall, centred on the x-height
+\(0.35 em above the baseline).  The chevrons are drawn later by
+`efrit-agent-svg--draw-chevrons', on top of the row's text."
+  (let* ((h (round (* 1.35 font-size)))
+         (top (- y (* 0.35 font-size) (/ h 2.0))))
+    (dolist (b efrit-agent-svg--buttons)
+      (pcase-let ((`(,x0 ,x1 ,_face ,_button ,_cx) b))
+        (svg-rectangle svg x0 top (- x1 x0) h
+                       :rx efrit-agent-header-button-radius
+                       :fill (efrit-agent-svg--hex 'efrit-agent-header-button :background)
+                       :stroke (efrit-agent-svg--hex 'efrit-agent-header-button)
+                       :stroke-width 1)))))
+
+(defun efrit-agent-svg--draw-chevrons (svg y font-size _family)
+  "Draw a chevron in each queued button at its chevron x, then forget the buttons.
+A filled triangle, not the ▾ glyph: it is drawn whatever the font has,
+and it is the same shape at every size."
+  (let* ((w (max 4 (round (* 0.45 font-size))))
+         (h (max 3 (round (* 0.28 font-size))))
+         ;; centred on the x-height, like the box
+         (cy (- y (* 0.35 font-size))))
+    (dolist (b efrit-agent-svg--buttons)
+      (pcase-let ((`(,_x0 ,_x1 ,_face ,_button ,cx) b))
+        (svg-polygon svg (list (cons cx (- cy (/ h 2.0)))
+                               (cons (+ cx w) (- cy (/ h 2.0)))
+                               (cons (+ cx (/ w 2.0)) (+ cy (/ h 2.0))))
+                     :fill (efrit-agent-svg--hex 'efrit-agent-header-chevron)))))
+  (setq efrit-agent-svg--buttons nil))
+
+(defun efrit-agent-svg--row (x y font-size family segments &optional row)
+  "Build a text NODE at X,Y from SEGMENTS, a list of (TEXT . FACE) or (TEXT FACE BUTTON).
 Segments are separated by ➤ in the default foreground.  A segment
 whose TEXT is (:spinner INDEX COLOR LABEL) reserves an arc slot drawn
-afterwards by `efrit-agent-svg--place-spinners' and shows LABEL.
+afterwards by `efrit-agent-svg--place-spinners' and shows LABEL.  A
+segment with a BUTTON (`model', `approval', `directory') is a click
+target: its extent, on ROW (0 by default), is recorded for
+`efrit-agent-settings-header-click'.
 
 Every tspan gets an ABSOLUTE x, computed here from the widths Emacs
 measures with `string-pixel-width'.  Relative `dx' positioning was
@@ -252,6 +317,9 @@ and `textLength' merely keeps each run inside its cell."
                                 (font-family . ,family))))
         (cursor x)
         (gap 8)
+        ;; a button: text padded by this on the left, then the chevron
+        (pad (max 4 (round (* 0.5 font-size))))
+        (chevron-w (max 4 (round (* 0.45 font-size))))
         (first t))
     (cl-flet ((put-run (text fill &optional extra)
                 (let ((w (max 1 (string-pixel-width text))))
@@ -269,6 +337,12 @@ and `textLength' merely keeps each run inside its cell."
                   (setq cursor (+ cursor w gap)))))
       (dolist (seg segments)
         (let* ((text (car seg))
+               ;; (TEXT . FACE), (TEXT FACE BUTTON) or (TEXT FACE BUTTON :plain)
+               (face (if (and (consp (cdr seg)) (not (keywordp (cadr seg)))) (cadr seg) (cdr seg)))
+               (button (and (consp (cdr seg)) (nth 2 seg)))
+               ;; :plain — a click target drawn as text, no box, no
+               ;; chevron: for readouts with a popup (usage, session)
+               (plain (and (consp (cdr seg)) (eq (nth 3 seg) :plain)))
                (spin (and (consp text) (eq (car text) :spinner) text))
                (label (if spin (nth 3 spin) text)))
           (when (and label (not (string-empty-p label)))
@@ -282,7 +356,27 @@ and `textLength' merely keeps each run inside its cell."
                                                  (efrit-spinner . ,spin))
                                                ""))
               (setq cursor (+ cursor font-size gap)))
-            (put-run label (efrit-agent-svg--hex (cdr seg)))
+            (cond
+             ((not button)
+              (put-run label (efrit-agent-svg--hex face)))
+             (plain
+              (let ((x0 cursor))
+                (put-run label (efrit-agent-svg--hex face))
+                (efrit-agent-settings-header-record x0 (- cursor gap) button row)))
+             (t
+              ;; A button: [ label ▾ ] in a rounded box.  The box is
+              ;; queued for the caller to draw under this row and the
+              ;; chevron over it; the text keeps its face; the whole
+              ;; box is the click target (efrit-agent-settings).
+              (let* ((w (max 1 (string-pixel-width label)))
+                     (x0 cursor)
+                     (chevron-x (+ x0 pad w (round (* 0.6 pad))))
+                     (x1 (+ chevron-x chevron-w pad)))
+                (setq cursor (+ cursor pad))
+                (put-run label (efrit-agent-svg--hex face))
+                (setq cursor (+ x1 gap))
+                (push (list x0 x1 face button chevron-x) efrit-agent-svg--buttons)
+                (efrit-agent-settings-header-record x0 x1 button row))))
             (setq first nil)))))
     node))
 
@@ -331,30 +425,59 @@ square centred on the letters beside it (baseline minus ~0.35em)."
               :text-anchor "middle" :dominant-baseline "central"
               :font-weight "bold" :font-size (* 0.55 icon) :font-family family
               :fill (efrit-agent-svg--hex 'efrit-agent-header-icon))
-    ;; Row 1: name ➤ model ➤ usage
-    (svg--append svg (efrit-agent-svg--row
-                      text-x y1 fs family
-                      `((,(alist-get :name model) . efrit-agent-header-name)
-                        (,(alist-get :model model) . efrit-agent-header-model)
-                        (,(alist-get :usage model) . ,(or (alist-get :usage-face model) 'default))
-                        (,(alist-get :hint model) . efrit-agent-header-hint))))
-    ;; Row 2: directory ➤ status/spinner ➤ elapsed ➤ tools ➤ mode ➤ session
-    (svg--append svg (efrit-agent-svg--row
-                      text-x y2 fs family
-                      `((,(alist-get :directory model) . efrit-agent-header-directory)
-                        (,(if (alist-get :spinner model)
-                              (list :spinner (alist-get :spinner-color model)
-                                    (alist-get :spinner-index model)
-                                    (alist-get :spinner model))
-                            (alist-get :status model))
-                         . ,(alist-get :status-face model))
-                        (,(alist-get :elapsed model) . font-lock-comment-face)
-                        (,(alist-get :tools model) . font-lock-comment-face)
-                        (,(and (alist-get :mode model) (format "[%s]" (alist-get :mode model)))
-                         . font-lock-comment-face)
-                        (,(alist-get :context model) . efrit-agent-header-directory)
-                        (,(alist-get :session model) . font-lock-comment-face)
-                        (,(alist-get :agents model) . efrit-agent-header-hint))))
+    (efrit-agent-settings-header-reset)
+    (setq efrit-agent-svg--buttons nil)
+    ;; Row 1: name ➤ [model ▾] ➤ [approval ▾] ➤ usage ➤ keys.  The model
+    ;; and the approval level are dropdown buttons (efrit-agent-settings);
+    ;; the boxes go in before the row's text, the chevrons after.  The
+    ;; usage is a readout: a click reports, no box.  Only the name and
+    ;; the key hint fall through to the agent's menu.
+    (let ((row (efrit-agent-svg--row
+                text-x y1 fs family
+                `((,(alist-get :name model) . efrit-agent-header-name)
+                  (,(alist-get :model model) efrit-agent-header-model model)
+                  (,(alist-get :approval model) efrit-agent-settings-approval approval)
+                  (,(alist-get :usage model) ,(or (alist-get :usage-face model) 'default) usage :plain)
+                  (,(alist-get :hint model) . efrit-agent-header-hint))
+                0)))
+      (efrit-agent-svg--draw-buttons svg y1 fs)
+      (svg--append svg row)
+      (efrit-agent-svg--draw-chevrons svg y1 fs family))
+    ;; Row 2: [📁 directory ▾] ➤ status/spinner ➤ elapsed ➤ tools ➤ [mode ▾]
+    ;; ➤ [⧉ target ▾] ➤ session.  The folder glyph and the directory
+    ;; name are one button (tzz 2026-11-21: the name must be part of it,
+    ;; same look as the others); the directory is where the agent runs,
+    ;; the ⧉ target is the file the user works in — two buttons, two
+    ;; tooltips, so the two stop being confused.  The session id is a
+    ;; readout with a small menu, no box.
+    (let ((row (efrit-agent-svg--row
+                text-x y2 fs family
+                `((,(concat (alist-get :folder model)
+                            (and (alist-get :directory model)
+                                 (concat " " (alist-get :directory model))))
+                   efrit-agent-header-directory directory)
+                  (,(if (alist-get :spinner model)
+                        (list :spinner (alist-get :spinner-color model)
+                              (alist-get :spinner-index model)
+                              (alist-get :spinner model))
+                      (alist-get :status model))
+                   . ,(alist-get :status-face model))
+                  (,(alist-get :elapsed model) . font-lock-comment-face)
+                  (,(alist-get :tools model) . font-lock-comment-face)
+                  (,(alist-get :mode model) font-lock-comment-face mode)
+                  (,(alist-get :context model)
+                   ,(if (alist-get :context-outside model) 'warning 'efrit-agent-header-directory)
+                   target)
+                  (,(alist-get :session model) font-lock-comment-face session :plain)
+                  (,(alist-get :agents model) . efrit-agent-header-hint))
+                1)))
+      (efrit-agent-svg--draw-buttons svg y2 fs)
+      (svg--append svg row)
+      (efrit-agent-svg--draw-chevrons svg y2 fs family))
+    ;; the canvas width and the row count go with the targets: a
+    ;; click's x is scaled by rendered width / canvas width, its y
+    ;; picks the row (efrit-agent-settings)
+    (efrit-agent-settings-header-record-width width 2)
     (efrit-agent-svg--place-spinners svg fs)
     ;; The canvas is the window's width: the border runs to the edge
     ;; and text wider than Emacs's measurement (the rasteriser's own
@@ -372,9 +495,13 @@ shown at `:scale 1': `svg-insert-image' leaves the scale to
 `image-scaling-factor', which is 2 on HiDPI displays and drew the
 whole header at twice the body text.  (The spinner already did this.)"
   (let ((svg (efrit-agent-svg--build model)))
-    (propertize (concat " "
-                        (propertize " " 'display (svg-image svg :ascent 'center :scale 1)))
-                'help-echo "efrit agent")))
+    (concat " "
+            (propertize " " 'display (svg-image svg :ascent 'center :scale 1)
+                        ;; the buttons under the pointer answer the click
+                        ;; and the tooltip (efrit-agent-settings)
+                        'local-map efrit-agent-settings-header-map
+                        'help-echo #'efrit-agent-settings-header-help
+                        'pointer 'hand))))
 
 ;;; Cache and entry point
 
@@ -439,17 +566,25 @@ indicators (`efrit-agent-header-extra-functions') follow efrit's own."
          ;; minute of running is 72.  Keep a few minutes.
          (when (> (hash-table-count efrit-agent-svg--cache) 256)
            (clrhash efrit-agent-svg--cache))
-         (or (gethash model efrit-agent-svg--cache)
-             ;; A failed render is shown as the text header but NOT
-             ;; cached: caching it pinned the fallback to this model
-             ;; key until something in the header changed, which is
-             ;; why a transient error at startup left a blank header
-             ;; until the first RET.
-             (condition-case err
-                 (puthash model (efrit-agent-svg--render model) efrit-agent-svg--cache)
-               (error
-                (efrit-log 'warn "svg header: %s" (error-message-string err))
-                (efrit-agent--format-header-line)))))))
+         ;; Each entry is (STRING . TARGETS): the click targets the
+         ;; build recorded belong to that image, so a cache hit
+         ;; restores them along with it (efrit-agent-settings)
+         (if-let* ((hit (gethash model efrit-agent-svg--cache)))
+             (progn (setq efrit-agent-settings--header-targets (cdr hit))
+                    (car hit))
+           ;; A failed render is shown as the text header but NOT
+           ;; cached: caching it pinned the fallback to this model
+           ;; key until something in the header changed, which is
+           ;; why a transient error at startup left a blank header
+           ;; until the first RET.
+           (condition-case err
+               (let ((string (efrit-agent-svg--render model)))
+                 (puthash model (cons string efrit-agent-settings--header-targets)
+                          efrit-agent-svg--cache)
+                 string)
+             (error
+              (efrit-log 'warn "svg header: %s" (error-message-string err))
+              (efrit-agent--format-header-line)))))))
     (_ (efrit-agent--format-header-line))))
 
 (defun efrit-agent-svg--resize ()

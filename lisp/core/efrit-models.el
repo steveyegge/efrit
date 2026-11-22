@@ -134,14 +134,108 @@ callers fall back to `efrit-models-fallback'."
                             (efrit-models--models-url) "-" "url-retrieve (sync)" "listing models"))
      nil)))
 
-(defun efrit-models-candidates ()
+(defcustom efrit-models-cache-seconds 3600
+  "How long the endpoint's model list is kept before it is asked again.
+The list is asked for synchronously (up to `efrit-models-probe-timeout'
+seconds); a dropdown that asked on every click took seconds to open
+\(2026-11-21).  nil asks every time."
+  :type '(choice (const :tag "Ask every time" nil) integer)
+  :group 'efrit-models)
+
+(defvar efrit-models--cache nil
+  "(TIME . IDS): the endpoint's model list and when it was fetched.")
+
+(defun efrit-models-list-cached (&optional refresh)
+  "The endpoint's model ids, from the cache when it is fresh; nil when none.
+REFRESH asks the endpoint again whatever the cache's age.  A fetch
+that returned nothing is cached too, so a gateway without /v1/models
+is not asked on every click."
+  (if (and (not refresh) efrit-models--cache efrit-models-cache-seconds
+           (< (float-time (time-since (car efrit-models--cache))) efrit-models-cache-seconds))
+      (cdr efrit-models--cache)
+    (let ((ids (efrit-models-list)))
+      (setq efrit-models--cache (cons (current-time) ids))
+      ids)))
+
+(defun efrit-models-forget ()
+  "Drop the cached model list; the next use asks the endpoint again."
+  (interactive)
+  (setq efrit-models--cache nil)
+  (message "efrit: the model list will be fetched again on the next use"))
+
+(defun efrit-models-name< (a b)
+  "Order model ids A and B as a reader expects: letters before case.
+`string<' puts every uppercase id (Qwen/…, DeepSeek-…) before every
+lowercase one; the menu looked unsorted (tzz 2026-11-21)."
+  (let ((da (downcase a)) (db (downcase b)))
+    (or (string< da db)
+        (and (string= da db) (string< a b)))))
+
+(defun efrit-models-candidates (&optional refresh)
   "Model ids to offer: the endpoint's list if it has one, else the fallback.
-The current `efrit-default-model' is always included, first."
-  (let ((remote (efrit-models-list)))
+The current `efrit-default-model' is always included, first.  The
+list is cached (`efrit-models-cache-seconds'); REFRESH asks again."
+  (let ((remote (efrit-models-list-cached refresh)))
     (delete-dups
      (cons efrit-default-model
-           (or (and remote (sort (copy-sequence remote) #'string<))
+           (or (and remote (sort (copy-sequence remote) #'efrit-models-name<))
                (copy-sequence efrit-models-fallback))))))
+
+;;; Grouping, for a menu
+
+(defcustom efrit-models-menu-flat-max 12
+  "Up to this many models the menu is one flat list; more are grouped into submenus."
+  :type 'integer
+  :group 'efrit-models)
+
+(defcustom efrit-models-recent-max 5
+  "How many recently chosen models the menu shows at the top."
+  :type 'integer
+  :group 'efrit-models)
+
+(defvar efrit-models--recent nil
+  "Model ids chosen through the menu or /model, most recent first.")
+
+(defun efrit-models-note-chosen (model)
+  "Remember MODEL as recently chosen, for the menu's top group."
+  (when (and (stringp model) (not (string-empty-p model)))
+    (setq efrit-models--recent
+          (seq-take (cons model (delete model efrit-models--recent)) efrit-models-recent-max))))
+
+(defun efrit-models-group-of (id)
+  "The family a model ID belongs to, for the menu: the leading word of
+its name, downcased.  A gateway or vendor prefix does not count,
+neither vendor/name nor region.vendor.name, so acme-ai/Acme-V4-Flash,
+us.acme.acme-v4-pro and Acme-V4-Pro are one family (tzz 2026-11-21: a
+vendor-prefixed model sat outside its family's submenu).  A one-letter
+word keeps its digits: o3-batch is o3."
+  (let ((name (car (last (split-string id "/" t)))))
+    (when name
+      (setq name (replace-regexp-in-string "\\`\\(?:[A-Za-z]+\\.\\)+" "" name t t)))
+    (if (and name (string-match "\\`\\([A-Za-z]\\(?:[0-9]+\\|[A-Za-z]*\\)\\)" name))
+        (downcase (match-string 1 name))
+      "other")))
+
+(defun efrit-models-alias-p (id)
+  "Non-nil when model ID is a gateway alias, not a concrete model.
+An alias has no vendor path and no digit: `smart', `fast', `decision',
+`voice-design'.  The gateway routes it to a model of its choosing, so
+the list cannot say which; the menu shows them apart (tzz 2026-11-21:
+what is `decision' next to the vendor's decision models, and what is
+`fast'?)."
+  (and (stringp id) (not (string-match-p "[/0-9]" id))))
+
+(defun efrit-models-grouped (ids)
+  "IDS as an alist (GROUP . IDS), groups and ids in `efrit-models-name<' order."
+  (let ((groups nil))
+    (dolist (id ids)
+      (let* ((g (efrit-models-group-of id))
+             (cell (assoc g groups)))
+        (if cell (setcdr cell (cons id (cdr cell)))
+          (push (cons g (list id)) groups))))
+    (sort (mapcar (lambda (cell) (cons (car cell) (sort (cdr cell) #'efrit-models-name<)))
+                  groups)
+          (lambda (a b) (efrit-models-name< (car a) (car b))))))
 
 ;;; Probing
 
@@ -180,6 +274,7 @@ Synchronous with a deadline of `efrit-models-probe-timeout'."
 (defun efrit-models--persist-maybe (model)
   "Set MODEL for this session and offer to save it in the custom file."
   (setq efrit-default-model model)
+  (efrit-models-note-chosen model)
   (when (and (not noninteractive)
              (y-or-n-p (format "Save efrit-default-model = %S in your custom file? " model)))
     (customize-save-variable 'efrit-default-model model))
@@ -213,6 +308,50 @@ optionally saved with `customize-save-variable'."
           (user-error "Model %s did not answer: %s" choice r))))
     (efrit-models--persist-maybe choice)
     choice))
+
+;;; One agent's model
+
+(declare-function efrit-session-model "efrit-approval" (&optional session))
+(declare-function efrit-session-set-model "efrit-approval" (model &optional session))
+(declare-function efrit-approval-ensure-session "efrit-approval")
+
+(defconst efrit-models-default-choice "the default"
+  "The completion entry that clears a session's own model.")
+
+(defun efrit-models-session-candidates ()
+  "Choices for one agent: the endpoint's models (the session's first) and
+`efrit-models-default-choice', which names `efrit-default-model'."
+  (let ((current (efrit-session-model)))
+    (append (delete-dups (cons current (efrit-models-candidates)))
+            (list (format "%s (%s)" efrit-models-default-choice efrit-default-model)))))
+
+;;;###autoload
+(defun efrit-select-session-model (&optional model)
+  "Choose the model for this agent's session; other agents keep theirs.
+With completion: the endpoint's list (`efrit-models-candidates') and
+\"the default\", which clears the session's choice so it follows
+`efrit-default-model' again.  A typed name not in the list is probed
+first.  MODEL, when given, is set without asking."
+  (interactive)
+  (require 'efrit-approval)
+  (unless (efrit-approval-ensure-session)
+    (user-error "efrit: no agent session here; M-x efrit-select-model sets the default"))
+  (let* ((candidates (and (not model) (efrit-models-session-candidates)))
+         (choice (or model
+                     (completing-read (format "Model for this agent (now %s): " (efrit-session-model))
+                                      candidates nil nil nil nil (efrit-session-model))))
+         (default-p (string-prefix-p efrit-models-default-choice choice)))
+    (cond
+     (default-p (efrit-session-set-model nil))
+     (t
+      (unless (or model (member choice (efrit-models-candidates)))
+        (let ((r (efrit-models-probe choice)))
+          (unless (eq r 'ok)
+            (user-error "Model %s did not answer: %s" choice r))))
+      (efrit-models-note-chosen choice)
+      (efrit-session-set-model choice)))
+    (message "efrit: this agent uses %s%s" (efrit-session-model) (if default-p " (the default)" ""))
+    (efrit-session-model)))
 
 (provide 'efrit-models)
 

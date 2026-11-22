@@ -28,6 +28,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.24.0] - 2026-11-21
+
+### Added
+
+- Header row 2 is buttons: `📁 directory ▾` (the agent's directory: change it, open it in Dired, pick another agent's directory, or move to the target file's project), `smart ▾` (how tool results unfold, per agent: minimal / smart / verbose), `⧉ file:line ▾` (the target buffer: go to it, show another buffer there, dismiss or restore its context, clear pins, adopt its project), and the session id (copy, rename, transcript, dashboard).  The usage readout on row 1 reports on click.  Only the name and the key hint open the agent's menu
+- The agent's directory and the target buffer are told apart everywhere: the two tooltips say what each one is; when the target file is outside the agent's directory the ⧉ label says `(outside the agent's directory)` in the warning face, both menus offer to adopt the file's project, and the editor context carries a note for the model, which read the file as inside the project root (2026-10-16: grants saved against the wrong project)
+- The model menu lists the gateway's bare aliases (`smart`, `fast`, `decision`: no vendor path, no digit) in their own section under an `aliases` label, since the list cannot say which model is behind one.  They are never a family
+
+## [0.23.4] - 2026-11-21
+
+### Fixed
+
+- The model's first question after an opening prompt that ends in a question mark ("yolo mode?") was refused twice as "asked again without answering your question", and the turn ended with no question shown and no answer.  The answer-first guard now arms only when the user's text replied to a `request_user_input`; a question the user opened with is not a reply
+- In the header, a click on the directory name opened the model menu: click targets were x-only, and row 2's x fell inside row 1's model button.  Targets carry their row; the click's y picks it.  The folder glyph and the directory name are one button now, same box and chevron as the other two
+- The model did not know its own approval level: `YOLO` is a value, not a symbol, so `emacs_apropos` found nothing and it told the user no such mode existed.  The system prompt names the session's level, what it grants and how the user changes it
+
+## [0.23.3] - 2026-11-21
+
+### Fixed
+
+- The model dropdown opens at once.  It fetched `/v1/models` synchronously on every click (up to 10 s); the list is now cached for `efrit-models-cache-seconds` (an hour; an empty answer too), `efrit-models-forget` and the menu's "refresh the list" ask again.  `efrit-select-model` shares the cache
+
+### Changed
+
+- With more than `efrit-models-menu-flat-max` (12) models the dropdown is one list of families in name order (case-insensitive): a family of two or more is a submenu (marked when it holds the current model), a family of one is the model itself.  The family is the leading word of the model's own name; vendor and region prefixes (`vendor/…`, `us.vendor.…`) do not count, so `deepseek-ai/DeepSeek-V4` and `deepseek-r1` are one family.  Recently chosen models (`efrit-models-recent-max`, 5) are listed at the top, most recent first, and stay in their family too, so choosing one never moves a family
+
+## [0.23.2] - 2026-11-21
+
+### Changed
+
+- The approval button opens a dropdown like the model button, not the dialog: the four levels with their one-line summaries and the current one marked, the decision-model advisor as a checkable item (disabled without a backend), and "Explain the levels…", which opens the dialog as the reference (`efrit-approval-explain`; a help buffer where no dialog can be shown).  One interaction for both buttons (tzz)
+- The header buttons look like dropdowns: a rounded box with a 1 px border (`efrit-agent-header-button`) and a chevron drawn at the right edge (`efrit-agent-header-chevron`), as in common toolbars.  The mode-line buttons are boxed text with a ▾ (`efrit-agent-settings-button`, `efrit-agent-settings-chevron`)
+
+## [0.23.1] - 2026-11-21
+
+### Fixed
+
+- The header's model and approval are drawn as pills (a flat lozenge in the face's colour tinted towards the background, text on top), and the folder glyph gets one too; before they were plain text and did not read as buttons (tzz)
+- A click on a header pill reached the wrong pill: the recorded extents are in the SVG's canvas units while the click's x is in screen pixels of the image as shown.  The lookup now scales by the image's rendered width (`posn-object-width-height`); the canvas width is recorded with the targets.  The tooltip finds the pill under the pointer the same way
+- A button, `/preset`, `/model` or menu `P` used in a fresh agent buffer said "no agent session here".  The buffer has no REPL session until its first message; they now create it (`efrit-approval-ensure-session`), so a level or model chosen first is the one the first turn uses
+
+## [0.23.0] - 2026-11-21
+
+### Added
+
+- **Approval levels** (`efrit-approval`): one dial for how much an agent may do unasked, in place of the old presets.  `manual`: the sandbox asks for everything but reads, the reviewer judges every batch and never vouches.  `verify` (the default): reads and writes under the project are free, the reviewer judges and may vouch at the threshold.  `auto`: evals and the shell under the project are free too, still reviewed.  `YOLO`: everything under the project free, no reviewer, prompts answered by policy (unattended) for that agent only.  The level is the session's (`efrit-repl-session-meta` key `:approval`): two agents can run at two levels, a resumed session keeps its level, and the sandbox, reviewer, vouching and prompt policy read it at check time as the session's code.  `efrit-approval-default` is the level of a session that never chose
+- **The approval dialog** (`efrit-approval-menu`, `/preset`, `/approval`, menu `P`): one row per level with a paragraph on what it allows and the current one marked; the decision-model advisor as a checkbox, greyed out when no decision backend is configured.  The checkbox is per session too (`:advisor`); `efrit-review-advisor-available-p` honours it
+- **A model per agent** (`efrit-session-model`, meta key `:model`): the agent's requests use it over `efrit-default-model`; `/model NAME` sets this agent's, `/model default` clears it, `efrit-select-session-model` chooses with the endpoint's list.  The context-window estimate follows the session's model
+- **Buttons** (`efrit-agent-settings`): the model and the approval level are clickable pills in the SVG header, and the folder glyph before the directory changes it (`efrit-agent-set-directory`).  A click lands on a pill by its x within the image; the row builder records each pill's extent, and the extents are cached with the image.  The same three follow the logo in the mode line as text buttons (`efrit-agent-settings-mode-line`), for the text header and the terminal.  Tooltips name the current value and the click
+
+### Changed
+
+- `efrit-presets` is now the dialog over the levels; `efrit-presets` (the alist of careful/fast) and `efrit-preset-current` are gone (tzz: "manual, verify, auto, YOLO; these 4 levels apply everywhere").  `efrit-preset-apply` takes a level
+- `efrit-sandbox-effective-default-grants` and `efrit-review-enabled-p` consult the session's level first; outside any session the globals and project overrides apply as before
+- `efrit-unattended`'s record and summary subscribers are installed at load, so a YOLO session's policy answers are listed at the turn's end without the global mode
+
 ## [0.22.4] - 2026-11-13
 
 ### Fixed

@@ -448,7 +448,8 @@ Status is shown in the header-line at top of window.
   ;; the efrit logo stands for the mode name (tzz, 2026-10-14: "remove
   ;; the efrit-agent text, the e is enough"); `mode-name' stays
   ;; "Efrit-Agent" for `describe-mode' and `derived-mode-p' users
-  (setq mode-name '(:eval (or (efrit-agent-ring-mode-line-string) "Efrit-Agent")))
+  (setq mode-name '(:eval (concat (or (efrit-agent-ring-mode-line-string) "Efrit-Agent")
+                                        (efrit-agent-settings-mode-line))))
   ;; Initialize state
   (setq efrit-agent--expanded-items (make-hash-table :test 'equal))
   ;; Folded tool bodies are `invisible' text; let ellipses off and

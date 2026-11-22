@@ -45,6 +45,7 @@
 (require 'efrit-events)
 (require 'efrit-pill)
 (require 'efrit-log)
+(require 'efrit-agent-settings)
 (defvar efrit-pill-e-alert-color)
 
 (declare-function efrit-agent-buffers "efrit-agent-core")
@@ -562,7 +563,8 @@ exist across a reload (tzz, 2026-10-14: \"the text is still there\")."
   (when (fboundp 'efrit-agent-buffers)
     (dolist (b (efrit-agent-buffers))
       (with-current-buffer b
-        (setq mode-name '(:eval (or (efrit-agent-ring-mode-line-string) "Efrit-Agent")))
+        (setq mode-name '(:eval (concat (or (efrit-agent-ring-mode-line-string) "Efrit-Agent")
+                                        (efrit-agent-settings-mode-line))))
         (setq mode-line-process nil)))
     (force-mode-line-update t)))
 

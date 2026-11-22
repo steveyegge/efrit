@@ -50,6 +50,7 @@
 (require 'efrit-review)
 (require 'efrit-questions)
 (require 'efrit-limits)
+(require 'efrit-approval)   ; efrit-session-model
 (declare-function efrit-sandbox--turn-set "efrit-sandbox")
 (defvar efrit-review-auto-grant-threshold)
 (declare-function efrit-review-confidence-remember-grant "efrit-review-confidence")
@@ -299,7 +300,7 @@ user's key (or unattended mode) answers it."
          (options efrit-reconnect-question-options))
     (cond
      ;; away: keep waiting, as the user would answer; the turn resumes alone
-     ((bound-and-true-p efrit-unattended-mode)
+     ((efrit-prompt-unattended-p)
       (efrit-publish 'prompt-answered-unattended
                      `((:label . "the connection question") (:answer . "wait")
                        (:why . "unattended: waiting for the connection; the turn resumes when it is back")))
@@ -332,7 +333,9 @@ engine has no view of which interface owns them."
                   (length messages)))
          (system-prompt (funcall (efrit-loop-adapter-system-prompt-fn adapter) session-id))
          (request-data
-          `(("model" . ,efrit-default-model)
+          ;; the session's own model when it chose one (the header's
+          ;; model button, /model), else the default (0.23.0)
+          `(("model" . ,(efrit-session-model))
             ("max_tokens" . ,efrit-default-max-tokens)
             ("messages" . ,(efrit-api-cacheable-messages messages))
             ("system" . ,(efrit-api-cacheable-system system-prompt))
@@ -645,7 +648,7 @@ the turn is handed to the user instead."
                ;; model, don't kill the whole job").
                ;; away: drop it and go on, as the user would answer
                ((and (>= count efrit-review-max-rejections)
-                     (bound-and-true-p efrit-unattended-mode))
+                     (efrit-prompt-unattended-p))
                 (efrit-log 'info "%s %s: review disagreement after %d rejections; unattended, dropping it"
                            name session-id count)
                 (efrit-publish 'prompt-answered-unattended

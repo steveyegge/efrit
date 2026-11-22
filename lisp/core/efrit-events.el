@@ -261,6 +261,30 @@ to use ANSWER without asking (the note says WHY), or nil to let the
 prompt open.  `efrit-unattended-mode' installs one; see
 `efrit-unattended-answer'.")
 
+(defvar efrit-prompt-session-policy-function nil
+  "When non-nil, a function of no arguments: non-nil means the current
+session answers prompts by policy even with `efrit-unattended-mode' off.
+efrit-approval installs one (the YOLO level); the policy itself is
+`efrit-unattended-answer', loaded on demand.")
+
+(defun efrit-prompt-unattended-p ()
+  "Whether prompts are answered by policy here: the global mode, or the session's level."
+  (or (bound-and-true-p efrit-unattended-mode)
+      (and efrit-prompt-session-policy-function
+           (ignore-errors (funcall efrit-prompt-session-policy-function)))))
+
+(defun efrit-prompt--policy ()
+  "The policy function to consult for a prompt now, or nil.
+`efrit-prompt-policy-function' when set (the global mode installs
+`efrit-unattended-answer'); else, for a session whose level is
+unattended, that same answer function, loaded for the purpose."
+  (or efrit-prompt-policy-function
+      (and efrit-prompt-session-policy-function
+           (ignore-errors (funcall efrit-prompt-session-policy-function))
+           (require 'efrit-unattended nil t)
+           (fboundp 'efrit-unattended-answer)
+           #'efrit-unattended-answer)))
+
 (defcustom efrit-prompt-queue-poll-seconds 0.5
   "How often a session whose prompt must wait for another's checks again."
   :type 'number
@@ -299,8 +323,8 @@ published so a desktop notification can say that efrit is waiting
       (catch 'efrit-prompt-answered
        (efrit-prompt--wait-for-turn ,me ,label)
        (cond
-        ((let ((,policy (and efrit-prompt-policy-function
-                             (ignore-errors (funcall efrit-prompt-policy-function ,label ,default)))))
+        ((let ((,policy (when-let* ((fn (efrit-prompt--policy)))
+                          (ignore-errors (funcall fn ,label ,default)))))
            ;; a cons (ANSWER . WHY) answers; the cond clause's value is
            ;; the answer itself, so a nil answer still counts as answered
            (when ,policy

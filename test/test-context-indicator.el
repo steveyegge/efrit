@@ -7,9 +7,12 @@
 (ert-deftest test-context-describe-and-dismiss ()
   "The label names file:line, adds the region size, and says dismissed;
 dismissal removes the file-bound sources and ends on a region."
-  (let ((efrit-context--dismissed nil)
-        (efrit-context-sources '(buffer position region project))
-        (file (make-temp-file "efrit-ctx-" nil ".txt" "one\ntwo\nthree\n")))
+  (let* ((efrit-context--dismissed nil)
+         (efrit-context-sources '(buffer position region project))
+         (file (make-temp-file "efrit-ctx-" nil ".txt" "one\ntwo\nthree\n"))
+         ;; the file is the agent's own: outside the agent's directory
+         ;; the label says so (0.24.0), which is another test's subject
+         (efrit-project-root (file-name-directory file)))
     (unwind-protect
         (with-current-buffer (find-file-noselect file)
           (goto-char (point-min)) (forward-line 1)
