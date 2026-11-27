@@ -337,14 +337,45 @@ reload.  Returns how many folds were made."
             (insert (efrit-agent-fold--header-text fold-id summary open)))))
       t)))
 
-(defun efrit-agent-fold-toggle ()
-  "Show or hide the steps of the folded turn whose header is at point."
-  (interactive)
+(declare-function efrit-agent--set-tool-expanded "efrit-agent-tools" (tool-id expanded))
+(defvar efrit-agent--expansion-state)
+
+(defun efrit-agent-fold-set-rows (fold-id expanded)
+  "Expand (EXPANDED non-nil) or collapse every tool row under FOLD-ID.
+Records the user's choice per row, as the per-row toggle does, so a
+later redraw keeps it.  Returns how many rows changed."
+  (let ((count 0))
+    (when-let* ((work (efrit-agent-fold--work-bounds fold-id)))
+      (save-excursion
+        (goto-char (car work))
+        (while (< (point) (cdr work))
+          (let ((tool-id (get-text-property (point) 'efrit-id)))
+            (when (and tool-id (eq (get-text-property (point) 'efrit-type) 'tool-call)
+                       (not (eq (and (get-text-property (point) 'efrit-tool-expanded) t) expanded)))
+              (when (bound-and-true-p efrit-agent--expansion-state)
+                (puthash tool-id expanded efrit-agent--expansion-state))
+              (efrit-agent--set-tool-expanded tool-id expanded)
+              (cl-incf count)))
+          ;; the row's extent may have changed; find the next id from here
+          (goto-char (or (next-single-property-change (point) 'efrit-id) (point-max))))))
+    count))
+
+(defun efrit-agent-fold-toggle (&optional recursive)
+  "Show or hide the steps of the folded turn whose header is at point.
+With RECURSIVE (\\[universal-argument]), every tool row inside follows:
+opening the turn expands them all, closing it collapses them all
+\(agent-shell #924)."
+  (interactive "P")
   (let ((id (and (eq (get-text-property (point) 'efrit-type) 'turn-fold)
                  (get-text-property (point) 'efrit-id))))
-    (if id
-        (efrit-agent-fold-set id (not (get-text-property (point) 'efrit-fold-open)))
-      (user-error "No folded turn here"))))
+    (if (not id)
+        (user-error "No folded turn here")
+      (let ((open (not (get-text-property (point) 'efrit-fold-open))))
+        (efrit-agent-fold-set id open)
+        (when recursive
+          (let ((n (efrit-agent-fold-set-rows id open)))
+            (message "efrit: turn %s, %d tool row%s %s" (if open "opened" "closed")
+                     n (if (= n 1) "" "s") (if open "expanded" "collapsed"))))))))
 
 (defun efrit-agent-fold-toggle-at-mouse (event)
   "Toggle the folded turn under the mouse EVENT."

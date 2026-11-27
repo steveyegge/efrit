@@ -535,12 +535,51 @@ M-RET does the other one.  S-RET and C-j insert a newline."
   "RET is a menu-item that resolves to `efrit-agent-input-send' in the
 input and to the major mode's binding elsewhere.")
 
+(defcustom efrit-agent-busy-reroute-function #'efrit-agent-steer-last-queued
+  "What M-RET does on an empty input while a turn runs.
+The default offers to steer the newest queued input into the running
+turn (agent-shell #918: queued, then wanted to steer).  nil: nothing."
+  :type '(choice (const :tag "Steer the newest queued input" efrit-agent-steer-last-queued)
+                 (const :tag "Nothing" nil)
+                 function)
+  :group 'efrit-agent)
+
 (defun efrit-agent-input-send-override ()
   "Send the input the other way round from RET while a turn runs.
 RET queues (or steers) by default; this steers (or queues).  Idle,
-it sends like RET."
+it sends like RET.  On an empty input while a turn runs, reroute the
+newest queued input instead (`efrit-agent-busy-reroute-function':
+steer it, by default), so a prompt queued by mistake is not retyped."
   (interactive)
-  (efrit-agent-input-send t))
+  (let ((input (efrit-agent--get-input)))
+    (if (and (or (null input) (string-empty-p (string-trim input)))
+             efrit-agent-busy-reroute-function
+             (efrit-agent--session-busy-p))
+        (funcall efrit-agent-busy-reroute-function)
+      (efrit-agent-input-send t))))
+
+(defun efrit-agent-steer-last-queued ()
+  "Take the newest queued input out of the queue and steer the running turn with it.
+Asks first, naming the input.  Its line in the transcript turns from
+waiting (⋯) into a steer (↳) where it already stands; the model reads
+it with its next tool results.  Nothing queued, or no turn running:
+says so."
+  (interactive)
+  (let* ((session efrit-agent--repl-session)
+         (queue (and session (efrit-repl-session-queue session)))
+         (text (car (last queue))))
+    (cond
+     ((not (efrit-agent--session-busy-p))
+      (user-error "Efrit: no turn is running; RET sends the queue in order when one ends"))
+     ((null text)
+      (user-error "Efrit: nothing is queued"))
+     ((y-or-n-p (format "Steer the running turn with the queued \"%s\"? "
+                        (truncate-string-to-width text 60 nil nil "…")))
+      (setf (efrit-repl-session-queue session) (butlast queue))
+      (efrit-agent--unmark-queued-message text 'steer)
+      (efrit-publish 'steer `((:session-id . ,(efrit-repl-session-id session))
+                              (:text . ,text)))
+      (message "Efrit: steering with it; %d still queued" (length (efrit-repl-session-queue session)))))))
 
 (defconst efrit-agent-input--bullet-regexp
   "\\([ \t]*\\)\\([-*+]\\)[ \t]+\\(.*\\)$"

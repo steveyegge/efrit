@@ -126,16 +126,61 @@ conversation reads in the order things happened."
             (put-text-property p (+ p 2) 'face (nth 2 prefix))
             (add-face-text-property p (+ p 2) 'efrit-agent-user-block t)))))))
 
+;;; Coalescing the stream
+;;
+;; The API sends many small deltas a second; rendering Markdown from
+;; the watermark on every one re-ran the passes and scrolled dozens
+;; of times per line (agent-shell #883 measured the same).  Deltas
+;; are held for `efrit-agent-stream-flush-seconds' and rendered as
+;; one; anything else that writes to the conversation (a tool row, a
+;; note, the end of the message) flushes the pending text first, so
+;; the order in the buffer is the order of the events.
+
+(defcustom efrit-agent-stream-flush-seconds 0.05
+  "How long streamed text is held before it is rendered, in seconds.
+Deltas that arrive within this window are rendered as one.  nil
+renders every delta as it arrives."
+  :type '(choice (const :tag "Every delta" nil) number)
+  :group 'efrit-agent)
+
+(defvar-local efrit-agent--stream-pending nil
+  "Streamed text received and not yet rendered, newest first.")
+
+(defvar-local efrit-agent--stream-timer nil
+  "The timer that will render `efrit-agent--stream-pending', or nil.")
+
+(defun efrit-agent--stream-flush (&optional buffer)
+  "Render the text held for BUFFER (default the current one) now."
+  (let ((buffer (or buffer (current-buffer))))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (when efrit-agent--stream-timer
+          (cancel-timer efrit-agent--stream-timer)
+          (setq efrit-agent--stream-timer nil))
+        (when efrit-agent--stream-pending
+          (let ((text (apply #'concat (nreverse efrit-agent--stream-pending))))
+            (setq efrit-agent--stream-pending nil)
+            (efrit-agent--stream-render text)))))))
+
+(defun efrit-agent--stream-render (text)
+  "Put TEXT into the streaming message: append, or start one."
+  (if efrit-agent--streaming-message
+      (efrit-agent--stream-append-text text)
+    (efrit-agent--stream-start-message text)))
+
 (defun efrit-agent--add-claude-message (text)
   "Add a Claude message with TEXT to the conversation region.
-If there's an active streaming message, append to it.
-Otherwise start a new message.
-Claude messages appear inline without a prefix."
-  (if efrit-agent--streaming-message
-      ;; Append to existing streaming message
-      (efrit-agent--stream-append-text text)
-    ;; Start a new message
-    (efrit-agent--stream-start-message text)))
+With `efrit-agent-stream-flush-seconds' the text waits for the next
+flush (the timer, or the next non-text event) and is rendered with
+what arrived meanwhile; else it is rendered now.  Claude messages
+appear inline without a prefix."
+  (if (not efrit-agent-stream-flush-seconds)
+      (efrit-agent--stream-render text)
+    (push text efrit-agent--stream-pending)
+    (unless efrit-agent--stream-timer
+      (setq efrit-agent--stream-timer
+            (run-with-timer efrit-agent-stream-flush-seconds nil
+                            #'efrit-agent--stream-flush (current-buffer))))))
 
 (defun efrit-agent--add-error-message (text)
   "Add an error message with TEXT to the conversation region.
@@ -245,7 +290,10 @@ conversation-end marker is corrected afterwards by the caller."
 
 (defun efrit-agent--stream-end-message ()
   "End the current streaming message, adding final newlines.
-Call this when Claude's message is complete."
+Call this when Claude's message is complete.  Text still held by the
+coalescer is rendered first, so nothing of the message is lost or
+lands after what follows it."
+  (efrit-agent--stream-flush)
   (when efrit-agent--streaming-message
     (let ((inhibit-read-only t) (buffer-undo-list t)
           (end-marker (nth 2 efrit-agent--streaming-message)))
@@ -264,7 +312,11 @@ Call this when Claude's message is complete."
         ;; Update conversation end
         (set-marker efrit-agent--conversation-end (point)))
       ;; Clear streaming state
-      (setq efrit-agent--streaming-message nil))))
+      (setq efrit-agent--streaming-message nil))
+    ;; The final pass moved the input: the undo entry recorded by the
+    ;; last delta's render names old positions.  (Each delta used to
+    ;; reset it; with deltas coalesced the last reset is older.)
+    (efrit-agent--reset-undo-history)))
 
 (defcustom efrit-agent-follow-threshold 2
   "Windows whose point is within this many lines of the end keep following output.
@@ -359,6 +411,8 @@ The indicator is removed when content arrives or explicitly hidden."
   (when (and (not efrit-agent--thinking-indicator)
              efrit-agent--conversation-end
              (marker-position efrit-agent--conversation-end))
+    ;; held text goes in before the indicator line, not after it
+    (efrit-agent--stream-flush)
     (let ((inhibit-read-only t) (buffer-undo-list t)
           start-marker end-marker)
       (save-excursion

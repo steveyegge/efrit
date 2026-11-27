@@ -232,14 +232,54 @@ colour while the rest of the heading kept it (2026-10-26)."
       (_ (user-error "No link here")))))
 
 (defun efrit-markdown--linkify (start end target help)
-  "Make START..END a link to TARGET with HELP as its help-echo."
+  "Make START..END a link to TARGET with HELP as its help-echo.
+The help names the keys too: RET or mouse-1 opens; a file target
+also answers \\[xref-find-definitions] (`efrit-markdown-xref-backend')."
   (efrit-markdown--add-face start end 'efrit-markdown-link)
   (add-text-properties start end
                        (list 'efrit-markdown-target target
                              'keymap efrit-markdown-link-map
                              'mouse-face 'highlight
-                             'help-echo help
+                             'help-echo (concat help (if (consp target)
+                                                         "  (RET, mouse-1, M-.)"
+                                                       "  (RET, mouse-1)"))
                              'follow-link t)))
+
+;;;; xref: M-. on a file reference visits it, M-, comes back
+;;
+;; RET already opens a file link; xref adds the marker stack, so a
+;; citation the model gives is a hop away and back.  The backend
+;; answers only on a file target: web links and everything else fall
+;; through to the next backend (after agent-shell #933).
+
+(declare-function xref-make "xref" (summary location))
+(declare-function xref-make-file-location "xref" (file line column))
+
+(defun efrit-markdown-xref-backend ()
+  "The `efrit-markdown' xref backend when point is on a rendered file link, else nil.
+For `xref-backend-functions' (buffer-local in agent buffers)."
+  (and (consp (efrit-markdown-link-at-point)) 'efrit-markdown))
+
+(cl-defmethod xref-backend-identifier-at-point ((_backend (eql efrit-markdown)))
+  "The file reference at point as text: \"lisp/foo.el:120:4\"."
+  (pcase (efrit-markdown-link-at-point)
+    (`(,file ,line ,column . ,_)
+     (concat file (and line (format ":%d" line)) (and column (format ":%d" column))))))
+
+(cl-defmethod xref-backend-definitions ((_backend (eql efrit-markdown)) identifier)
+  "Where IDENTIFIER, a \"FILE[:LINE[:COL]]\" string, points."
+  (when (string-match "\\`\\(.*?\\)\\(?::\\([0-9]+\\)\\(?::\\([0-9]+\\)\\)?\\)?\\'" identifier)
+    (let ((file (match-string 1 identifier))
+          (line (and (match-string 2 identifier) (string-to-number (match-string 2 identifier))))
+          (col (and (match-string 3 identifier) (string-to-number (match-string 3 identifier)))))
+      (require 'xref)
+      (list (xref-make identifier
+                       ;; the model counts columns from 1, xref from 0
+                       (xref-make-file-location file (or line 1) (max 0 (1- (or col 1)))))))))
+
+(cl-defmethod xref-backend-identifier-completion-table ((_backend (eql efrit-markdown)))
+  "No fixed set of targets: nil."
+  nil)
 
 ;;;; Passes over a region
 ;;

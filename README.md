@@ -22,12 +22,16 @@ A structured, real-time view of agentic sessions with:
 - Session status and elapsed time in header-line
 - Task progress tracking (TODOs) updated by Claude
 - Conversation view with expandable tool calls (folded bodies are
-  searchable: `isearch` honours `search-invisible`)
+  searchable: `isearch` honours `search-invisible`).  Past turns fold
+  under one line; `RET` opens one, `C-u RET` opens it and expands every
+  tool row inside (closes and collapses the same way)
 - The model's answers rendered as Markdown in place: headers, emphasis,
   code blocks with the language's fontification, links, block quotes,
   pipe tables as aligned columns, images (`![alt](file-or-url)`, drawn
   in the buffer; `+` / `-` / `=` resize the one at point), and file
-  references like `lisp/efrit.el:120` that open the file
+  references like `lisp/efrit.el:120` that open the file (`RET`, or
+  `M-.` to visit with `M-,` back).  Streamed text is rendered in
+  batches (`efrit-agent-stream-flush-seconds`, 50 ms), not per delta
 - Select part of an earlier answer and `C-c C-y` quotes it into the
   input as a `>` block (queued for the next turn when one is running);
   `C-c C-z` narrows to the last turn (`C-u 3 C-c C-z` the last three),
@@ -40,7 +44,9 @@ A structured, real-time view of agentic sessions with:
   tool results (a steer the turn no longer has room for starts the
   next turn).  `M-RET` (or `C-u RET`) queues the input for the next
   turn instead.  Both are `efrit-agent-busy-submit-*-function`.  `C-c C-q`
-  lists and drops queued inputs.
+  lists and drops queued inputs.  Queued something, then wanted to
+  steer?  `M-RET` on an empty input offers to steer the newest queued
+  input into the running turn (`efrit-agent-busy-reroute-function`).
 - `@path` mentions complete over the project's files and inline the
   file for the model; images are attached.  Drag a file onto the buffer
   or paste an image to mention it (kept outside the project, under

@@ -427,12 +427,18 @@ faces mirrored to `font-lock-face', and `fontified' so font-lock leaves it."
         (when face (put-text-property pos next 'font-lock-face face))
         (setq pos next)))))
 
+(declare-function efrit-agent--stream-flush "efrit-agent-render" (&optional buffer))
+
 (defun efrit-agent--append-to-conversation (text &optional properties)
   "Append TEXT with optional PROPERTIES to the conversation region.
 Inserts just before the conversation-end marker, preserving read-only.
-Does nothing if the conversation-end marker is not initialized."
+Does nothing if the conversation-end marker is not initialized.
+Streamed text the coalescer still holds is rendered first, so a note
+or a row never lands ahead of the words that came before it."
   (when (and efrit-agent--conversation-end
              (marker-position efrit-agent--conversation-end))
+    (when (fboundp 'efrit-agent--stream-flush)
+      (efrit-agent--stream-flush))
     (efrit-agent--with-render
       ;; Insert BEFORE the thinking indicator when it is showing.  The
       ;; indicator is the last thing in the conversation, its end
@@ -649,14 +655,19 @@ Does nothing in batch mode or when `efrit-agent-auto-show' is nil."
              (not noninteractive))
     (efrit-agent-display (efrit-agent--get-buffer))))
 
+(defvar efrit-agent--stream-timer)
+
 (defun efrit-agent--cleanup-timer ()
-  "Clean up the elapsed and spinner timers when buffer is killed."
+  "Clean up the elapsed, spinner and stream-flush timers when buffer is killed."
   (when efrit-agent--elapsed-timer
     (cancel-timer efrit-agent--elapsed-timer)
     (setq efrit-agent--elapsed-timer nil))
   (when efrit-agent--spinner-timer
     (cancel-timer efrit-agent--spinner-timer)
-    (setq efrit-agent--spinner-timer nil)))
+    (setq efrit-agent--spinner-timer nil))
+  (when (bound-and-true-p efrit-agent--stream-timer)
+    (cancel-timer efrit-agent--stream-timer)
+    (setq efrit-agent--stream-timer nil)))
 
 ;;; Header-line Spinner
 ;;

@@ -479,7 +479,9 @@ Status is shown in the header-line at top of window.
   (add-hook 'kill-buffer-hook #'efrit-agent--save-session-on-kill nil t)
   (add-hook 'kill-buffer-hook #'efrit-agent--cleanup-timer nil t)
   ;; A running turn or queued inputs die with the buffer: ask first
-  (add-hook 'kill-buffer-query-functions #'efrit-agent--kill-buffer-query nil t))
+  (add-hook 'kill-buffer-query-functions #'efrit-agent--kill-buffer-query nil t)
+  ;; M-. on a rendered file reference visits it, M-, comes back
+  (add-hook 'xref-backend-functions #'efrit-markdown-xref-backend nil t))
 
 (defun efrit-agent--pending-work-description ()
   "What killing this agent buffer would lose, as a phrase, or nil.
@@ -947,15 +949,17 @@ For `buffer_create' rows that is the report buffer, shown as a popup
      ((and (stringp path) (file-exists-p path)) (find-file-other-window path))
      (t (efrit-agent-toggle-expand)))))
 
-(defun efrit-agent-toggle-expand ()
+(defun efrit-agent-toggle-expand (&optional recursive)
   "Toggle expansion of the tool call at point.
-In conversation region, expands/collapses tool calls to show input and results."
-  (interactive)
+In conversation region, expands/collapses tool calls to show input and
+results.  On a folded turn, RECURSIVE (\\[universal-argument]) opens or
+closes every tool row inside along with it."
+  (interactive "P")
   ;; Legacy activity items (efrit-agent-item-id) only existed in the
   ;; full-render layout, which no session path produces anymore; the
   ;; old fallback's full render destroyed the transcript (ef-7t0).
   (cond
-   ((eq (get-text-property (point) 'efrit-type) 'turn-fold) (efrit-agent-fold-toggle))
+   ((eq (get-text-property (point) 'efrit-type) 'turn-fold) (efrit-agent-fold-toggle recursive))
    ((efrit-agent--toggle-tool-expansion))
    (t (message "No expandable tool call at point"))))
 

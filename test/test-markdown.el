@@ -140,7 +140,32 @@ spans; paths that do not exist stay text."
                     (goto-char (1+ (string-search "thing.el:3" s)))
                     (efrit-markdown-follow-link)
                     (should (equal file opened))
-                    (should (= 3 (line-number-at-pos)))))))))
+                    (should (= 3 (line-number-at-pos))))))
+              ;; xref: the backend answers on a file link only; its
+              ;; definition is the file location, column 0-based; the
+              ;; help names the keys
+              (require 'xref)
+              (with-temp-buffer
+                (insert s)
+                (goto-char (1+ (string-search "thing.el:2" s)))
+                (should (eq 'efrit-markdown (efrit-markdown-xref-backend)))
+                (should (equal (concat file ":2:1") (xref-backend-identifier-at-point 'efrit-markdown)))
+                (let* ((defs (xref-backend-definitions 'efrit-markdown (concat file ":2:1")))
+                       (loc (xref-item-location (car defs))))
+                  (should (= 1 (length defs)))
+                  (should (equal file (xref-file-location-file loc)))
+                  (should (= 2 (xref-file-location-line loc)))
+                  (should (= 0 (xref-file-location-column loc))))
+                (should (string-match-p "M-\\." (get-text-property (point) 'help-echo)))
+                ;; off a link, and on a web link: not ours
+                (goto-char (1+ (string-search "not missing" s)))
+                (should-not (efrit-markdown-xref-backend)))
+              (with-temp-buffer
+                (insert (efrit-markdown-render-string "see https://example.org/x now"))
+                (goto-char (1+ (string-search "example" (buffer-string))))
+                (should (stringp (efrit-markdown-link-at-point)))
+                (should-not (efrit-markdown-xref-backend))
+                (should-not (string-match-p "M-\\." (get-text-property (point) 'help-echo)))))))
       (delete-directory dir t))))
 
 (ert-deftest test-markdown-block-quotes ()

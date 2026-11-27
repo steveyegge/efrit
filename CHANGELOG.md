@@ -28,6 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.25.0] - 2026-11-27
+
+Four things taken from agent-shell 0.98 (xenodium, 2026-11-20); the rest of that release efrit had or does not apply to it.
+
+### Added
+
+- `M-RET` on an empty input while a turn runs offers to steer the newest queued input into the running turn: it leaves the queue, its line turns from ⋯ to ↳ where it stands, the model reads it with its next tool results (`efrit-agent-busy-reroute-function`, `efrit-agent-steer-last-queued`)
+- `M-.` on a rendered file reference (`lisp/foo.el:120:4`) visits it through xref, so `M-,` comes back; web links and plain text fall through to the next backend (`efrit-markdown-xref-backend`, buffer-local in agent buffers).  Link tooltips name the keys
+- `C-u RET` on a folded turn opens it and expands every tool row inside, or closes it and collapses them (`efrit-agent-fold-toggle` RECURSIVE, `efrit-agent-fold-set-rows`); plain `RET` leaves the rows as they were
+
+### Changed
+
+- Streamed text is rendered in batches: deltas within `efrit-agent-stream-flush-seconds` (50 ms; nil = each delta) are held and rendered as one Markdown pass.  Anything else that writes to the conversation (a tool row, a note, the thinking line, the end of the message) renders what is held first, so the buffer order is the event order.  Rendering from the watermark on every delta re-ran the passes and scrolled dozens of times per line
+
 ## [0.24.0] - 2026-11-21
 
 ### Added

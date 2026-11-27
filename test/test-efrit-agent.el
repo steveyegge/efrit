@@ -255,6 +255,54 @@ body while the arrows said collapsed (2026-11-10)."
             (efrit-agent--toggle-tool-expansion)
             (should (equal (list t nil (efrit-agent--char 'expand-expanded)) (row-state a)))))))))
 
+(ert-deftest test-efrit-agent-fold-toggle-recursive-follows-the-rows ()
+  "C-u RET on a folded turn opens it and expands every tool row inside;
+C-u RET again closes it and collapses them.  Plain RET leaves the rows
+as they were.  The user's per-row choice is recorded, as a single
+toggle records it."
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (let ((session (efrit-agent-repl-session))
+          (efrit-agent-question-menu nil)
+          (efrit-agent-display-mode 'smart))
+      (cl-letf (((symbol-function 'efrit-agent--auto-save-session) #'ignore))
+        (efrit-agent--add-user-message "scan")
+        (let ((a (efrit-agent-show-tool-start "buffer_scan" nil))
+              (b (efrit-agent-show-tool-start "read_file" nil)))
+          (efrit-agent-show-tool-result a "ok a" t 0.1)
+          (efrit-agent-show-tool-result b "ok b" t 0.1)
+          (efrit-agent-stream-content "Done.")
+          (efrit-agent-stream-end)
+          (efrit-repl-session-set-status session 'idle)
+          (efrit-agent--on-turn-complete session "end_turn")
+          (cl-flet ((expanded (id) (and (get-text-property (car (efrit-agent--find-tool-region id))
+                                                           'efrit-tool-expanded)
+                                        t))
+                    (fold () (goto-char (text-property-any (point-min) (point-max) 'efrit-type 'turn-fold))))
+            (should-not (expanded a))
+            (should-not (expanded b))
+            ;; C-u RET: open and expand all
+            (fold)
+            (efrit-agent-toggle-expand '(4))
+            (should (get-text-property (point) 'efrit-fold-open))
+            (should (expanded a))
+            (should (expanded b))
+            (when efrit-agent--expansion-state
+              (should (gethash a efrit-agent--expansion-state)))
+            ;; C-u RET: close and collapse all
+            (fold)
+            (efrit-agent-toggle-expand '(4))
+            (should-not (get-text-property (point) 'efrit-fold-open))
+            (should-not (expanded a))
+            (should-not (expanded b))
+            ;; plain RET opens the turn, the rows stay collapsed
+            (fold)
+            (efrit-agent-toggle-expand)
+            (should (get-text-property (point) 'efrit-fold-open))
+            (should-not (expanded a))
+            (should-not (expanded b))))))))
+
 (ert-deftest test-efrit-agent-question-options-are-widgets ()
   "A question's options are wid-edit widgets, one per line: a push-button
 each for a single choice (pressing one answers), checkboxes plus a
@@ -678,6 +726,63 @@ gives a fresh session in the same windows and drops the queue."
       (should-not (string-match-p "second answer" (buffer-string)))
       (should (efrit-agent--in-input-region-p)))))
 
+(ert-deftest test-efrit-agent-stream-deltas-are-coalesced ()
+  "Deltas within `efrit-agent-stream-flush-seconds' render as one pass;
+the timer renders them; a note, a tool row, the thinking line or the
+end of the message render what is held first, so the buffer order is
+the event order; nil renders every delta at once."
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (let ((renders 0) (efrit-markdown-enabled nil))
+      (cl-letf* ((real (symbol-function 'efrit-agent--stream-render))
+                 ((symbol-function 'efrit-agent--stream-render)
+                  (lambda (text) (cl-incf renders) (funcall real text))))
+        ;; held: nothing in the buffer yet, one timer
+        (let ((efrit-agent-stream-flush-seconds 60))
+          (efrit-agent--add-claude-message "one ")
+          (efrit-agent--add-claude-message "two ")
+          (should (= 0 renders))
+          (should (timerp efrit-agent--stream-timer))
+          (should-not (string-search "one" (buffer-string)))
+          ;; a note flushes first and lands after the text
+          (efrit-agent--append-to-conversation "NOTE\n" '(efrit-type note))
+          (should (= 1 renders))
+          (should-not efrit-agent--stream-timer)
+          (let ((s (buffer-string)))
+            (should (< (string-search "one two" s) (string-search "NOTE" s))))
+          ;; more text, then the thinking line: text first
+          (efrit-agent--add-claude-message "three")
+          (efrit-agent--show-thinking "waiting")
+          (should (= 2 renders))
+          (let ((s (buffer-string)))
+            (should (< (string-search "three" s) (string-search "waiting" s))))
+          (efrit-agent--hide-thinking)
+          ;; the end of the message flushes too
+          (efrit-agent--add-claude-message " four")
+          (efrit-agent--stream-end-message)
+          (should (= 3 renders))
+          (should (string-search "three four" (buffer-string)))
+          (should-not efrit-agent--streaming-message))
+        ;; the timer: a short window, deltas, then the timer fires
+        (let ((efrit-agent-stream-flush-seconds 0.01))
+          (efrit-agent--add-claude-message "tick ")
+          (efrit-agent--add-claude-message "tock")
+          (should (= 3 renders))
+          (let ((deadline (+ (float-time) 2)))
+            (while (and efrit-agent--stream-timer (< (float-time) deadline))
+              (sleep-for 0.02)))
+          (should (= 4 renders))
+          (should (string-search "tick tock" (buffer-string)))
+          (efrit-agent--stream-end-message))
+        ;; nil: every delta renders at once, no timer
+        (let ((efrit-agent-stream-flush-seconds nil))
+          (efrit-agent--add-claude-message "a")
+          (efrit-agent--add-claude-message "b")
+          (should (= 6 renders))
+          (should-not efrit-agent--stream-timer)
+          (efrit-agent--stream-end-message))))))
+
 (ert-deftest test-efrit-agent-streamed-markdown-renders-in-place ()
   "Chunks of Markdown streamed into the agent buffer come out rendered:
 markup gone, faces on, the conversation-end marker after the message,
@@ -1036,6 +1141,47 @@ rendered as Markdown)."
       (efrit-agent-busy-submit-queue "later")
       (should efrit-agent--thinking-indicator)
       (efrit-agent--hide-thinking))))
+
+(ert-deftest test-efrit-agent-m-ret-on-empty-input-steers-the-newest-queued ()
+  "M-RET with nothing typed while a turn runs offers to steer the newest
+queued input: it leaves the queue, its transcript line turns from ⋯
+into ↳ in place, and a `steer' event carries it to the loop.  With text
+typed, M-RET sends that text the override way as before; idle, or with
+an empty queue, it says so and changes nothing."
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (let ((session (efrit-agent-repl-session)) (steered nil))
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+        ;; idle: nothing happens
+        (should-error (efrit-agent-steer-last-queued) :type 'user-error)
+        (efrit-repl-loop-hold session)
+        ;; busy, empty queue
+        (should-error (efrit-agent-steer-last-queued) :type 'user-error)
+        (efrit-agent-busy-submit-queue "first")
+        (efrit-agent-busy-submit-queue "second")
+        (should (equal '("first" "second") (efrit-repl-session-queue session)))
+        (let ((sub (lambda (e) (push (alist-get :text e) steered))))
+          (efrit-subscribe 'steer sub)
+          (unwind-protect
+              (progn
+                ;; the key path: empty input, M-RET
+                (efrit-agent--clear-input)
+                (efrit-agent-input-send-override)
+                (should (equal '("second") steered))
+                (should (equal '("first") (efrit-repl-session-queue session)))
+                (should (efrit-agent--find-user-message "second" 'steer))
+                (should-not (efrit-agent--find-user-message "second" 'queued))
+                (should (efrit-agent--find-user-message "first" 'queued))
+                ;; the line stayed where it was: after "first"
+                (should (< (car (efrit-agent--find-user-message "first" 'queued))
+                           (car (efrit-agent--find-user-message "second" 'steer))))
+                ;; with text typed, M-RET sends the text the override way
+                (goto-char (point-max)) (insert "typed")
+                (efrit-agent-input-send-override)
+                (should (equal '("first" "typed") (efrit-repl-session-queue session)))
+                (should (equal '("second") steered)))
+            (efrit-unsubscribe 'steer sub)))))))
 
 (ert-deftest test-efrit-agent-lines-drawn-under-the-thinking-indicator-survive-it ()
   "A queued or steer line (or a note) drawn while the thinking indicator
