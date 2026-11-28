@@ -72,6 +72,18 @@ a fix to the reloader takes effect in the same invocation.")
                   (symbol-file feature 'provide))))
     (and file (file-name-sans-extension file))))
 
+(defun efrit-reload--source-file (feature)
+  "The .el source of FEATURE, or nil.
+`load' of a bare name prefers a byte- or native-compiled copy when one
+looks newer; with native compilation the old source's .eln in the cache
+won that race after a `git pull', so a reload ran the old code and
+reported the old version (nngmail, 2026-11-27).  Naming the .el leaves
+no choice."
+  (when-let* ((base (efrit-reload--library-file feature))
+              (el (concat base ".el"))
+              ((file-exists-p el)))
+    el))
+
 (defun efrit-reload-keymap-variables ()
   "The bound `efrit-...-map' variables that hold keymaps."
   (let ((out nil))
@@ -207,10 +219,10 @@ that fail to load are reported at the end; the rest still load."
   ;; instead of one restart later.  The re-entered call sees the flag
   ;; and does the real work.
   (if (and (not efrit-reload--self-reloaded)
-           (efrit-reload--library-file 'efrit-reload))
+           (efrit-reload--source-file 'efrit-reload))
       (let ((efrit-reload--self-reloaded t)
             (load-prefer-newer t))
-        (load (efrit-reload--library-file 'efrit-reload) nil t)
+        (load (efrit-reload--source-file 'efrit-reload) nil t)
         (funcall 'efrit-reload verbose))
     (efrit-reload--run verbose)))
 
@@ -281,7 +293,9 @@ re-run either)."
                (t
                 (condition-case err
                     (progn
-                      (load file nil (not verbose))
+                      ;; the .el by name when there is one: a bare name
+                      ;; could hand `load' a stale .eln
+                      (load (or (efrit-reload--source-file feature) file) nil (not verbose))
                       (cl-incf loaded))
                   (error
                    (push (cons feature (error-message-string err)) failed)))))))
