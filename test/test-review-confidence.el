@@ -64,6 +64,41 @@
       ;; remote paths have no pattern
       (should-not (efrit-grant-history-pattern 'read "/ssh:h:/etc/x")))))
 
+(ert-deftest test-rc-history-remembers-who-answered-from-a-paired-device ()
+  "An answer given from another Emacs (efrit-sync) is stored with the
+device label, survives the JSON round trip, counts like any other in
+the strength, and the reviewer's words name the device.  Older files
+without `by' load as local answers."
+  (test-rc--isolated
+    (let ((p (expand-file-name "a" repo)))
+      (efrit-grant-history-record 'read p 'session nil "laptop")
+      (efrit-grant-history-record 'read p 'once)
+      (efrit-grant-history-record 'read p 'project nil "laptop")
+      (setq efrit-grant-history--table nil)
+      (let ((events (efrit-grant-history-events 'read p)))
+        (should (= 3 (length events)))
+        (should (equal "laptop" (efrit-grant-history-event-by (car events))))
+        (should-not (efrit-grant-history-event-by (cadr events)))
+        (should (equal '(project once session) (mapcar #'efrit-grant-history-event-scope events))))
+      (let ((st (efrit-grant-history-strength 'read p)))
+        (should (= 2 (plist-get st :remote)))
+        (should (equal '("laptop") (plist-get st :remote-by)))
+        (should (< (abs (- 6.0 (plist-get st :yes))) 0.01))
+        (should (string-match-p "2 from laptop" (efrit-review-confidence--history-words st))))
+      (should (= 2 (plist-get (efrit-grant-history-lookup 'read p) :remote)))
+      ;; a file written before 0.28: events without `by'
+      (with-temp-file (efrit-grant-history-file)
+        (insert (json-encode `((version . 2)
+                               (entries . (((key . ,(efrit-grant-history-pattern 'read p))
+                                            (events . (((scope . "session") (at . "2026-01-01T00:00:00+0000")))))))))))
+      (setq efrit-grant-history--table nil)
+      (let ((events (efrit-grant-history-events 'read p)))
+        (should (= 1 (length events)))
+        (should-not (efrit-grant-history-event-by (car events)))
+        (should (= 0 (plist-get (efrit-grant-history-strength 'read p) :remote)))
+        (should-not (string-match-p "from" (efrit-review-confidence--history-words
+                                            (efrit-grant-history-strength 'read p))))))))
+
 (ert-deftest test-rc-scope-and-age-weigh-the-answers ()
   "A saved grant counts 3, a session 2, a once 1; an answer from one half-life
 ago counts half; with the half-life off nothing fades."

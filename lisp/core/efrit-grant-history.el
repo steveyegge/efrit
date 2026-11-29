@@ -76,8 +76,11 @@ nil: answers never fade."
 (defconst efrit-grant-history--file-name "grant-history.json")
 
 (defvar efrit-grant-history--table nil
-  "Key string -> list of events (SCOPE . TIME-STRING), newest first; nil before loading.
-SCOPE is `project', `session', `once' or `denied'.")
+  "Key string -> list of events (SCOPE TIME-STRING . BY), newest first; nil before loading.
+SCOPE is `project', `session', `once' or `denied'.  BY is nil for an
+answer given at this keyboard, else the label of the paired device that
+answered (efrit-sync): the reviewer's facts say who granted, and a
+person reading the history can tell a laptop's yes from their own.")
 
 (defun efrit-grant-history-file ()
   (efrit-config-data-file efrit-grant-history--file-name))
@@ -132,14 +135,18 @@ Returns a string, or nil for targets no pattern should ever cover
                   (when (stringp key)
                     (puthash key
                              (if events
-                                 (mapcar (lambda (e) (cons (intern (alist-get 'scope e)) (alist-get 'at e)))
+                                 (mapcar (lambda (e) (efrit-grant-history--event
+                                                      (intern (alist-get 'scope e)) (alist-get 'at e)
+                                                      (alist-get 'by e)))
                                          events)
                                ;; version 1 kept counts: replay them as
                                ;; session-strength grants and denials at
                                ;; the last-seen time
                                (let ((at (alist-get 'last entry)) (out nil))
-                                 (dotimes (_ (or (alist-get 'granted entry) 0)) (push (cons 'session at) out))
-                                 (dotimes (_ (or (alist-get 'denied entry) 0)) (push (cons 'denied at) out))
+                                 (dotimes (_ (or (alist-get 'granted entry) 0))
+                                   (push (efrit-grant-history--event 'session at) out))
+                                 (dotimes (_ (or (alist-get 'denied entry) 0))
+                                   (push (efrit-grant-history--event 'denied at) out))
                                  out))
                              efrit-grant-history--table)))))
           (error (efrit-log 'warn "grant history: could not read %s: %s"
@@ -150,7 +157,12 @@ Returns a string, or nil for targets no pattern should ever cover
   (let ((file (efrit-grant-history-file)) (entries nil))
     (maphash (lambda (k v)
                (push `((key . ,k)
-                       (events . ,(mapcar (lambda (e) `((scope . ,(symbol-name (car e))) (at . ,(cdr e)))) v)))
+                       (events . ,(mapcar (lambda (e)
+                                            (append `((scope . ,(symbol-name (efrit-grant-history-event-scope e)))
+                                                      (at . ,(efrit-grant-history-event-at e)))
+                                                    (when (efrit-grant-history-event-by e)
+                                                      `((by . ,(efrit-grant-history-event-by e))))))
+                                          v)))
                      entries))
              efrit-grant-history--table)
     (condition-case err
@@ -161,14 +173,24 @@ Returns a string, or nil for targets no pattern should ever cover
       (error (efrit-log 'warn "grant history: could not write %s: %s"
                         file (error-message-string err))))))
 
-(defun efrit-grant-history-record (cap target answer &optional at)
+(defun efrit-grant-history--event (scope at &optional by)
+  "An event: SCOPE at time string AT, answered BY (a device label, or nil here)."
+  (cons scope (cons at (and (stringp by) (not (string-empty-p by)) by))))
+
+(defun efrit-grant-history-event-scope (event) (car event))
+(defun efrit-grant-history-event-at (event) (cadr event))
+(defun efrit-grant-history-event-by (event) (cddr event))
+
+(defun efrit-grant-history-record (cap target answer &optional at by)
   "Record that the user gave ANSWER (`once', `session', `project', or nil) for CAP on TARGET.
-AT is the time string (default now); tests use it to age events."
+AT is the time string (default now); tests use it to age events.  BY
+names the paired device that answered (efrit-sync), nil for this
+keyboard."
   (when efrit-grant-history-enabled
     (when-let* ((key (efrit-grant-history-pattern cap target)))
       (let* ((table (efrit-grant-history--load))
              (scope (if (memq answer '(once session project)) answer 'denied))
-             (events (cons (cons scope (or at (format-time-string "%FT%T%z")))
+             (events (cons (efrit-grant-history--event scope (or at (format-time-string "%FT%T%z")) by)
                            (gethash key table))))
         (when (> (length events) efrit-grant-history-max-events)
           (setq events (seq-take events efrit-grant-history-max-events)))
@@ -177,7 +199,8 @@ AT is the time string (default now); tests use it to age events."
         events))))
 
 (defun efrit-grant-history-events (cap target)
-  "The events (SCOPE . TIME) for CAP on TARGET, newest first, or nil."
+  "The events (SCOPE TIME . BY) for CAP on TARGET, newest first, or nil.
+Read them with `efrit-grant-history-event-scope', `-at', `-by'."
   (when-let* ((key (efrit-grant-history-pattern cap target)))
     (gethash key (efrit-grant-history--load))))
 
@@ -191,25 +214,32 @@ AT is the time string (default now); tests use it to age events."
 
 (defun efrit-grant-history-strength (cap target)
   "What the user's past answers for CAP on TARGET add up to today.
-A plist (:yes Y :no N :net Y-N :count C :last TIME): Y and N are the
-decayed, scope-weighted sums of grants and denials.  Nil when nothing
-was recorded."
+A plist (:yes Y :no N :net Y-N :count C :last TIME :remote R): Y and N
+are the decayed, scope-weighted sums of grants and denials; R is how
+many of the events were answered from a paired device, with
+`:remote-by' the labels seen.  Nil when nothing was recorded."
   (when-let* ((events (efrit-grant-history-events cap target)))
-    (let ((yes 0.0) (no 0.0))
+    (let ((yes 0.0) (no 0.0) (remote 0) (labels nil))
       (dolist (e events)
-        (let ((w (* (or (alist-get (car e) efrit-grant-history-scope-weights) 0.0)
-                    (efrit-grant-history--decay (cdr e)))))
-          (if (eq (car e) 'denied) (cl-incf no (- w)) (cl-incf yes w))))
-      (list :yes yes :no no :net (- yes no) :count (length events) :last (cdar events)))))
+        (let ((w (* (or (alist-get (efrit-grant-history-event-scope e) efrit-grant-history-scope-weights) 0.0)
+                    (efrit-grant-history--decay (efrit-grant-history-event-at e)))))
+          (if (eq (efrit-grant-history-event-scope e) 'denied) (cl-incf no (- w)) (cl-incf yes w)))
+        (when-let* ((by (efrit-grant-history-event-by e)))
+          (cl-incf remote)
+          (cl-pushnew by labels :test #'equal)))
+      (list :yes yes :no no :net (- yes no) :count (length events)
+            :last (efrit-grant-history-event-at (car events))
+            :remote remote :remote-by (nreverse labels)))))
 
 (defun efrit-grant-history-lookup (cap target)
   "Counts for CAP on TARGET as (:granted N :denied N :last TIME), or nil.
 Raw counts, undecayed: for display and tests.  The reviewer reads
 `efrit-grant-history-strength'."
   (when-let* ((events (efrit-grant-history-events cap target)))
-    (list :granted (cl-count-if-not (lambda (e) (eq (car e) 'denied)) events)
-          :denied (cl-count-if (lambda (e) (eq (car e) 'denied)) events)
-          :last (cdar events))))
+    (list :granted (cl-count-if-not (lambda (e) (eq (efrit-grant-history-event-scope e) 'denied)) events)
+          :denied (cl-count-if (lambda (e) (eq (efrit-grant-history-event-scope e) 'denied)) events)
+          :last (efrit-grant-history-event-at (car events))
+          :remote (cl-count-if #'efrit-grant-history-event-by events))))
 
 (defun efrit-grant-history-forget ()
   "Drop the whole history (tests, or a fresh start)."

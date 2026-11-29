@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.28.0] - 2026-11-29
+
+### Added
+
+- efrit-sync over TLS (`efrit-sync-tls.el`), for a device that cannot ssh to the host.  Emacs cannot terminate TLS as a server, so the host runs `socat` (argv, no shell) in front of its Unix socket: `openssl-listen` on `efrit-sync-tls-bind`:`efrit-sync-tls-port`, every connection forwarded to the same socket the ssh peers use, same handshake, scopes and commands.  The bind address must be named (`0.0.0.0` and `::` are refused).  The certificate is self-signed, made once with `openssl` (EC P-256, key 0600); a peer trusts it by SHA-256 fingerprint, pinned at pairing: `efrit-sync-pair` prints `CODE@HOST:PORT#PREFIX` when the listener is up, `efrit-sync-connect` takes that code (or `tls:HOST:PORT` once pinned), checks the prefix on the first connection, stores the pin in `pins.json`, and closes any later connection whose certificate differs before the handshake starts; `efrit-sync-tls-forget-pin` when the host made a new certificate on purpose.  The Network Security Manager is bypassed for these opens, since the pin is the check
+- The peer's folder menu lists the host's other agent directories and moves the agent among them: the host sends labels (a directory's last component, with its parent when two agree), never paths, and `session.set` with `directory` takes a label
+- The grant history remembers who answered: an answer from a paired device is stored with its label, survives older files without one, counts like any other, and the reviewer's history line says `N from DEVICE` so a grant nobody remembers giving here is traceable
+- `efrit-sync-devices` shows the host's listeners, which devices are connected now and what each watches, and the keys
+
 ## [0.27.0] - 2026-11-29
 
 ### Added

@@ -277,12 +277,19 @@ A fact named `blocked' means no score may grant this."
   "ST (from `efrit-grant-history-strength') in words for the reviewer and the note."
   (let* ((events (plist-get st :count))
          (last (plist-get st :last))
+         (remote (or (plist-get st :remote) 0))
          (age (and last (ignore-errors (/ (float-time (time-since (date-to-time last))) 86400.0)))))
-    (format "%d past answer(s), strength %.1f for / %.1f against%s"
+    (format "%d past answer(s), strength %.1f for / %.1f against%s%s"
             events (plist-get st :yes) (plist-get st :no)
             (cond ((null age) "")
                   ((< age 1) ", last today")
-                  (t (format ", last %d day(s) ago" (round age)))))))
+                  (t (format ", last %d day(s) ago" (round age))))
+            ;; answers from a paired device count the same; the
+            ;; reviewer and the note say so, so a yes nobody remembers
+            ;; giving here is traceable (efrit-sync)
+            (if (> remote 0)
+                (format ", %d from %s" remote (string-join (plist-get st :remote-by) "/"))
+              ""))))
 
 (defun efrit-review-confidence-score (facts)
   "The computed confidence 0..1 for FACTS; 0 when any fact is `blocked'."

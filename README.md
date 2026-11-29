@@ -112,13 +112,18 @@ answer from any keyboard wins — the transcript on both sides says who.
 The host runs every command through the same functions its own keys
 call and checks the scopes first; a `⇄ HOST` button in the header
 names the link.  The link is the host's Unix socket (mode 0600)
-forwarded over ssh with your own ssh config; each Emacs has an Ed25519
-device key (`ssh-keygen`), the host keeps the paired devices with their
-scopes in `.efrit/sync/devices.json`, and `M-x efrit-sync-devices`
-revokes one.  Nothing Lisp crosses the wire: frames are JSON, events
-are allowlisted per field.  `docs/sync-design.md` has the plan: TLS
-with a pinned certificate, shared editing of ordinary buffers, and T3
-Code interop.
+forwarded over ssh with your own ssh config, or TLS for a device
+without ssh to the host: set `efrit-sync-tls-bind` to a VPN or
+loopback address on the host (never every interface) and `socat`
+fronts the socket with a self-signed certificate; the pairing code
+then reads `CODE@HOST:PORT#PREFIX`, the peer pins the certificate's
+fingerprint on first use and refuses any other after.  Each Emacs has
+an Ed25519 device key (`ssh-keygen`), the host keeps the paired
+devices with their scopes in `.efrit/sync/devices.json`, and `M-x
+efrit-sync-devices` shows who is connected and revokes one.  Nothing
+Lisp crosses the wire: frames are JSON, events are allowlisted per
+field.  `docs/sync-design.md` has the plan: shared editing of
+ordinary buffers and T3 Code interop.
 
 **Several agent buffers** (`efrit-agent-instances-mode`): one buffer
 per project, `*efrit[proj]*`; `C-u M-x efrit` opens another instance,

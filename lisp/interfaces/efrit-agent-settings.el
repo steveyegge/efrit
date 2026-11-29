@@ -368,14 +368,25 @@ grants in another (2026-10-16; tzz 2026-11-21: the two are confused)."
     (user-error "The target buffer has no file, so no project to adopt")))
 
 (defun efrit-agent-settings--remote-directory-menu (meta)
-  "The folder menu of a remote session: the host's directory name; nothing to pick.
-The host sends the directory's last component, not a path, and takes
-only directories it already works in (`session.set' with
-\"directory\"); the list of those is not sent in 0.27, so the menu is
-a readout."
-  (let ((menu (make-sparse-keymap "Where the host's agent works")))
+  "The folder menu of a remote session: the host's directory, and the others it works in.
+The host sends labels (a directory's last component, with its parent
+when two agree), never paths; picking one sends `session.set' with
+the label and the host maps it back.  A directory the host does not
+already work in cannot be chosen from here, by design."
+  (let* ((current (alist-get 'directory meta))
+         (choices (let ((d (alist-get 'directories meta)))
+                    (cl-remove-if (lambda (l) (equal l current)) (if (vectorp d) (append d nil) d))))
+         (menu (make-sparse-keymap "Where the host's agent works")))
+    ;; define-key prepends: last entries first
+    (when choices
+      (dolist (label (reverse choices))
+        (define-key menu (vector (intern (concat "dir:" label)))
+                    `(menu-item ,(format "   %s" label)
+                                (lambda () (interactive) (efrit-agent-settings--set "directory" ,label)))))
+      (define-key menu [choices-label] '(menu-item "   the host's other agent directories:" ignore :enable nil))
+      (define-key menu [sep] '(menu-item "--")))
     (define-key menu [what]
-                `(menu-item ,(format "📁 %s (on the host)" (alist-get 'directory meta)) ignore :enable nil))
+                `(menu-item ,(format "📁 %s (on the host)" current) ignore :enable nil))
     (define-key menu [explain]
                 '(menu-item "   tools, shell and grants of the host's agent run there" ignore :enable nil))
     menu))

@@ -1666,10 +1666,14 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
                            ;; a standing N from earlier this turn: no prompt
                            (not (eq (efrit-sandbox-turn-answer) 'deny-all))
                            (efrit-sandbox--ask-without-clock req))))
-          ;; what the user answered feeds the reviewer's confidence next time
+          ;; what the user answered feeds the reviewer's confidence next
+          ;; time, with the paired device that answered when it was not
+          ;; this keyboard (efrit-sync)
           (when (and (fboundp 'efrit-grant-history-record)
                      (not (eq (efrit-sandbox-turn-answer) 'abort)))
-            (ignore-errors (efrit-grant-history-record cap ctarget scope)))
+            (ignore-errors (efrit-grant-history-record cap ctarget scope nil
+                                                       (and (fboundp 'efrit-prompt-answered-by)
+                                                            (efrit-prompt-answered-by)))))
           ;; q in the prompt: this tool is interrupted, the loop ends
           ;; the turn the way it does for C-g
           (when (eq (efrit-sandbox-turn-answer) 'abort)
