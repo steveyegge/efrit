@@ -408,10 +408,13 @@ the full e\")."
 ;;;; Events
 
 (defun efrit-agent-ring--buffer-of (event)
+  "The buffer EVENT concerns: a peer buffer for a remote event, else the session's."
   (when-let* ((id (alist-get :session-id event)))
-    (or (and (fboundp 'efrit-agent-buffer-for) (efrit-agent-buffer-for id))
-        (when-let* ((s (and (fboundp 'efrit-repl-session-get) (efrit-repl-session-get id))))
-          (efrit-repl-session-buffer s)))))
+    (if (alist-get :remote event)
+        (and (fboundp 'efrit-agent--event-buffer) (efrit-agent--event-buffer event))
+      (or (and (fboundp 'efrit-agent-buffer-for) (efrit-agent-buffer-for id))
+          (when-let* ((s (and (fboundp 'efrit-repl-session-get) (efrit-repl-session-get id))))
+            (efrit-repl-session-buffer s))))))
 
 (defun efrit-agent-ring--last-turn-start (buffer)
   "Where the last user line of BUFFER starts, or nil."

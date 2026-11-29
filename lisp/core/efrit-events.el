@@ -305,6 +305,143 @@ quits the waiting tool as it would at the prompt itself."
       (efrit-with-user-waiting
         (sit-for efrit-prompt-queue-poll-seconds)))))
 
+;;; Prompts answered from elsewhere
+;;
+;; A modal prompt (the sandbox menu, the limits menu, a question menu,
+;; the diff preview) waits in a `recursive-edit' until a key answers
+;; it.  Another Emacs watching the session (efrit-sync) may answer
+;; instead: the prompt publishes itself with an id and its options
+;; (`prompt' event); the prompt's body registers the function that
+;; applies an answer the way its keys do (`efrit-prompt-register-
+;; answerer'); a remote answer arrives through `efrit-prompt-answer-
+;; remote', which runs that function from a timer, i.e. from the
+;; command loop, exactly where a key would have run it.  The first
+;; answer wins; the answer is attributed (`:by') in the
+;; `prompt-answered' event so the transcript and the grant history
+;; say who decided.  Nothing here times out or answers by itself.
+
+(defvar efrit-prompt--open nil
+  "The open prompt: plist (:id :label :kind :options :session-id :answerer), or nil.
+One at a time, as `efrit-prompt--owner' enforces.")
+
+(defvar efrit-prompt--last-by nil
+  "The device label that answered the latest prompt from outside, or nil.
+Cleared when a prompt opens; read by the prompt's caller after the
+prompt turn returns, to attribute the outcome.")
+
+(defvar efrit-prompt--counter 0)
+
+(defun efrit-prompt-open-p (&optional id)
+  "Non-nil when a prompt is open (and, with ID, when it is that one)."
+  (and efrit-prompt--open
+       (or (null id) (equal id (plist-get efrit-prompt--open :id)))))
+
+(defun efrit-prompt-current-id ()
+  "The id of the open prompt, or nil."
+  (plist-get efrit-prompt--open :id))
+
+(defun efrit-prompt-current ()
+  "The open prompt's public description: plist (:id :label :kind :detail :options :session-id), or nil.
+OPTIONS are (NAME LABEL) pairs with string names, as the `prompt'
+event carries them.  A host sends this to a peer that subscribes
+while the prompt is up."
+  (when efrit-prompt--open
+    (list :id (plist-get efrit-prompt--open :id)
+          :label (plist-get efrit-prompt--open :label)
+          :kind (plist-get efrit-prompt--open :kind)
+          :detail (plist-get efrit-prompt--open :detail)
+          :options (efrit-prompt--options-for-wire (plist-get efrit-prompt--open :options))
+          :session-id (plist-get efrit-prompt--open :session-id))))
+
+(defun efrit-prompt--options-for-wire (options)
+  "OPTIONS, (VALUE . LABEL) pairs, as (NAME LABEL) lists with string names."
+  (mapcar (lambda (o) (list (format "%s" (car o)) (cdr o))) options))
+
+(defun efrit-prompt-register-answerer (fn &optional options kind detail)
+  "Register FN to apply an answer to the open prompt from outside.
+FN is called with the answer (one of OPTIONS' values, or whatever
+the prompt's keys would set) in the command loop, and must do what
+the key does: record the answer and leave the wait.  OPTIONS is a
+list of (VALUE . LABEL) a remote menu may show; KIND names the prompt
+family (`sandbox', `limits', `question', `preview'); DETAIL is text.
+Publishes the `prompt' event with it all, so a watcher can render the
+prompt.  A prompt that never registers can be seen but not answered
+remotely."
+  (when efrit-prompt--open
+    (setq efrit-prompt--open
+          (plist-put (plist-put (plist-put (plist-put efrit-prompt--open :answerer fn)
+                                           :options options)
+                                :kind kind)
+                     :detail detail))
+    (efrit-publish 'prompt
+                   (list (cons :prompt-id (plist-get efrit-prompt--open :id))
+                         (cons :label (plist-get efrit-prompt--open :label))
+                         (cons :kind kind)
+                         (cons :detail detail)
+                         (cons :options (efrit-prompt--options-for-wire options))
+                         (cons :session-id (plist-get efrit-prompt--open :session-id))))))
+
+(defun efrit-prompt--option-value (name options)
+  "The value whose NAME (a string) is in OPTIONS, or the symbol `efrit-prompt--unknown'."
+  (let ((cell (cl-find name options :key (lambda (o) (format "%s" (car o))) :test #'equal)))
+    (if cell (car cell) 'efrit-prompt--unknown)))
+
+(defun efrit-prompt--apply-later (fn value id)
+  "Call FN with VALUE from the command loop (a timer), logging an error.
+Tests stub this to apply at once."
+  (run-at-time 0 nil (lambda ()
+                       (condition-case err (funcall fn value)
+                         (error (efrit-log 'warn "remote answer to %s failed: %s" id (error-message-string err)))))))
+
+(defun efrit-prompt-answer-remote (id answer by)
+  "Answer the open prompt ID with ANSWER on behalf of BY (a device label).
+ANSWER names one of the registered options (a string), or is a list
+of such names for a multiple choice; without registered options it is
+passed to the answerer as it is.  Returns `ok' when the answer was
+handed to the prompt, `stale' when ID is not the open prompt (someone
+answered first, or it closed), `unanswerable' when the prompt
+registered no answerer, `unknown-option' when ANSWER names nothing
+offered.  The answer is applied from a timer so the prompt's own code
+runs in the command loop, as it does for a key.  First answer wins:
+the prompt is marked answered here, so a second remote answer is
+stale even before the timer runs."
+  (cond
+   ((not (efrit-prompt-open-p id)) 'stale)
+   ((plist-get efrit-prompt--open :answered-by) 'stale)
+   ((null (plist-get efrit-prompt--open :answerer)) 'unanswerable)
+   (t
+    (let* ((options (plist-get efrit-prompt--open :options))
+           (value (cond ((null options) answer)
+                        ((stringp answer) (efrit-prompt--option-value answer options))
+                        ;; several names: a multiple choice; an empty
+                        ;; list names nothing and is refused, not a
+                        ;; silent "no"
+                        ((and (consp answer) (cl-every #'stringp answer))
+                         (mapcar (lambda (a) (efrit-prompt--option-value a options)) answer))
+                        (t 'efrit-prompt--unknown)))
+           (fn (plist-get efrit-prompt--open :answerer)))
+      (if (or (eq value 'efrit-prompt--unknown)
+              (and (listp value) (memq 'efrit-prompt--unknown value)))
+          'unknown-option
+        (setq efrit-prompt--open (plist-put efrit-prompt--open :answered-by by)
+              efrit-prompt--last-by by)
+        (efrit-log 'info "prompt %s answered by %s: %S" id by value)
+        (efrit-publish 'prompt-answered
+                       (list (cons :prompt-id id) (cons :answer (format "%s" value)) (cons :by by)
+                             (cons :label (plist-get efrit-prompt--open :label))
+                             (cons :session-id (plist-get efrit-prompt--open :session-id))))
+        (efrit-publish 'note
+                       (list (cons :text (format "⇄ %s answered %s: %s" by (plist-get efrit-prompt--open :label) value))
+                             (cons :face 'shadow) (cons :kind 'sync)
+                             (cons :session-id (plist-get efrit-prompt--open :session-id))))
+        (efrit-prompt--apply-later fn value id)
+        'ok)))))
+
+(defun efrit-prompt-answered-by ()
+  "The device label that answered the latest prompt from outside, or nil when a key did.
+Valid right after `efrit-with-prompt-turn' returns; the next prompt clears it."
+  efrit-prompt--last-by)
+
 (defmacro efrit-with-prompt-turn (label default &rest body)
   "Run BODY, a modal prompt, one session at a time.
 While another session's prompt is up, this one waits its turn (it is
@@ -316,9 +453,11 @@ returned only when BODY itself returns it.
 Before BODY opens, `efrit-prompt-policy-function' may answer in the
 user's stead (unattended mode); otherwise a `prompt-open' event is
 published so a desktop notification can say that efrit is waiting
-\(tzz, 2026-10-01: walking away must not mean a menu waits for hours)."
+\(tzz, 2026-10-01: walking away must not mean a menu waits for hours).
+While BODY runs the prompt is the open one (`efrit-prompt--open'):
+BODY may register an answerer so another Emacs can answer it."
   (declare (indent 2))
-  (let ((me (make-symbol "me")) (policy (make-symbol "policy")))
+  (let ((me (make-symbol "me")) (policy (make-symbol "policy")) (outer-open (make-symbol "outer-open")))
     `(let ((,me (or efrit-current-session-id t)))
       (catch 'efrit-prompt-answered
        (efrit-prompt--wait-for-turn ,me ,label)
@@ -334,10 +473,15 @@ published so a desktop notification can say that efrit is waiting
              (throw 'efrit-prompt-answered (car ,policy)))))
         (t
          (efrit-publish 'prompt-open (list (cons :label ,label) (cons :session-id efrit-current-session-id)))
-         (let ((outer efrit-prompt--owner))
-           (setq efrit-prompt--owner ,me)
+         (let ((outer efrit-prompt--owner)
+               (,outer-open efrit-prompt--open))
+           (setq efrit-prompt--owner ,me
+                 efrit-prompt--last-by nil
+                 efrit-prompt--open (list :id (format "p-%d-%d" (float-time) (cl-incf efrit-prompt--counter))
+                                          :label ,label :session-id efrit-current-session-id))
            (unwind-protect (progn ,@body)
-             (setq efrit-prompt--owner outer)
+             (setq efrit-prompt--owner outer
+                   efrit-prompt--open ,outer-open)
              (efrit-publish 'prompt-closed (list (cons :label ,label) (cons :session-id efrit-current-session-id)))))))))))
 
 (defun efrit-user-waiting-seconds-of (session-id)

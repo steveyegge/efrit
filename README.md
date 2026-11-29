@@ -94,6 +94,32 @@ A structured, real-time view of agentic sessions with:
   another buffer (`efrit-notify-enabled`; through `alert` when
   installed, else `notifications-notify`, else the echo area).
 
+**Several Emacsen** (`efrit-sync`): the Emacs that runs an agent can
+let your other Emacsen watch and drive it.  On the host, `M-x
+efrit-sync-host-mode`, then `M-x efrit-sync-pair` shows a one-time
+code (5 minutes; `C-u` chooses the scopes).  On the other machine,
+`C-u M-x efrit-sync-connect HOST` with the code; after that, `M-x
+efrit-sync-connect HOST` alone.  `M-x efrit-sync-sessions` opens one of
+the host's sessions in an agent buffer here that follows it live
+(turns, tool rows, notes, the streamed answer).  What you can do there
+is the device's scopes: with `session:read` you watch; with
+`session:drive` the input line works as on the host (RET sends or
+steers, M-RET queues, `C-c C-k` cancels) and the header's model,
+approval and folder buttons set the host's; with `session:approve`
+the host's prompts (the sandbox menu, limits, a diff preview, a
+question) appear as rows with a button per answer, and the first
+answer from any keyboard wins — the transcript on both sides says who.
+The host runs every command through the same functions its own keys
+call and checks the scopes first; a `⇄ HOST` button in the header
+names the link.  The link is the host's Unix socket (mode 0600)
+forwarded over ssh with your own ssh config; each Emacs has an Ed25519
+device key (`ssh-keygen`), the host keeps the paired devices with their
+scopes in `.efrit/sync/devices.json`, and `M-x efrit-sync-devices`
+revokes one.  Nothing Lisp crosses the wire: frames are JSON, events
+are allowlisted per field.  `docs/sync-design.md` has the plan: TLS
+with a pinned certificate, shared editing of ordinary buffers, and T3
+Code interop.
+
 **Several agent buffers** (`efrit-agent-instances-mode`): one buffer
 per project, `*efrit[proj]*`; `C-u M-x efrit` opens another instance,
 `*efrit[proj:2]*`, and menu `j` names it.  They live in side windows

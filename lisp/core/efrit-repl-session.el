@@ -682,11 +682,20 @@ number of messages changed, 0 when nothing was needed."
 ;; the model reads it before its next step.  Both are lists of strings,
 ;; oldest first.
 
+(defun efrit-repl-session-set-queue (session inputs)
+  "Make INPUTS (strings, oldest first) SESSION's queue and say so.
+Every change of the queue goes through here so `queue-changed'
+carries the whole queue: another Emacs watching the session shows
+what waits (efrit-sync)."
+  (setf (efrit-repl-session-queue session) inputs)
+  (efrit-publish 'queue-changed `((:session-id . ,(efrit-repl-session-id session))
+                                  (:texts . ,(mapcar #'substring-no-properties inputs))))
+  inputs)
+
 (defun efrit-repl-session-enqueue (session input)
   "Queue INPUT to start a turn after SESSION's current turn ends.
 Returns the queue length."
-  (setf (efrit-repl-session-queue session)
-        (append (efrit-repl-session-queue session) (list input)))
+  (efrit-repl-session-set-queue session (append (efrit-repl-session-queue session) (list input)))
   (efrit-log 'debug "REPL session %s: queued input (%d waiting)"
              (efrit-repl-session-id session) (length (efrit-repl-session-queue session)))
   (length (efrit-repl-session-queue session)))
@@ -694,7 +703,7 @@ Returns the queue length."
 (defun efrit-repl-session-dequeue (session)
   "Pop the oldest queued input of SESSION, or nil."
   (when-let* ((input (car (efrit-repl-session-queue session))))
-    (setf (efrit-repl-session-queue session) (cdr (efrit-repl-session-queue session)))
+    (efrit-repl-session-set-queue session (cdr (efrit-repl-session-queue session)))
     input))
 
 (defun efrit-repl-session-steer (session text)
@@ -775,7 +784,7 @@ Use this to start a fresh conversation in the same buffer."
     (setf (efrit-repl-session-api-messages session) nil)
     (setf (efrit-repl-session-current-turn-tools session) nil)
     (setf (efrit-repl-session-pending-question session) nil)
-    (setf (efrit-repl-session-queue session) nil)
+    (efrit-repl-session-set-queue session nil)
     (setf (efrit-repl-session-steering session) nil)
     (setf (efrit-repl-session-interrupt-requested session) nil)
     (setf (efrit-repl-session-budget session) (efrit-budget-create))

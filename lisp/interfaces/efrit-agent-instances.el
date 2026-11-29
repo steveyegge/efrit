@@ -248,6 +248,10 @@ was saved against the wrong project).  Also `/cd DIR' in the input."
         (setq efrit-agent--projects (delete old efrit-agent--projects))))
     (rename-buffer (efrit-agent-instance-buffer-name root (plist-get efrit-agent--instance :name)) t)
     (force-mode-line-update)
+    (when efrit-agent--repl-session
+      ;; headers and watching Emacsen (efrit-sync) redraw; the path
+      ;; itself stays local, the host sends the last component
+      (efrit-publish 'directory-changed `((:session-id . ,(efrit-repl-session-id efrit-agent--repl-session)))))
     (message "efrit: this agent now works in %s" (abbreviate-file-name root))
     root))
 

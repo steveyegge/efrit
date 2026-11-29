@@ -308,15 +308,28 @@ typed answer; `cancelled' leaves it too (q is not an answer)."
                (efrit-agent--clear-input)
                (efrit-agent--answer-question answer)))))))))
 
+(defvar-local efrit-agent-answer-function nil
+  "When non-nil, a function of one argument that delivers the answer to a question.
+Nil: the answer goes to this buffer's own session.  A buffer that
+shows another Emacs's session (efrit-sync) sets it to a function that
+sends the answer to the host; the widgets, the 1-9 keys, the menu and
+a typed answer all pass through here, so they work there unchanged.
+The function's caller does not mark the question answered: the
+session's own `question-answered' event does, when the host took it.")
+
 (defun efrit-agent--answer-question (text)
   "Send TEXT as the answer to the pending question, as the user would."
   (when (eq efrit-agent--status 'waiting)
-    (if (and efrit-agent--repl-session
-             (eq (efrit-repl-session-status efrit-agent--repl-session) 'waiting))
-        (progn (efrit-agent--add-user-message text)
-               (efrit-agent--repl-send text))
-      (efrit-executor-respond text))
-    (setq efrit-agent--status 'working)
+    (cond
+     (efrit-agent-answer-function
+      (funcall efrit-agent-answer-function text))
+     (t
+      (if (and efrit-agent--repl-session
+               (eq (efrit-repl-session-status efrit-agent--repl-session) 'waiting))
+          (progn (efrit-agent--add-user-message text)
+                 (efrit-agent--repl-send text))
+        (efrit-executor-respond text))
+      (setq efrit-agent--status 'working)))
     t))
 
 (defun efrit-agent--open-question-menu (question options &optional multi)
@@ -387,10 +400,17 @@ Shows context about what input is expected."
                                 "/")))
     (t "Answer: "))))
 
+(defvar-local efrit-agent-input-prompt-function nil
+  "When non-nil, a function of no arguments returning this buffer's idle input prompt.
+Nil: "> ".  A buffer that shows another Emacs's session names the
+host in its prompt (efrit-sync) and keeps it after a question.")
+
 (defun efrit-agent--reset-input-prompt ()
   "Reset the input region prompt to the default state.
 Called after responding to a question."
-  (efrit-agent--set-input-prompt "> "))
+  (efrit-agent--set-input-prompt (if efrit-agent-input-prompt-function
+                                     (funcall efrit-agent-input-prompt-function)
+                                   "> ")))
 
 ;;; Option Selection
 
@@ -401,16 +421,20 @@ Returns nil if no options or N is out of range."
     (let* ((options (cadr efrit-agent--pending-question))
            (option (and options (nth (1- n) options))))
       (when option
-        ;; Questions can come from a waiting REPL session (request_user_input
-        ;; in the REPL loop, ef-dcn) or from an efrit-do executor session.
-        (if (and efrit-agent--repl-session
-                 (eq (efrit-repl-session-status efrit-agent--repl-session)
-                     'waiting))
-            (progn
-              (efrit-agent--add-user-message option)
-              (efrit-agent--repl-send option))
-          (efrit-executor-respond option))
-        (setq efrit-agent--status 'working)
+        (cond
+         (efrit-agent-answer-function
+          (funcall efrit-agent-answer-function option))
+         (t
+          ;; Questions can come from a waiting REPL session (request_user_input
+          ;; in the REPL loop, ef-dcn) or from an efrit-do executor session.
+          (if (and efrit-agent--repl-session
+                   (eq (efrit-repl-session-status efrit-agent--repl-session)
+                       'waiting))
+              (progn
+                (efrit-agent--add-user-message option)
+                (efrit-agent--repl-send option))
+            (efrit-executor-respond option))
+          (setq efrit-agent--status 'working)))
         t))))
 
 (defun efrit-agent-input--option-available-p (n)
@@ -575,7 +599,7 @@ says so."
       (user-error "Efrit: nothing is queued"))
      ((y-or-n-p (format "Steer the running turn with the queued \"%s\"? "
                         (truncate-string-to-width text 60 nil nil "…")))
-      (setf (efrit-repl-session-queue session) (butlast queue))
+      (efrit-repl-session-set-queue session (butlast queue))
       (efrit-agent--unmark-queued-message text 'steer)
       (efrit-publish 'steer `((:session-id . ,(efrit-repl-session-id session))
                               (:text . ,text)))
@@ -832,10 +856,10 @@ are dropped.  Returns non-nil when a turn started."
         (cond
          ((equal choice "(drop all)")
           (dolist (input queue) (efrit-agent--unmark-queued-message input 'dropped))
-          (setf (efrit-repl-session-queue session) nil)
+          (efrit-repl-session-set-queue session nil)
           (message "Efrit: queue emptied"))
          ((member choice queue)
-          (setf (efrit-repl-session-queue session) (remove choice (efrit-repl-session-queue session)))
+          (efrit-repl-session-set-queue session (remove choice (efrit-repl-session-queue session)))
           (efrit-agent--unmark-queued-message choice 'dropped)
           (message "Efrit: dropped; %d still queued" (length (efrit-repl-session-queue session)))))))))
 
@@ -890,6 +914,11 @@ API-INPUT, when given, is what the model receives in place of INPUT
          (setq efrit-agent--pending-question nil)
          (efrit-agent--close-question-menu)
          (efrit-agent--reset-input-prompt)
+         ;; the question is closed: watchers of this session (efrit-sync)
+         ;; take their option buttons down.  The line itself was drawn
+         ;; by the caller, so no :response here (the subscriber would
+         ;; draw it twice).
+         (efrit-publish 'question-answered `((:session-id . ,(efrit-repl-session-id session))))
          (if (eq (plist-get meta :kind) 'reconnect)
              ;; the connectivity question: the paused turn resumes
              ;; (or ends); the answer is not a message to the model

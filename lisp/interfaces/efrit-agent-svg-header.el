@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.25.0
+;; Version: 0.27.0
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -197,6 +197,8 @@ kept coarse so the cache repeats: see `efrit-agent-header-elapsed-step'."
          (usage (and (fboundp 'efrit-agent--usage-segment)
                      (efrit-agent--usage-segment))))
     `((:name . "efrit")
+      ;; a session on another Emacs: the ⇄ HOST button (efrit-sync)
+      (:link . ,(when-let* ((l (efrit-agent-settings-link-label))) (substring-no-properties l)))
       ;; the session's own model when it chose one (efrit-session-model)
       (:model . ,(efrit-agent-settings-model-label))
       (:approval . ,(efrit-agent-settings-approval-label))
@@ -435,6 +437,7 @@ square centred on the letters beside it (baseline minus ~0.35em)."
     (let ((row (efrit-agent-svg--row
                 text-x y1 fs family
                 `((,(alist-get :name model) . efrit-agent-header-name)
+                  (,(alist-get :link model) efrit-agent-header-directory link)
                   (,(alist-get :model model) efrit-agent-header-model model)
                   (,(alist-get :approval model) efrit-agent-settings-approval approval)
                   (,(alist-get :usage model) ,(or (alist-get :usage-face model) 'default) usage :plain)

@@ -58,12 +58,31 @@
 (declare-function efrit-markdown--make-image "efrit-markdown" (file width &optional exact))
 (defvar efrit-markdown-image-max-width)
 
+(defvar efrit-sync-peer-buffer-function nil
+  "(EVENT) → the peer buffer that renders remote EVENT, or nil.
+Set by efrit-sync-peer; an event with `:remote' goes there, so the
+host's own buffer for the same id (one Emacs talking to itself in a
+test, or a session id reused) is not drawn into.  The event carries
+`:session-id' and `:link' (the link object), since two links of this
+Emacs may watch the same session.")
+
+(defun efrit-agent--event-buffer (event)
+  "The agent buffer EVENT renders into, or nil.
+The buffer of the event's :session-id (`efrit-agent-buffer-for'); an
+event without a session id goes to the default buffer; an event
+marked `:remote' goes to the peer buffer of that session
+\(`efrit-sync-peer-buffer-function'), never to a local buffer of the
+same id."
+  (if (alist-get :remote event)
+      (and efrit-sync-peer-buffer-function
+           (funcall efrit-sync-peer-buffer-function event))
+    (efrit-agent-buffer-for (alist-get :session-id event))))
+
 (defmacro efrit-agent--in-agent-buffer (event &rest body)
   "Run BODY in the agent buffer of EVENT's session; otherwise do nothing.
-The buffer is the one of the event's :session-id (`efrit-agent-buffer-for');
-an event without a session id goes to the default buffer."
+See `efrit-agent--event-buffer' for which buffer that is."
   (declare (indent 1))
-  `(let ((buffer (efrit-agent-buffer-for (alist-get :session-id ,event))))
+  `(let ((buffer (efrit-agent--event-buffer ,event)))
      (when (buffer-live-p buffer)
        (with-current-buffer buffer
          ,@body))))
@@ -178,7 +197,7 @@ Claude messages are rendered inline; errors with the error face."
   "Subscriber: the REPL loop failed a turn; show it in the transcript.
 The publisher may name the buffer (:buffer); else the session's."
   (let ((buffer (or (let ((b (alist-get :buffer event))) (and (buffer-live-p b) b))
-                    (efrit-agent-buffer-for (alist-get :session-id event)))))
+                    (efrit-agent--event-buffer event))))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (efrit-agent--add-error-message (alist-get :message event))))))
@@ -372,8 +391,8 @@ the line keys to open, copy or move the file."
      (list 'efrit-type 'steer-note 'efrit-steer-text (alist-get :text event)))))
 
 (defun efrit-agent--on-status (event)
-  (efrit-agent-set-status (alist-get :status event)
-                          (efrit-agent-buffer-for (alist-get :session-id event))))
+  (when-let* ((buffer (efrit-agent--event-buffer event)))
+    (efrit-agent-set-status (alist-get :status event) buffer)))
 
 ;;; Session lifecycle (the efrit-do path)
 
@@ -383,7 +402,7 @@ the line keys to open, copy or move the file."
 
 (defun efrit-agent--on-session-end (event)
   (efrit-agent-end-session (alist-get :success event) nil nil nil
-                           (efrit-agent-buffer-for (alist-get :session-id event))))
+                           (efrit-agent--event-buffer event)))
 
 ;;; Questions
 
@@ -478,7 +497,7 @@ Uses incremental inline update instead of full re-render."
   "Tool-row id of the review in flight, or nil.")
 
 (defun efrit-agent--on-review-start (event)
-  (let ((buffer (efrit-agent-buffer-for (alist-get :session-id event))))
+  (let ((buffer (efrit-agent--event-buffer event)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (let ((input (make-hash-table :test 'equal)))
@@ -489,7 +508,7 @@ Uses incremental inline update instead of full re-render."
                 (efrit-agent--add-tool-call "review" input)))))))
 
 (defun efrit-agent--on-review-verdict (event)
-  (let ((buffer (efrit-agent-buffer-for (alist-get :session-id event))))
+  (let ((buffer (efrit-agent--event-buffer event)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (when efrit-agent--review-row

@@ -203,6 +203,46 @@ the suffixes are the items."
 (defun efrit-choice--menu-available-p ()
   (and (not noninteractive) (display-graphic-p) (require 'transient nil t)))
 
+;;;; Answers from another Emacs (efrit-sync)
+
+(declare-function transient--emergency-exit "transient")
+
+(defun efrit-choice--remote-options ()
+  "The open chooser's items as (VALUE . LABEL) for a watching Emacs.
+Values are the items' values when those are strings or symbols, else
+the item's key: the answer comes back as a name and must map to one
+item."
+  (mapcar (lambda (it)
+            (let ((value (nth 2 it)))
+              (cons (if (or (stringp value) (symbolp value)) value (nth 0 it))
+                    (nth 1 it))))
+          efrit-choice--items))
+
+(defun efrit-choice--item-for (name)
+  "The item whose value or key prints as NAME, or nil."
+  (cl-find-if (lambda (it)
+                (or (equal (format "%s" (nth 2 it)) name)
+                    (equal (nth 0 it) name)))
+              efrit-choice--items))
+
+(defun efrit-choice--answer-remotely (answer)
+  "Apply ANSWER (one value, or a list of values for a multi chooser) as its key would.
+Then close the menu so its post-exit hook leaves the wait (blocking
+use) or delivers the answer (non-blocking use)."
+  (if efrit-choice--multi
+      (progn
+        (dolist (it efrit-choice--items) (setf (nth 3 it) nil))
+        (dolist (a (if (listp answer) answer (list answer)))
+          (when-let* ((it (efrit-choice--item-for (format "%s" a))))
+            (setf (nth 3 it) t)))
+        (efrit-choice--submit))
+    (when-let* ((it (efrit-choice--item-for (format "%s" answer))))
+      (setq efrit-choice--answer (nth 2 it))))
+  (if (and (bound-and-true-p transient--prefix)
+           (eq (oref transient--prefix command) 'efrit-choice-menu))
+      (transient--emergency-exit 'efrit-sync)
+    (efrit-choice--exit-recursive-edit)))
+
 ;;;; Fallbacks without a menu
 
 (defun efrit-choice--read-plain (heading items multi)
@@ -244,6 +284,10 @@ and notifications.  Waits as long as the user takes."
                 efrit-choice--allow-typed allow-typed
                 efrit-choice--answer 'pending)
           (efrit-choice--define-menu)
+          ;; a paired Emacs may pick an item (efrit-sync); typing an
+          ;; answer stays local, it needs this minibuffer
+          (efrit-prompt-register-answerer #'efrit-choice--answer-remotely (efrit-choice--remote-options)
+                                          'question (concat heading (if detail (concat "\n" detail) "")))
           (let ((efrit-choice--depth (1+ (recursion-depth))))
             (unwind-protect
                 (progn

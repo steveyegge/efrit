@@ -55,6 +55,9 @@
 
 (require 'cl-lib)
 (require 'seq)
+(require 'eieio)   ; `oref' on the open transient
+(defvar transient--prefix)
+(eieio-declare-slots command)
 (require 'efrit-sandbox)
 (require 'efrit-sandbox-store)
 (require 'efrit-events)
@@ -415,15 +418,71 @@ waiting until a key is pressed."
        t))
     (fboundp 'efrit-sandbox-ask)))
 
+;;; Answers from another Emacs (efrit-sync)
+;;
+;; While the menu is up, a paired Emacs with the `session:approve'
+;; scope may answer in the user's stead.  The menu registers what it
+;; offers (`efrit-prompt-register-answerer'); the answer arrives in the
+;; command loop and is applied the way the key would apply it, then
+;; the menu is closed from Lisp so its post-exit hook releases the
+;; wait as usual.  e (edit) and w (words) stay local: they need the
+;; keyboard here.
+
+(declare-function transient--emergency-exit "transient")
+
+(defun efrit-sandbox-ui--remote-options (req)
+  "The answers a watching Emacs may give for REQ: (VALUE . LABEL).
+The same choices as the menu's keys, minus the ones that need this
+keyboard.  For a line that is always asked, `once' names the exact
+line: the other side grants precisely that, as the yes-or-no here
+would."
+  (let ((once-only (efrit-sandbox-request-once-only-p req))
+        (exact (efrit-sandbox-request-exact-line-p req)))
+    (append
+     (list (cons 'once (if exact
+                           (format "once, exactly this line: %s" (cdr (efrit-sandbox-request-target req)))
+                         (efrit-sandbox-ui--once-label))))
+     (unless once-only
+       (list (cons 'session "for this Emacs session")
+             (cons 'project (efrit-sandbox-ui--project-label))))
+     (list (cons 'no "no, the model continues without it")
+           (cons 'deny-all "no to this and every request for the rest of the turn")
+           (cons 'abort "abort the turn")))))
+
+(defun efrit-sandbox-ui--answer-remotely (answer)
+  "Apply ANSWER, a value from `efrit-sandbox-ui--remote-options', as its key would.
+Then close the menu; its post-exit hook leaves the wait."
+  (pcase answer
+    ('no (efrit-sandbox-ui--choose nil))
+    ('deny-all (efrit-sandbox-deny-rest-of-turn) (efrit-sandbox-ui--choose nil))
+    ('abort (efrit-sandbox-abort-turn) (efrit-sandbox-ui--choose nil))
+    (_ (efrit-sandbox-ui--choose answer)))
+  (efrit-sandbox-ui--close-menu))
+
+(defun efrit-sandbox-ui--close-menu ()
+  "Close the request menu from Lisp, once an answer is recorded.
+`transient--emergency-exit' is what transient itself uses to tear
+down outside a command; it runs the post-exit hook, which exits the
+recursive edit (the answer is no longer pending).  When no menu is
+showing (not opened yet, or already gone), leave the wait directly."
+  (if (and (bound-and-true-p transient--prefix)
+           (eq (oref transient--prefix command) 'efrit-sandbox-ask))
+      (transient--emergency-exit 'efrit-sync)
+    (efrit-sandbox-ui--exit-recursive-edit)))
+
 (defun efrit-sandbox-ui--ask-with-menu (req)
   "Open the transient menu for REQ and wait for an answer.
 Returns once/session/project or nil.  Only a key in the menu answers:
 n, N and q refuse; C-g in the menu refuses too (it quits the
 recursive edit).  The menu closing by itself is not an answer and it
-reopens; the user can walk away and find the question still there."
+reopens; the user can walk away and find the question still there.
+A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
   (setq efrit-sandbox-ui--request req
         efrit-sandbox-ui--answer 'pending
         efrit-sandbox-ui--details-shown nil)
+  (efrit-prompt-register-answerer #'efrit-sandbox-ui--answer-remotely
+                                  (efrit-sandbox-ui--remote-options req)
+                                  'sandbox (efrit-sandbox-ui--details-text req))
   (let ((efrit-sandbox-ui--depth (1+ (recursion-depth))))
     (unwind-protect
         (progn
@@ -496,22 +555,26 @@ reopens; the user can walk away and find the question still there."
     ;; menu is up, rewritten with the outcome when it closes.  Two
     ;; lines (ask, then grant) repeated the scope text (2026-09-30).
     (efrit-sandbox-ui--note (format "%s asks to %s" tool what) 'efrit-sandbox-prompt-face req)
-    (let ((answer (efrit-with-prompt-turn (format "%s's sandbox request" tool) nil
-                    (if (efrit-sandbox-ui-use-menu-p)
-                        (efrit-sandbox-ui--ask-with-menu req)
-                      (efrit-sandbox-ui--ask-in-echo-area req)))))
+    (let* ((answer (efrit-with-prompt-turn (format "%s's sandbox request" tool) nil
+                     (if (efrit-sandbox-ui-use-menu-p)
+                         (efrit-sandbox-ui--ask-with-menu req)
+                       (efrit-sandbox-ui--ask-in-echo-area req))))
+           ;; who decided, when it was not this keyboard (efrit-sync)
+           (by (if-let* ((by (efrit-prompt-answered-by))) (format " — by %s" by) "")))
       (efrit-sandbox-ui--note
-       (pcase answer
-         ('once (format "%s: granted once, %s" tool what))
-         ('session (format "%s: granted for this session, %s" tool what))
-         ('project (format "%s: granted for this project (saved), %s" tool what))
-         (_ (pcase (efrit-sandbox-turn-answer)
-              ('abort (format "%s: denied, turn aborted (%s)" tool what))
-              ('deny-all (format "%s: denied, and everything else this turn (%s)" tool what))
-              (_ (if (efrit-sandbox-request-feedback req)
-                     (format "%s: denied (%s); told the model: %s" tool what
-                             (efrit-sandbox-request-feedback req))
-                   (format "%s: denied (%s)" tool what))))))
+       (concat
+        (pcase answer
+          ('once (format "%s: granted once, %s" tool what))
+          ('session (format "%s: granted for this session, %s" tool what))
+          ('project (format "%s: granted for this project (saved), %s" tool what))
+          (_ (pcase (efrit-sandbox-turn-answer)
+               ('abort (format "%s: denied, turn aborted (%s)" tool what))
+               ('deny-all (format "%s: denied, and everything else this turn (%s)" tool what))
+               (_ (if (efrit-sandbox-request-feedback req)
+                      (format "%s: denied (%s); told the model: %s" tool what
+                              (efrit-sandbox-request-feedback req))
+                    (format "%s: denied (%s)" tool what))))))
+        by)
        (if answer 'efrit-sandbox-grant-face 'efrit-sandbox-deny-face)
        req)
       answer)))

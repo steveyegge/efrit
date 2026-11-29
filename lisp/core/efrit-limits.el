@@ -37,6 +37,9 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'eieio)   ; `oref' on the open transient
+(defvar transient--prefix)
+(eieio-declare-slots command)
 (require 'efrit-log)
 (require 'efrit-settings)
 (require 'efrit-events)
@@ -365,9 +368,28 @@ Same rule as the sandbox prompt: nothing but the user decides."
               (win (get-buffer-window buf t)))
     (ignore-errors (quit-window nil win))))
 
+(declare-function transient--emergency-exit "transient")
+
+(defun efrit-limits--remote-options ()
+  "The answers a watching Emacs may give: (VALUE . LABEL), as the menu's c/s/p/n."
+  (list (cons 'once (efrit-limits--label-continue))
+        (cons 'session (efrit-limits--label-session))
+        (cons 'project (efrit-limits--label-project))
+        (cons 'no "stop here; the conversation stays open")))
+
+(defun efrit-limits--answer-remotely (answer)
+  "Apply ANSWER from `efrit-limits--remote-options' as its key would, then close the menu."
+  (efrit-limits--choose (if (eq answer 'no) nil answer))
+  (if (and (bound-and-true-p transient--prefix)
+           (eq (oref transient--prefix command) 'efrit-limits-menu))
+      (transient--emergency-exit 'efrit-sync)
+    (efrit-limits--exit-recursive-edit)))
+
 (defun efrit-limits--ask-with-menu ()
   (setq efrit-limits--answer 'pending
         efrit-limits--details-shown nil)
+  (efrit-prompt-register-answerer #'efrit-limits--answer-remotely (efrit-limits--remote-options)
+                                  'limits (efrit-limits--details-text))
   (let ((efrit-limits--depth (1+ (recursion-depth))))
     (unwind-protect
         (progn

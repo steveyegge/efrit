@@ -28,6 +28,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.27.0] - 2026-11-29
+
+### Added
+
+- efrit-sync drives and approves: a paired Emacs with `session:drive` types into the host's session (RET sends a turn, or steers the running one; M-RET queues; C-c C-k cancels) and sets its model, approval level and directory from the header buttons; one with `session:approve` answers the model's questions and the host's modal prompts.  The host runs every command through the functions its own keys call (`session.send`, `session.cancel`, `session.set`, `session.answer-question`, `prompt.answer`), checks the device's scopes first, and refuses what a key could not do: a model not in the endpoint's list, a directory the host does not already work in, a level looser than `verify` without `session:approve`
+- Modal prompts can be answered from outside (`efrit-events`): `efrit-with-prompt-turn` gives each prompt an id, the prompt registers how to apply an answer (`efrit-prompt-register-answerer`) and publishes a `prompt` event with its options; `efrit-prompt-answer-remote` applies the first answer from the command loop and refuses later ones as stale.  The sandbox menu, the limits menu, the question chooser (and so `confirm_action`) and the diff preview register; `e` (edit) and `w` (words) stay local.  The transcript names who answered (`— by DEVICE`), in the `prompt-answered` event and the sandbox outcome line
+- A peer buffer draws the host's open prompt as a row with one button per answer (or a greyed list without the scope), takes it down with the outcome when anyone answers, and shows the model's questions with buttons that answer through the host; its header has a `⇄ HOST` button with the link's menu; its model, approval and folder buttons read the host's meta.  A peer that subscribes while a prompt is up gets it again after the replay
+- `queue-changed` (the whole queue), `session-meta` on directory changes, `question-answered` from the REPL path too; `efrit-agent-answer-function` and `efrit-agent-input-prompt-function` let a buffer deliver answers elsewhere and keep its own idle prompt
+
+### Fixed
+
+- Remote events are routed by the link, not only by the session id: two links of one Emacs watching the same session (the tests) drew into one buffer.  `efrit-agent--event-buffer` is the one place that decides; `status`, `error`, `session-end` and the review rows went through `efrit-agent-buffer-for` and landed in the host's own buffer when both ends were one Emacs
+- The pairing proof covers the key `hello` presented, not the key read back from disk
+
+## [0.26.0] - 2026-11-28
+
+### Added
+
+- efrit-sync, first cut: another Emacs can watch this one's agent sessions.  `efrit-sync-host-mode` listens on a Unix socket under `efrit-data-directory/sync/` (0600); `efrit-sync-pair` shows a one-time pairing code (5 min, scopes chosen with a prefix argument); `efrit-sync-connect HOST` forwards the socket over ssh (the command comes from TRAMP's method table, so `~/.ssh/config` applies) and runs the handshake; `efrit-sync-sessions` opens one of the host's sessions in a local agent buffer that renders the host's events as they happen; `efrit-sync-devices` lists and revokes paired devices.  Design in `docs/sync-design.md`
+- The wire (`efrit-sync-wire.el`): length-prefixed JSON frames (never printed Lisp; a bad frame or one over 4 MiB closes the link), an event serializer that sends only the fields listed per event type, and whole-message `message.updated` updates instead of text deltas
+- Auth (`efrit-sync-auth.el`): an Ed25519 device key per Emacs made with `ssh-keygen`, signatures by `ssh-keygen -Y sign/verify` (OpenSSH 8.1+) over a transcript that binds both nonces and the host id; pairing proofs are HMAC-SHA256 keyed by the code, compared in constant time, the code spent on first use; scopes `session:read`, `session:drive`, `session:approve`, `buffer:read`, `buffer:write`, `host:admin` on the device record, checked by the host on every frame; revocation is immediate
+- The host logs each session's wire events (bounded) so a late peer gets the transcript so far; `user-input` is now an event (the ❯ line), so a peer draws it too
+
 ## [0.25.0] - 2026-11-27
 
 Four things taken from agent-shell 0.98 (xenodium, 2026-11-20); the rest of that release efrit had or does not apply to it.

@@ -93,7 +93,15 @@ for the turn to end (see `efrit-agent--unmark-queued-message')."
      (list 'efrit-type 'user-message
            'efrit-id msg-id
            'efrit-user-kind kind
-           'efrit-user-text text))))
+           'efrit-user-text text))
+    ;; the line is an event too, so another Emacs watching this session
+    ;; draws it (efrit-sync); a peer buffer rendering a received line
+    ;; has no session of its own and publishes nothing
+    (when efrit-agent--repl-session
+      (efrit-publish 'user-input
+                     `((:session-id . ,(efrit-repl-session-id efrit-agent--repl-session))
+                       (:text . ,(substring-no-properties text))
+                       (:kind . ,(or kind 'turn)))))))
 
 (defun efrit-agent--find-user-message (text kind)
   "Start and end of the first user message of KIND with TEXT, or nil."

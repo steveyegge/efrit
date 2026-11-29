@@ -90,23 +90,53 @@ Negative box height keeps the mode line from growing."
   :type 'string
   :group 'efrit-agent-settings)
 
+;;;; A buffer that shows another Emacs's session (efrit-sync)
+;;
+;; Its buttons read the host's meta and set the host's settings; the
+;; peer module tells us how through two buffer-local functions, so
+;; this file does not depend on it.
+
+(defvar-local efrit-agent-settings-remote-meta-function nil
+  "When non-nil, a function of no arguments returning the host's session meta.
+An alist with symbol keys `model', `approval', `directory', `status',
+`title': the buttons show these instead of a local session's.")
+
+(defvar-local efrit-agent-settings-remote-set-function nil
+  "When non-nil, a function (KEY VALUE) that asks the host to change a setting.
+KEY is \"model\", \"approval\" or \"directory\"; the host decides and
+its `session-meta' event redraws.  The menus call it instead of
+setting anything here.")
+
+(defun efrit-agent-settings--remote-meta ()
+  "The host's meta when this buffer shows a remote session, else nil."
+  (and efrit-agent-settings-remote-meta-function
+       (funcall efrit-agent-settings-remote-meta-function)))
+
+(defun efrit-agent-settings-remote-p ()
+  "Non-nil in a buffer whose settings belong to another Emacs's session."
+  (and efrit-agent-settings-remote-set-function t))
+
 ;;;; What the buttons show
 
 (defun efrit-agent-settings-model-label (&optional buffer)
   "The model BUFFER's agent uses, cut to `efrit-agent-settings-model-width'."
   (with-current-buffer (or buffer (current-buffer))
-    (let ((model (or (efrit-session-model) "model?")))
+    (let ((model (or (alist-get 'model (efrit-agent-settings--remote-meta))
+                     (efrit-session-model) "model?")))
       (truncate-string-to-width model efrit-agent-settings-model-width nil nil "…"))))
 
 (defun efrit-agent-settings-approval-label (&optional buffer)
   "The approval level of BUFFER's agent, as text."
   (with-current-buffer (or buffer (current-buffer))
-    (symbol-name (efrit-approval-level))))
+    (or (alist-get 'approval (efrit-agent-settings--remote-meta))
+        (symbol-name (efrit-approval-level)))))
 
 (defun efrit-agent-settings-directory (&optional buffer)
-  "The directory BUFFER's agent works in, abbreviated."
+  "The directory BUFFER's agent works in, abbreviated.
+For a remote session, the name the host sent (its last component)."
   (with-current-buffer (or buffer (current-buffer))
-    (abbreviate-file-name (or (ignore-errors (efrit-tool--get-project-root)) default-directory))))
+    (or (alist-get 'directory (efrit-agent-settings--remote-meta))
+        (abbreviate-file-name (or (ignore-errors (efrit-tool--get-project-root)) default-directory)))))
 
 (defun efrit-agent-settings-help (what &optional buffer)
   "The tooltip for button WHAT in BUFFER (see `efrit-agent-settings-click')."
@@ -125,6 +155,9 @@ Negative box height keeps the mode line from growing."
       ('mode (format "tool results: %s\nmouse-1: minimal, smart or verbose" (bound-and-true-p efrit-agent-display-mode)))
       ('session "the session id\nmouse-1: copy it, rename the agent, the dashboard")
       ('usage "context used of the model's window\nmouse-1: the usage report")
+      ('link (or (and (efrit-agent-settings-link-label)
+                      (get-text-property 0 'help-echo (efrit-agent-settings-link-label)))
+                 "this session runs on another Emacs\nmouse-1: the link's menu"))
       (_ ""))))
 
 ;;;; The menus
@@ -145,6 +178,17 @@ turn that follows (2026-11-21: every click said \"no agent session\")."
         (efrit-agent-repl-session buffer))
       (funcall thunk))))
 
+(defun efrit-agent-settings--set (key value)
+  "Set KEY (\"model\", \"approval\", \"directory\") to VALUE for this buffer's agent.
+A remote session's goes to its host (`efrit-agent-settings-remote-set-function');
+a local one is set here through the same functions the keys use."
+  (if efrit-agent-settings-remote-set-function
+      (funcall efrit-agent-settings-remote-set-function key value)
+    (pcase key
+      ("model" (if value (efrit-select-session-model value) (efrit-session-set-model nil)))
+      ("approval" (require 'efrit-presets) (efrit-preset-apply (intern value)))
+      ("directory" (require 'efrit-agent-instances) (efrit-agent-set-directory value)))))
+
 (defun efrit-agent-settings--model-item (menu name current &optional key-prefix)
   "Add NAME to MENU as a model choice, marked when it is CURRENT.
 KEY-PREFIX makes the binding distinct from NAME's own: `define-key'
@@ -152,7 +196,7 @@ replaces an existing key in place, so a model listed twice (recent
 and in the full list) needs two keys."
   (define-key menu (vector (intern (concat key-prefix name)))
               `(menu-item ,(if (equal name current) (format "● %s" name) (format "   %s" name))
-                          (lambda () (interactive) (efrit-select-session-model ,name)))))
+                          (lambda () (interactive) (efrit-agent-settings--set "model" ,name)))))
 
 (defun efrit-agent-settings--model-menu (&optional refresh)
   "The popup menu of models for this agent.
@@ -169,9 +213,10 @@ family too, so choosing one never moves a family (tzz 2026-11-21).
 Then the default, other… and refresh the list.  REFRESH asks the
 endpoint again before building."
   (require 'efrit-models)
-  (let* ((current (efrit-session-model))
-         (own (and (efrit-approval--meta :model) t))
-         (menu (make-sparse-keymap "Model for this agent"))
+  (let* ((remote (efrit-agent-settings--remote-meta))
+         (current (or (alist-get 'model remote) (efrit-session-model)))
+         (own (if remote t (and (efrit-approval--meta :model) t)))
+         (menu (make-sparse-keymap (if remote "Model for the host's agent" "Model for this agent")))
          (all (sort (copy-sequence (efrit-models-candidates refresh)) #'efrit-models-name<))
          (aliases (cl-remove-if-not #'efrit-models-alias-p all))
          (names (cl-remove-if #'efrit-models-alias-p all))
@@ -183,11 +228,15 @@ endpoint again before building."
                             (lambda () (interactive)
                               (efrit-models-forget)
                               (popup-menu (efrit-agent-settings--model-menu t)))))
-    (define-key menu [other]
-                '(menu-item "   other…" (lambda () (interactive) (efrit-select-session-model))))
+    ;; "other…" probes a typed name against this Emacs's endpoint:
+    ;; for a remote session the host's list is the only truth
+    (unless remote
+      (define-key menu [other]
+                  '(menu-item "   other…" (lambda () (interactive) (efrit-select-session-model)))))
     (define-key menu [default]
-                `(menu-item ,(format "%sthe default (%s)" (if own "   " "● ") efrit-default-model)
-                            (lambda () (interactive) (efrit-session-set-model nil))))
+                `(menu-item ,(if remote "   the host's default"
+                               (format "%sthe default (%s)" (if own "   " "● ") efrit-default-model))
+                            (lambda () (interactive) (efrit-agent-settings--set "model" nil))))
     (define-key menu [sep-tail] '(menu-item "--"))
     (if (not grouped)
         (dolist (name (reverse (cl-set-difference names recent :test #'equal)))
@@ -236,22 +285,25 @@ one line per level with its summary, the current one marked; the
 decision-model advisor as a toggle (disabled with no decision
 backend); and \"Explain the levels…\", the dialog, as a reference."
   (require 'efrit-presets)
-  (let ((current (efrit-approval-level))
-        (menu (make-sparse-keymap "Approval level for this agent")))
+  (let* ((remote (efrit-agent-settings--remote-meta))
+         (current (if remote (intern (or (alist-get 'approval remote) "verify")) (efrit-approval-level)))
+         (menu (make-sparse-keymap (if remote "Approval level for the host's agent" "Approval level for this agent"))))
     (dolist (level (reverse (efrit-approval-level-names)))
       (define-key menu (vector level)
                   `(menu-item ,(format "%s %-7s %s" (if (eq level current) "●" "  ") level
                                        (efrit-approval-level-property level :summary))
-                              (lambda () (interactive) (efrit-preset-apply ',level)))))
+                              (lambda () (interactive) (efrit-agent-settings--set "approval" ,(symbol-name level))))))
     (define-key menu [sep] '(menu-item "--"))
-    (define-key menu [advisor]
-                `(menu-item ,(if (efrit-approval-advisor-possible-p)
-                                 "ask the decision model as the reviewer's advisor"
-                               "decision model advisor (no decision backend configured)")
-                            efrit-approval-toggle-advisor
-                            :button (:toggle . ,(efrit-approval-advisor-p))
-                            :enable ,(efrit-approval-advisor-possible-p)))
-    (define-key menu [sep2] '(menu-item "--"))
+    ;; the advisor toggle is the host's own setting, not sent over
+    (unless remote
+      (define-key menu [advisor]
+                  `(menu-item ,(if (efrit-approval-advisor-possible-p)
+                                   "ask the decision model as the reviewer's advisor"
+                                 "decision model advisor (no decision backend configured)")
+                              efrit-approval-toggle-advisor
+                              :button (:toggle . ,(efrit-approval-advisor-p))
+                              :enable ,(efrit-approval-advisor-possible-p)))
+      (define-key menu [sep2] '(menu-item "--")))
     (define-key menu [explain]
                 '(menu-item "Explain the levels…" efrit-approval-explain))
     menu))
@@ -315,10 +367,29 @@ grants in another (2026-10-16; tzz 2026-11-21: the two are confused)."
       (efrit-agent-set-directory root)
     (user-error "The target buffer has no file, so no project to adopt")))
 
+(defun efrit-agent-settings--remote-directory-menu (meta)
+  "The folder menu of a remote session: the host's directory name; nothing to pick.
+The host sends the directory's last component, not a path, and takes
+only directories it already works in (`session.set' with
+\"directory\"); the list of those is not sent in 0.27, so the menu is
+a readout."
+  (let ((menu (make-sparse-keymap "Where the host's agent works")))
+    (define-key menu [what]
+                `(menu-item ,(format "📁 %s (on the host)" (alist-get 'directory meta)) ignore :enable nil))
+    (define-key menu [explain]
+                '(menu-item "   tools, shell and grants of the host's agent run there" ignore :enable nil))
+    menu))
+
 (defun efrit-agent-settings--directory-menu ()
   "The popup menu of the folder button: the agent's directory and ways to change it.
 The first line says what the directory IS (tools, shell, grants run
 there), since the target file next to it is a different thing."
+  (if-let* ((remote (efrit-agent-settings--remote-meta)))
+      (efrit-agent-settings--remote-directory-menu remote)
+    (efrit-agent-settings--local-directory-menu)))
+
+(defun efrit-agent-settings--local-directory-menu ()
+  "The folder menu of a local agent (see `efrit-agent-settings--directory-menu')."
   (require 'efrit-agent-instances)
   (let* ((dir (efrit-agent-settings-directory))
          (target-root (efrit-agent-settings--target-root))
@@ -523,10 +594,34 @@ where you are."
   (interactive "e")
   (efrit-agent-settings--in-buffer event #'efrit-agent-settings-usage-report))
 
+(defvar-local efrit-agent-settings-link-menu-function nil
+  "When non-nil, a function of no arguments returning the ⇄ button's keymap menu.
+Set in a buffer that shows another Emacs's session (efrit-sync); the
+header then draws a ⇄ button naming the host.")
+
+(defvar-local efrit-agent-settings-link-label-function nil
+  "When non-nil, a function of no arguments returning the ⇄ button's text.")
+
+(defun efrit-agent-settings-link-label ()
+  "The text of the ⇄ button, or nil when this buffer has no link."
+  (and efrit-agent-settings-link-label-function
+       (funcall efrit-agent-settings-link-label-function)))
+
+(defun efrit-agent-settings-link-click (&optional event)
+  "mouse-1 on the ⇄ button: the link's menu at EVENT."
+  (interactive "e")
+  (efrit-agent-settings--in-buffer
+   event
+   (lambda ()
+     (when efrit-agent-settings-link-menu-function
+       (if (and event (display-popup-menus-p))
+           (popup-menu (funcall efrit-agent-settings-link-menu-function) event)
+         (message "%s" (efrit-agent-settings-help 'link)))))))
+
 (defun efrit-agent-settings-click (what &optional event)
   "Open the menu of button WHAT at EVENT.
-WHAT is `model', `approval', `directory', `target', `mode', `session'
-or `usage'."
+WHAT is `model', `approval', `directory', `target', `mode', `session',
+`usage' or `link'."
   (pcase what
     ('model (efrit-agent-settings-model-click event))
     ('approval (efrit-agent-settings-approval-click event))
@@ -534,7 +629,8 @@ or `usage'."
     ('target (efrit-agent-settings-target-click event))
     ('mode (efrit-agent-settings-mode-click event))
     ('session (efrit-agent-settings-session-click event))
-    ('usage (efrit-agent-settings-usage-click event))))
+    ('usage (efrit-agent-settings-usage-click event))
+    ('link (efrit-agent-settings-link-click event))))
 
 ;;;; The mode-line segment
 
@@ -559,6 +655,9 @@ agent's directory."
   (when (and (derived-mode-p 'efrit-agent-mode) (boundp 'efrit-agent--repl-session))
     (concat
      " "
+     ;; a session on another Emacs: say whose, first
+     (when-let* ((link (efrit-agent-settings-link-label)))
+       (concat (efrit-agent-settings--button (substring-no-properties link) 'link) " "))
      (efrit-agent-settings--button
       (propertize (efrit-agent-settings-approval-label) 'face 'efrit-agent-settings-approval)
       'approval)

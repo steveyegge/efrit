@@ -351,6 +351,14 @@ the tool's own cleanup finds no wait to leave."
   (message "Changes rejected.")
   (efrit-diff-preview--decided))
 
+(defun efrit-diff-preview--answer-remotely (answer)
+  "Apply ANSWER (`approve' or `reject') from a paired Emacs as the key would.
+`approve' takes the selection as it stands here: in selective mode
+that is whatever the local user toggled, all changes by default."
+  (if (eq answer 'approve)
+      (efrit-diff-preview-approve)
+    (efrit-diff-preview-reject)))
+
 (defun efrit-diff-preview-toggle-change ()
   "Toggle selection of the change at point (in selective mode)."
   (interactive)
@@ -602,6 +610,14 @@ Returns a standard tool response with:
       (efrit-with-prompt-turn "the diff preview" nil
         ;; Display the diff
         (efrit-diff-preview--display changes description apply-mode-sym)
+        ;; a paired Emacs may approve or reject (efrit-sync); it sees
+        ;; the description and the files, not the diff itself
+        (efrit-prompt-register-answerer
+         #'efrit-diff-preview--answer-remotely
+         '((approve . "approve the changes") (reject . "reject the changes"))
+         'preview
+         (concat (or description "") "\n"
+                 (mapconcat (lambda (c) (format "  %s" (alist-get 'file c))) changes "\n")))
 
         ;; Wait for the user's decision in a `recursive-edit', the way
         ;; the sandbox and limits menus do; the time does not count
