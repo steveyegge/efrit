@@ -1,0 +1,254 @@
+;;; efrit-sync-wire.el --- Frames and event serialization for efrit-sync -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Free Software Foundation, Inc.
+
+;; Author: Ted Zlatanov <tzz@lifelogs.com>
+;; Version: 0.28.0
+;; Package-Requires: ((emacs "29.1"))
+;; Keywords: tools, ai, comm
+
+;;; Commentary:
+
+;; The bottom of efrit-sync: what crosses the wire and how.
+;;
+;; A frame is a 4-byte big-endian length followed by that many bytes
+;; of UTF-8 JSON, one object per frame.  Every object has a "t" (the
+;; frame type, a string).  JSON and not printed Lisp: a peer-supplied
+;; string is never handed to `read' (crdt.el does, and `#.' and
+;; oversized structures are then the peer's to send; a read error
+;; under `ignore-errors' stalled its connection for good).  Frames
+;; over `efrit-sync-max-frame-bytes' close the connection.
+;;
+;; Events: the host's `efrit-publish' events carry Lisp values (faces,
+;; markers, hash tables, closures in button properties).  Only the
+;; fields named in `efrit-sync-event-fields' leave the host, converted
+;; by `efrit-sync-event-json'; anything else is dropped there, by
+;; construction, so a new event field is private until someone lists
+;; it.  `text-delta' is not an event on the wire: the host sends the
+;; whole message so far as `message.updated' (coalesced), so a peer
+;; that resumes or drops a frame still renders the right text.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'json)
+(require 'efrit-log)
+
+(defgroup efrit-sync nil
+  "One agent session, many Emacsen."
+  :group 'efrit)
+
+(defcustom efrit-sync-max-frame-bytes (* 4 1024 1024)
+  "Longest frame accepted from a peer, in bytes.  A longer one closes the link."
+  :type 'integer
+  :group 'efrit-sync)
+
+(defconst efrit-sync-protocol-version 1
+  "The wire protocol this Emacs speaks.  Sent in `hello'; the host refuses others.")
+
+(define-error 'efrit-sync-protocol-error "efrit-sync: protocol error")
+
+;;;; Frames
+
+(defun efrit-sync-wire-encode (object)
+  "The frame bytes (a unibyte string) for OBJECT, an alist with string keys.
+Values may be strings, numbers, t, :false, :null, lists and alists;
+the JSON is `json-serialize' output."
+  (let* ((json (encode-coding-string (json-serialize object) 'utf-8))
+         (n (length json)))
+    (when (> n efrit-sync-max-frame-bytes)
+      (signal 'efrit-sync-protocol-error (list 'frame-too-large n)))
+    (concat (unibyte-string (logand (ash n -24) 255) (logand (ash n -16) 255)
+                            (logand (ash n -8) 255) (logand n 255))
+            json)))
+
+(defun efrit-sync-wire-feed (inbox bytes)
+  "Append BYTES to INBOX, a unibyte buffer, and return the complete frames in it.
+Each frame is returned parsed: an alist with string keys (objects),
+vectors for arrays, `:false' and `:null' kept distinct from nil.  A
+partial frame stays in INBOX for the next feed.  A length over
+`efrit-sync-max-frame-bytes' or JSON that does not parse signals
+`efrit-sync-protocol-error'; the caller closes the link."
+  (with-current-buffer inbox
+    (set-buffer-multibyte nil)
+    (goto-char (point-max))
+    (insert bytes)
+    (let ((frames nil) (done nil))
+      (while (not done)
+        (goto-char (point-min))
+        (if (< (buffer-size) 4)
+            (setq done t)
+          (let ((n (logior (ash (char-after 1) 24) (ash (char-after 2) 16)
+                           (ash (char-after 3) 8) (char-after 4))))
+            (when (> n efrit-sync-max-frame-bytes)
+              (signal 'efrit-sync-protocol-error (list 'frame-too-large n)))
+            (if (< (buffer-size) (+ 4 n))
+                (setq done t)
+              (let ((text (decode-coding-string (buffer-substring 5 (+ 5 n)) 'utf-8)))
+                (delete-region 1 (+ 5 n))
+                (push (condition-case err
+                          (json-parse-string text :object-type 'alist :array-type 'array
+                                             :null-object :null :false-object :false)
+                        (error (signal 'efrit-sync-protocol-error (list 'bad-json (error-message-string err)))))
+                      frames))))))
+      (nreverse frames))))
+
+(defun efrit-sync-wire-type (frame)
+  "FRAME's type, a string, or nil when it has none."
+  (let ((v (alist-get 't frame nil nil (lambda (a b) (equal (format "%s" a) (format "%s" b))))))
+    (and (stringp v) v)))
+
+(defun efrit-sync-wire-get (frame key)
+  "FRAME's value for KEY (a string); objects came back with symbol keys."
+  (alist-get (intern key) frame))
+
+(defun efrit-sync-wire-frame (type &rest fields)
+  "An outgoing frame alist of TYPE with FIELDS, a plist of string keys."
+  (let ((out (list (cons 't type))))
+    (while fields
+      (push (cons (intern (car fields)) (cadr fields)) out)
+      (setq fields (cddr fields)))
+    (nreverse out)))
+
+;;;; Events
+
+(defconst efrit-sync-event-fields
+  '((turn-start :input)
+    (text-end)
+    (tool-start :tool :tool-id :input)
+    (tool-result :tool :tool-id :result :success :elapsed)
+    (note :text :kind :face :replaces)
+    (question :question :options :kind)
+    (question-answered :response)
+    (steer :text) (steered :text) (steer-queued :text) (queued :text :count)
+    (status :status)
+    (review-start :calls :model)
+    (review-verdict :verdict :reason)
+    (review-skipped :reason)
+    (review-escalated :count :reason :batch)
+    (turn-complete :stop-reason :completion-message)
+    (approval-changed :level) (model-changed :model)
+    (todos-changed)
+    (prompt-open :label) (prompt-closed :label)
+    (prompt-answered-unattended :label :answer :why)
+    ;; a modal prompt a peer with session:approve may answer (0.27):
+    ;; options are (NAME LABEL) pairs, detail the text the menu shows
+    (prompt :prompt-id :label :kind :detail :options)
+    (prompt-answered :prompt-id :label :answer :by)
+    (directory-changed)
+    (sandbox-reviewer-grant :cap :target :confidence)
+    (permission :tool :decision)
+    (api-response :usage :stop-reason)
+    ;; added by efrit-sync itself (not on the bus today)
+    (message.updated :message-id :text (:streaming . boolean))
+    (user-input :text :kind)
+    (queue-changed :texts)
+    (session-meta :model :approval :directory :title :status :directories))
+  "Per event type, the fields that may leave the host.
+Anything not listed stays local.  `:session-id' and `:time' are
+always sent.  A field written as (KEY . boolean) is sent as JSON
+true/false (nil is false, not null).  The review `:prompt' (the full
+reviewer message, which quotes code) is deliberately absent: a peer
+sees the verdict.")
+
+(defun efrit-sync--json-value (value)
+  "VALUE as something `json-serialize' takes, or nil when it cannot be sent.
+Strings lose their text properties; symbols become their names;
+numbers pass; t stays t; lists and vectors convert element-wise with
+unsendable elements dropped; hash tables with string keys become
+objects; markers, buffers, functions, overlays and other objects are
+dropped (nil)."
+  (cond
+   ((null value) nil)
+   ((eq value t) t)
+   ((stringp value) (substring-no-properties value))
+   ((numberp value) (if (and (floatp value) (or (isnan value) (= value 1.0e+INF) (= value -1.0e+INF)))
+                        nil value))
+   ((symbolp value) (symbol-name value))
+   ((vectorp value) (vconcat (delq nil (mapcar #'efrit-sync--json-value (append value nil)))))
+   ((hash-table-p value)
+    (let ((out nil))
+      (maphash (lambda (k v)
+                 (when (or (stringp k) (symbolp k))
+                   (let ((jv (efrit-sync--json-value v)))
+                     (when (or jv (null v))
+                       (push (cons (intern (format "%s" k)) (or jv :null)) out)))))
+               value)
+      (nreverse out)))
+   ((and (consp value) (consp (car value)) (keywordp (caar value)))
+    ;; an alist with keyword keys: an object
+    (let ((out nil))
+      (dolist (cell value)
+        (let ((jv (efrit-sync--json-value (cdr cell))))
+          (when (or jv (null (cdr cell)))
+            (push (cons (intern (substring (symbol-name (car cell)) 1)) (or jv :null)) out))))
+      (nreverse out)))
+   ((and (consp value) (listp (cdr value)))
+    (vconcat (delq nil (mapcar #'efrit-sync--json-value value))))
+   (t nil)))
+
+(defun efrit-sync-event-json (event)
+  "EVENT (an `efrit-publish' alist) as a wire frame of type \"event\", or nil.
+Nil when the event type is not in `efrit-sync-event-fields': such
+events are local.  The frame carries the event type as \"ev\", the
+session id, the time as a float, and the listed fields with their
+keyword names minus the colon."
+  (let* ((type (alist-get :type event))
+         (spec (assq type efrit-sync-event-fields)))
+    (when spec
+      (let ((out (list (cons 't "event")
+                       (cons 'ev (symbol-name type))
+                       (cons 'session (or (efrit-sync--json-value (alist-get :session-id event)) :null))
+                       (cons 'time (float-time (or (alist-get :time event) (current-time)))))))
+        (dolist (field (cdr spec))
+          (let* ((key (if (consp field) (car field) field))
+                 (boolean (and (consp field) (eq (cdr field) 'boolean)))
+                 (cell (assq key event)))
+            (when cell
+              (let ((jv (efrit-sync--json-value (cdr cell))))
+                (push (cons (intern (substring (symbol-name key) 1))
+                            (cond (boolean (if (cdr cell) t :false))
+                                  (jv)
+                                  (t :null)))
+                      out)))))
+        (nreverse out)))))
+
+(defun efrit-sync-event-from-json (frame)
+  "The `efrit-publish'-shaped alist for an incoming event FRAME, or nil.
+Keys come back as keywords; the session id as `:session-id'; arrays
+as lists; \"status\", \"kind\", \"face\", \"verdict\", \"decision\",
+\"level\" and \"stop-reason\" values are symbols again where the
+renderers compare with `eq'.  Everything else stays a string: the
+renderers take strings for text, tool names and results."
+  (when (equal (efrit-sync-wire-type frame) "event")
+    (let* ((ev (efrit-sync-wire-get frame "ev"))
+           (type (and (stringp ev) (intern ev)))
+           (symbolic '(status kind face verdict decision level))
+           (out nil))
+      (when (and type (assq type efrit-sync-event-fields))
+        (dolist (cell frame)
+          (let ((k (car cell)) (v (cdr cell)))
+            (pcase k
+              ('t nil) ('ev nil)
+              ('session (push (cons :session-id (and (stringp v) v)) out))
+              ('time (push (cons :time (and (numberp v) (time-convert v 'list))) out))
+              (_ (push (cons (intern (concat ":" (symbol-name k)))
+                             (if (memq k symbolic)
+                                 (and (stringp v) (intern v))
+                               (efrit-sync--lisp-value v)))
+                       out)))))
+        (cons (cons :type type) (cons (cons :remote t) (nreverse out)))))))
+
+(defun efrit-sync--lisp-value (value)
+  "VALUE from a parsed frame as the renderers expect it.
+Arrays become lists at every depth (the prompt options are pairs
+inside a list); JSON null and false become nil; objects (alists with
+symbol keys) and scalars pass."
+  (cond
+   ((or (eq value :null) (eq value :false)) nil)
+   ((vectorp value) (mapcar #'efrit-sync--lisp-value (append value nil)))
+   (t value)))
+
+(provide 'efrit-sync-wire)
+
+;;; efrit-sync-wire.el ends here
