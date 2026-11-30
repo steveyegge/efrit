@@ -144,9 +144,23 @@ No external package: `efrit-websocket` is a small RFC 6455 client over
 `open-network-stream`, `efrit-t3-rpc` speaks t3code's RPC envelope on
 top of it.
 
-**efrit on your phone, through T3 Code** (`bin/efrit-acp`): the other
-direction.  Register `bin/efrit-acp` in T3 Code as a "Local ACP
-command" with `EFRIT_ACP_PAIRING` set to a code from `M-x
+**Shared buffers** (`efrit-sync-share`): `M-x efrit-share-buffer` in
+any ordinary buffer on the host; on another of your Emacsen, `M-x
+efrit-sync-open-buffer` opens a replica that follows it, in the same
+major mode when that mode is on `efrit-sync-share-modes`, with the
+other devices' points and regions drawn and named.  With the
+`buffer:write` scope you type into it and the text converges on every
+side, whatever the order the keystrokes crossed in: each character
+has an id that sorts between its neighbours' (a Logoot CRDT,
+`efrit-crdt.el`), the host sequences the ops, your own undo stays
+yours.  Shells, terminals and anything with a live process cannot be
+shared.  `M-x efrit-sync-share-to-host` shares a peer's buffer the
+other way round, through the host.
+
+**efrit on your phone, through T3 Code** (`efrit-acp`): the other
+direction.  The shim is a Python script kept outside this repository
+(`bin/efrit-acp` is in `.gitignore`; `docs/sync-design.md` §6.2 has
+its protocol).  Register it in T3 Code as a "Local ACP command" with `EFRIT_ACP_PAIRING` set to a code from `M-x
 efrit-sync-pair` (and `EFRIT_ACP_HOST` when the Emacs is elsewhere:
 `ssh:HOST`, or `tls:HOST:PORT`; a TLS pairing code says it all).  T3
 then starts efrit threads: each is a new agent buffer in your Emacs,

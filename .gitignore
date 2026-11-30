@@ -46,3 +46,6 @@ lisp/efrit-autoloads.el
 # Python byte code (bin/efrit-acp, test fixtures)
 __pycache__/
 *.pyc
+
+# the T3 Code provider shim is kept out of the repository (tzz 2026-11-30)
+bin/efrit-acp

@@ -449,39 +449,75 @@ as `focus {turn-id}` events.
 
 ## 5. L2: shared editing of ordinary buffers
 
-Own implementation, after crdt.el's data model, without its holes.
+Built in 0.31.0 as `efrit-crdt.el` (the data structure, no
+networking) and `efrit-sync-share.el` (host and peer sides over the
+existing link). After crdt.el's data model (LogootSplit), without its
+holes.
 
-- Share from the host: `M-x efrit-share-buffer` (needs `buffer:read`
-  peers). Unshare at any time; peers' copies become plain read-only
-  buffers.
-- Ids: Logoot-style, stored in a text property `efrit-sync-id` as
-  crdt.el does; **site id = device fingerprint prefix**, never reused,
-  so the block-merge check compares like with like.
-- Messages: `buf.insert {buf, id, pos-hint, text}`, `buf.delete {buf,
-  ids…}` where the receiver **verifies the ids at the found positions
-  before deleting** and skips what is already gone (idempotent); host
-  checks `buffer:write` and that the buffer is shared, then applies and
-  re-broadcasts. Clients apply optimistically; a host rejection
-  (`buf.reject`) triggers a re-sync of that buffer only.
-- Replicated beyond text: others' point/region as ids (overlays locally),
-  `major-mode` **as a name the peer may refuse** (allowlist
-  `efrit-sync-allowed-modes`, default text/prog modes known to Emacs;
-  never `funcall` a symbol from the wire), buffer-file-name as a
-  display-only string.
-- Not replicated: text properties, overlays, buffer-locals, processes.
-  Shared comint/shell buffers are **refused** (`efrit-sync-share-refuse`
-  for `process-live-p` buffers); that is the crdt.el RCE hole and we do
-  not want it. The agent session is how a peer runs things, through the
-  sandbox.
-- Undo: remote changes are applied with `buffer-undo-list` bound to `t`
-  so `C-/` undoes only your own edits (crdt.el gets this wrong).
-- `with-silent-modifications` edits are not captured; documented; the
-  host runs a periodic checksum (`buf.digest` every 5 s of idle) and
-  re-syncs a diverged buffer.
-- Scope: a file open on the host, edited from the peer. The reverse
-  (peer shares its buffer) is the same code with roles swapped; the host
-  is always the sequencer of its own sessions, so a peer-shared buffer
-  is relayed through the host.
+- **Ids** (`efrit-crdt`): a vector of 16-bit words `[d1 s1 d2 s2 …
+  OFF]`, digits interleaved with site numbers, an offset last;
+  lexicographic order, a prefix first. Characters typed in a row by
+  one site share a *block* (one base, consecutive offsets) held as one
+  text-property value over the run, so a thousand typed characters
+  are one op. A block grows at its end only while it is *open*: a
+  deleted tail or a hole in the middle closes it on every replica
+  alike, a deleted head leaves the tail open. That rule, identical in
+  the local and the remote delete, is what keeps three replicas'
+  blocks equal after any interleaving (crdt.el's remote merge skipped
+  the check and its local one compared the wrong id).
+- **Site numbers** are per shared buffer, handed out by the host at
+  subscribe (host 0, then 1, 2, …), never reused within a share.
+- **Ops**: `insert {id, text, hint}` and `delete {ids: [[id, len]…],
+  hint}`. A remote insert goes where its id sorts (a duplicate is
+  stale); a remote delete removes only characters whose ids match and
+  skips the rest — never a neighbour (crdt.el deleted whatever stood
+  at the found position). Positions are found by a walk over the
+  runs from the hint, ids compared, so the hint may be anything.
+- **Undo**: remote edits are applied with `buffer-undo-list` bound to
+  `t` and the list's positions are shifted afterwards, so `C-/` undoes
+  your own typing and names the right text after a remote edit before
+  it.
+- **Capture**: `before-change-functions` records the ids about to go,
+  `after-change-functions` assigns ids to what came; any error in the
+  hooks becomes a `desync` op instead of silently removing the hook.
+  Edits made under `with-silent-modifications` are not seen; the host
+  sends a `buf.digest` (size + SHA-1) after each pause in typing
+  (`efrit-sync-share-digest-seconds`, 5) and a replica whose digest
+  differs asks for a snapshot (`buffer.resync`).
+- **Host** (`efrit-share-buffer`, `efrit-unshare-buffer`): the host is
+  the sequencer. Commands `buffer.list`, `buffer.subscribe` → `ok
+  {site}` + `buf.snapshot {runs, mode, file, digest, sites}`,
+  `buffer.unsubscribe`, `buffer.resync`, `buffer.cursor` (scope
+  `buffer:read`); `buffer.op` (scope `buffer:write`): applied to the
+  host's own replica, then fanned out as `buf.op {site, …}` to the
+  other subscribers; an op that fails to apply gets `buf.reject` and a
+  fresh snapshot for the sender. `buf.sites` carries site → label;
+  `buf.unshared` turns replicas read-only.
+- **Peer** (`efrit-sync-buffers`, `efrit-sync-open-buffer`): a replica
+  buffer `*NAME@LINK*` enters the host's major mode only when its name
+  is in `efrit-sync-share-modes` (a symbol from the wire is looked up,
+  never called by name; otherwise `fundamental-mode`), is read-only
+  without `buffer:write`, shows the others' points and regions as
+  overlays labelled by device (ids on the wire, so they survive
+  edits), and sends its own point at most every 0.3 s.
+- **Refused**: buffers with a live process, comint/term/eshell/vterm
+  buffers, agent buffers (those are shared as sessions), minibuffers.
+  Not replicated: text properties, overlays, buffer-locals.
+- **Reverse direction** (`efrit-sync-share-to-host`): a peer with
+  `buffer:write` shares one of its buffers; the host makes a relay
+  buffer `*shared NAME@LABEL*`, the authoritative replica, with the
+  owner as site 1; the other peers open it like any shared buffer;
+  only the owner may `buffer.unshare` it, and the relay ends when the
+  owner's link drops.
+- Tests: `test-crdt.el` (9: id order and generation, block
+  extension, concurrent inserts in both delivery orders, unknown-id
+  deletes, undo shifting, 3 replicas × 60 random rounds with rotating
+  delivery orders, dump/load through JSON, silent-edit detection,
+  detach) and `test-sync-share.el` (9, over the socket: snapshot and
+  mode, edits both ways and concurrent, reader denied, cursors and
+  labels, digest re-sync, unshare, refusals, mode allowlist, the
+  reverse direction). A 12-seed × 4-replica × 150-round random run
+  converged every time.
 
 ## 6. L3: t3code interop
 
@@ -548,9 +584,10 @@ t3code spawns providers as **local stdio ACP** subprocesses: one
 JSON-RPC 2.0 object per line, no `Content-Length` framing, a stray
 line on stdout ends the session. Built in 0.30.0:
 
-- `bin/efrit-acp` (Python, standard library only): an ACP agent that
-  is a paired efrit-sync device. It is a translator with no agent logic
-  of its own:
+- `bin/efrit-acp` (Python, standard library only; kept outside the
+  repository, the path is in `.gitignore`, the tests skip without it):
+  an ACP agent that is a paired efrit-sync device. It is a translator
+  with no agent logic of its own:
   - ACP `initialize` → the v1 shape (`protocolVersion 1`,
     `agentCapabilities {loadSession false, promptCapabilities all
     false}`, `authMethods []`, `agentInfo efrit-acp`), so t3 waits on
@@ -683,6 +720,10 @@ Done in 0.30.0 (§6.2): `bin/efrit-acp` and the host's `session.new`.
 Tests: `test-acp.el` (4), the shim against the real host, once over
 TLS.
 
+Done in 0.31.0 (§5): `efrit-crdt.el`, `efrit-sync-share.el`, the
+`buffer.*` host commands and `buf.*` frames, both directions. Tests:
+`test-crdt.el` (9), `test-sync-share.el` (9).
+
 1. **0.26 sync-core (L0 + L1 read)**: key, pairing, ssh transport over a
    Unix socket, handshake, scopes, revocation UI; event log + snapshot;
    `session.subscribe`; peer renders the agent buffer read-only, follows
@@ -702,8 +743,9 @@ TLS.
    own WebSocket client; no external package.
 5. **0.30 t3 provider** (done): `bin/efrit-acp` shim, ACP v1 subset,
    `session.new`.
-6. **0.31 shared editing (L2)**: CRDT text, cursors, follow, digest
-   re-sync, mode allowlist, process-buffer refusal.
+6. **0.31 shared editing (L2)** (done): CRDT text, cursors, digest
+   re-sync, mode allowlist, process-buffer refusal, the reverse
+   direction through a host relay. Not done: follow mode.
 7. Later: second identity class (colleagues): identity on the device
    record, per-identity scopes, attribution in the reviewer's facts, a
    "propose, owner sends" mode like t3's guest links.

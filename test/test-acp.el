@@ -24,6 +24,16 @@
 (defun test-acp--root ()
   (expand-file-name ".." (file-name-directory (or load-file-name buffer-file-name (locate-library "test-acp")))))
 
+(defun test-acp--shim ()
+  "The shim's path; nil when it is not in this checkout.
+`bin/efrit-acp' is not committed (it lives outside the repository),
+so these tests skip without it."
+  (let ((shim (expand-file-name "bin/efrit-acp" (test-acp--root))))
+    (and (file-executable-p shim) shim)))
+
+(defun test-acp--ready-p ()
+  (and (executable-find "python3") (executable-find "ssh-keygen") (test-acp--shim)))
+
 (defun test-acp--pump (pred &optional seconds)
   (let ((deadline (time-add (current-time) (or seconds 10))))
     (while (and (not (funcall pred)) (time-less-p (current-time) deadline))
@@ -91,7 +101,7 @@
     (with-temp-file script-file (insert (json-serialize (vconcat script))))
     (make-process :name "acp-fake-client" :noquery t
                   :command (append (list "python3" "-I" (expand-file-name "test/fixtures/acp-fake-client.py" (test-acp--root))
-                                         "python3" "-I" (expand-file-name "bin/efrit-acp" (test-acp--root))
+                                         "python3" "-I" (test-acp--shim)
                                          "--state" state "--log-level" "debug")
                                    shim-args
                                    (list "--" script-file))
@@ -105,7 +115,7 @@ signature, initialize answers in the v1 shape, session/new opens an
 agent instance on the host (session.new), session/prompt sends the
 line as the user's and returns end_turn when the turn completes; the
 turn's text, tool row and note reach the client as session/update."
-  (skip-unless (and (executable-find "python3") (executable-find "ssh-keygen")))
+  (skip-unless (test-acp--ready-p))
   (test-acp--with-host
     (efrit-sync-host-mode 1)
     (should (process-live-p efrit-sync-host--server))
@@ -182,7 +192,7 @@ efrit's option names as optionIds; the client's choice goes back as
 prompt.answer and the prompt applies it, attributed to the shim's
 label.  A question becomes session/elicitation; the form's answer goes
 back as session.answer-question."
-  (skip-unless (and (executable-find "python3") (executable-find "ssh-keygen")))
+  (skip-unless (test-acp--ready-p))
   (test-acp--with-host
     (efrit-sync-host-mode 1)
     (let* ((code (efrit-sync-pairing-new '("session:read" "session:drive" "session:approve")))
@@ -251,7 +261,7 @@ back as session.answer-question."
   "Without a pairing code and no record on the host, session/new fails with
 a JSON-RPC error that says to pair; session/cancel while a turn runs
 asks the host to cancel and the prompt returns cancelled."
-  (skip-unless (and (executable-find "python3") (executable-find "ssh-keygen")))
+  (skip-unless (test-acp--ready-p))
   (test-acp--with-host
     (efrit-sync-host-mode 1)
     ;; unpaired
@@ -289,8 +299,7 @@ with the code's prefix, it is pinned, the handshake and session.new
 run over TLS; a second start with a changed pin refuses.  This is the
 first end-to-end TLS client of the listener (Emacs's own TLS side
 cannot run in this build)."
-  (skip-unless (and (executable-find "python3") (executable-find "ssh-keygen")
-                    (executable-find "socat") (executable-find "openssl")))
+  (skip-unless (and (test-acp--ready-p) (executable-find "socat") (executable-find "openssl")))
   (require 'efrit-sync-tls)
   (test-acp--with-host
     (let ((efrit-sync-tls-bind "127.0.0.1")

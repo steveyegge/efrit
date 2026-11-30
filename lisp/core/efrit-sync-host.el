@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.30.0
+;; Version: 0.31.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -106,6 +106,9 @@ a peer re-renders the whole message each time."
 (defvar efrit-sync-host--server nil
   "The listening process, or nil.")
 
+(defvar efrit-sync-host-peer-dropped-functions nil
+  "Called with a peer that was dropped, after it left `efrit-sync-host--peers'.")
+
 (defun efrit-sync-host-peers ()
   "The authenticated peers."
   (cl-remove-if-not #'efrit-sync-peer-record efrit-sync-host--peers))
@@ -134,6 +137,7 @@ a peer re-renders the whole message each time."
     (when (process-live-p proc)
       (set-process-sentinel proc nil)
       (delete-process proc)))
+  (run-hook-with-args 'efrit-sync-host-peer-dropped-functions peer)
   (efrit-publish 'sync-peer-left `((:label . ,(efrit-sync-host--peer-name peer)) (:reason . ,reason))))
 
 (defun efrit-sync-host--bye (peer reason)
@@ -187,7 +191,7 @@ a peer re-renders the whole message each time."
 
 ;;;; Scopes and dispatch
 
-(defconst efrit-sync-host--commands
+(defvar efrit-sync-host--commands
   '(("session.list" "session:read" efrit-sync-host--cmd-list)
     ("session.subscribe" "session:read" efrit-sync-host--cmd-subscribe)
     ("session.unsubscribe" "session:read" efrit-sync-host--cmd-unsubscribe)
@@ -203,7 +207,12 @@ a peer re-renders the whole message each time."
   "(TYPE SCOPE HANDLER): what a peer may ask, the scope it needs, who answers.
 The handler runs with the session's agent buffer current (the
 `session' field names it) and answers with an `ok' or `denied' frame
-that echoes the request's `of' and `ref'.")
+that echoes the request's `of' and `ref'.  Other libraries add their
+commands with `efrit-sync-host-define-command' (efrit-sync-share).")
+
+(defun efrit-sync-host-define-command (type scope handler)
+  "Register TYPE as a host command needing SCOPE (or nil), answered by HANDLER (PEER FRAME)."
+  (setf (alist-get type efrit-sync-host--commands nil nil #'equal) (list scope handler)))
 
 (defun efrit-sync-host--dispatch (peer frame)
   "Act on FRAME from authenticated PEER after the scope check."

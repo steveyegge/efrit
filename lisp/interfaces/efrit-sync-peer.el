@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.29.0
+;; Version: 0.31.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -92,7 +92,8 @@
   (subscriptions (make-hash-table :test 'equal)) ; session id -> peer buffer
   (cursors (make-hash-table :test 'equal))       ; session id -> last seq
   (state 'connecting)  ; connecting | ready | closed
-  on-ready)            ; thunk run once welcome arrived
+  on-ready             ; thunk run once welcome arrived
+  (pending nil))       ; (REF . FN) replies awaited by `efrit-sync-link-request'
 
 (defvar efrit-sync-peer--links nil
   "The live links, newest first.")
@@ -306,7 +307,13 @@ the host too, so HOST may be empty then.  Once connected,
     ("unknown" (efrit-log 'debug "efrit-sync: host does not know %s" (efrit-sync-wire-get frame "of")))
     ("bye" (efrit-sync-peer--close link (or (efrit-sync-wire-get frame "reason") "bye")))
     ("pong" nil)
-    (_ (efrit-log 'debug "efrit-sync: ignoring frame %s" (efrit-sync-wire-type frame)))))
+    (_ (unless (run-hook-with-args-until-success 'efrit-sync-peer-frame-functions link frame)
+         (efrit-log 'debug "efrit-sync: ignoring frame %s" (efrit-sync-wire-type frame))))))
+
+(defvar efrit-sync-peer-frame-functions nil
+  "Functions (LINK FRAME) tried in turn on a frame this file does not handle.
+The first to return non-nil took it.  efrit-sync-share adds the
+shared-buffer frames here.")
 
 ;;;; Sessions and subscribing
 
@@ -507,9 +514,23 @@ any (`efrit-sync-peer--expect')."
   "Run THUNK with the host's reply to request REF when it arrives."
   (push (cons ref thunk) efrit-sync-peer--pending))
 
+(defun efrit-sync-link-request (link frame callback)
+  "Send FRAME (an alist, a fresh `ref' added) on LINK; CALLBACK gets the reply frame.
+For commands that belong to no session buffer (the shared-buffer
+commands); a session buffer's commands use `efrit-sync-peer--request'."
+  (unless (eq (efrit-sync-link-state link) 'ready)
+    (user-error "efrit-sync: not connected to %s" (efrit-sync-link-name link)))
+  (let ((ref (format "l%d" (cl-incf efrit-sync-peer--ref-counter))))
+    (push (cons ref callback) (efrit-sync-link-pending link))
+    (efrit-sync-peer--send link (append frame (list (cons 'ref ref))))
+    ref))
+
 (defun efrit-sync-peer--on-reply (link frame)
   "An `ok' or `denied' answer to a command: hand it to whoever asked."
   (let ((ref (efrit-sync-wire-get frame "ref")))
+    (when-let* ((cell (and ref (assoc ref (efrit-sync-link-pending link)))))
+      (setf (efrit-sync-link-pending link) (delq cell (efrit-sync-link-pending link)))
+      (funcall (cdr cell) frame))
     (maphash (lambda (_id buf)
                (when (buffer-live-p buf)
                  (with-current-buffer buf
