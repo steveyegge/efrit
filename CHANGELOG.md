@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.30.0] - 2026-11-30
+
+### Added
+
+- `bin/efrit-acp`: efrit as an agent for T3 Code (and any Agent Client Protocol client).  A Python script, standard library only, registered in t3 as a "Local ACP command"; it is a paired efrit-sync device with no agent logic of its own.  `session/new` opens a fresh agent instance on the Emacs that hosts efrit-sync (`session.new`, below), `session/prompt` sends the line as the user's and returns when the turn completes, the session's events become `session/update` (the answer as text deltas, tool rows as `tool_call` / `tool_call_update` with a kind per efrit tool, notes as quoted lines), efrit's modal prompts become `session/request_permission` with t3's four kinds mapped onto efrit's own option names (`once`, `session`, `no`, `deny-all`), the model's questions become a `session/elicitation` form, `session/cancel` cancels the turn.  So the phone's tap on a T3 approval lands in efrit's prompt mailbox, first answer wins, the transcript and the grant history say by which label.  Reaches the host over its Unix socket, over `ssh -N -L`, or over the TLS listener with a TLS pairing code that pins the certificate; signs with its own `ssh-keygen` key like an Emacs peer.  Configured by flags or `EFRIT_ACP_*` environment variables (t3's provider settings carry an environment); `--check` connects and prints the host and scopes
+- efrit-sync host command `session.new` (scope `session:drive`): a peer opens a new agent instance in one of the host's agent directories, by label as `session.set` takes or the first; the reply carries the new session's id and meta.  The buffer is not shown; the host's user finds it in the ring and the dashboard with the opener's note in it
+
 ## [0.29.0] - 2026-11-30
 
 ### Added

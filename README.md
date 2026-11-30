@@ -144,6 +144,21 @@ No external package: `efrit-websocket` is a small RFC 6455 client over
 `open-network-stream`, `efrit-t3-rpc` speaks t3code's RPC envelope on
 top of it.
 
+**efrit on your phone, through T3 Code** (`bin/efrit-acp`): the other
+direction.  Register `bin/efrit-acp` in T3 Code as a "Local ACP
+command" with `EFRIT_ACP_PAIRING` set to a code from `M-x
+efrit-sync-pair` (and `EFRIT_ACP_HOST` when the Emacs is elsewhere:
+`ssh:HOST`, or `tls:HOST:PORT`; a TLS pairing code says it all).  T3
+then starts efrit threads: each is a new agent buffer in your Emacs,
+the thread's messages are the user's lines, the answer and the tool
+rows stream to T3's desktop, web and phone apps, and efrit's approval
+prompts arrive there as T3 approvals with the sandbox menu's own
+choices (once, this session, no, deny all).  The tap on the phone is
+an answer in efrit's prompt mailbox: first answer wins, the transcript
+and the grant history say it came from the shim's label.  The shim is
+Python with the standard library only; it keeps its own `ssh-keygen`
+device key and the TLS pins under `~/.efrit/acp/`.
+
 **Several agent buffers** (`efrit-agent-instances-mode`): one buffer
 per project, `*efrit[proj]*`; `C-u M-x efrit` opens another instance,
 `*efrit[proj:2]*`, and menu `j` names it.  They live in side windows

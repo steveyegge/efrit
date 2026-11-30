@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.29.0
+;; Version: 0.30.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -195,6 +195,7 @@ a peer re-renders the whole message each time."
     ("session.send" "session:drive" efrit-sync-host--cmd-send)
     ("session.cancel" "session:drive" efrit-sync-host--cmd-cancel)
     ("session.set" "session:drive" efrit-sync-host--cmd-set)
+    ("session.new" "session:drive" efrit-sync-host--cmd-new)
     ;; approve: stand in for the user at a question or a modal prompt
     ("session.answer-question" "session:approve" efrit-sync-host--cmd-answer-question)
     ("prompt.answer" "session:approve" efrit-sync-host--cmd-prompt-answer)
@@ -375,6 +376,41 @@ the places the host already works in, it does not name new ones."
              (efrit-sync-host--note (format "%s moved the agent to %s" by value))
              (efrit-sync-host--send peer (efrit-sync-host--reply frame "ok"))))))
         (_ (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "unknown-key")))))))
+
+(declare-function efrit-agent-instance-create "efrit-agent-instances" (&optional root name))
+
+(defun efrit-sync-host--cmd-new (peer frame)
+  "PEER opens a new agent instance in one of the host's directories.
+`directory' is a label from `efrit-sync-host-directories' (as
+`session.set' takes), or absent for the first of them; `name' names
+the instance.  A provider shim (t3code) opens one per thread this
+way.  The reply carries the new session's id; the buffer is not
+shown, the host's user finds it in the ring and the dashboard."
+  (let* ((label (efrit-sync-wire-get frame "directory"))
+         (name (efrit-sync-wire-get frame "name"))
+         (dirs (efrit-sync-host-directories))
+         (dir (cond ((stringp label) (cdr (assoc label dirs)))
+                    ((or (null label) (eq label :null)) (cdar dirs)))))
+    (cond
+     ((and (stringp label) (null dir))
+      (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "not-an-agent-directory")))
+     ((null dir)
+      (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "no-agent-directory")))
+     (t
+      (condition-case err
+          (progn
+            (require 'efrit-agent-instances)
+            (let* ((buf (efrit-agent-instance-create dir (and (stringp name) (not (string-empty-p name)) name)))
+                   (session (buffer-local-value 'efrit-agent--repl-session buf)))
+              (with-current-buffer buf
+                (efrit-sync-host--note (format "%s opened this agent" (efrit-sync-host--by peer))))
+              (efrit-log 'info "efrit-sync: %s opened a new agent in %s" (efrit-sync-host--peer-name peer) dir)
+              (efrit-sync-host--send peer (efrit-sync-host--reply frame "ok" "session" (efrit-repl-session-id session)
+                                                                   "meta" (efrit-sync-host--session-meta session)))))
+        (error
+         (efrit-log 'warn "efrit-sync: session.new from %s failed: %s" (efrit-sync-host--peer-name peer)
+                    (error-message-string err))
+         (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" (error-message-string err)))))))))
 
 (defun efrit-sync-host--level-loosens-p (level)
   "Non-nil when LEVEL asks less than `verify': it vouches or runs unattended beyond it."

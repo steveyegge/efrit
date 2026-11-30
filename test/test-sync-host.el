@@ -385,6 +385,74 @@ the transcript names the device."
                   (setq test-sh--seen nil)))))
         (kill-buffer host-buf)))))
 
+(ert-deftest test-sync-host-session-new-opens-an-agent-in-a-known-directory ()
+  "`session.new' from a driver opens a fresh agent instance in one of the
+host's directories (by label, or the first one), answers with the new
+session's id and meta, and the new session is listed and
+subscribable; a label the host does not know is refused; a watcher
+is denied."
+  (test-sh--with-host-and-peer
+    (efrit-sync-host-mode 1)
+    (let* ((root (file-name-as-directory (make-temp-file "efrit-sh-root-" t)))
+           (host-buf (generate-new-buffer "*efrit[hostproj]*"))
+           (session nil) (new-bufs nil))
+      (with-current-buffer host-buf
+        (setq default-directory root)
+        (efrit-agent-mode)
+        (efrit-agent--init-regions) (efrit-agent--setup-regions)
+        (setq session (efrit-agent-repl-session host-buf)))
+      (unwind-protect
+          (let* ((driver (test-sh--connect-as 1 '("session:read" "session:drive")))
+                 (watcher (test-sh--connect-as 3 '("session:read"))))
+            (should (test-sh--pump (lambda () (and (eq (efrit-sync-link-state driver) 'ready)
+                                                   (eq (efrit-sync-link-state watcher) 'ready)))))
+            (let ((dr (test-sh--replies driver)) (wr (test-sh--replies watcher))
+                  (label (car (car (efrit-sync-host-directories)))))
+              (unwind-protect
+                  (progn
+                    (should (stringp label))
+                    ;; by label
+                    (efrit-sync-peer--send driver (efrit-sync-wire-frame "session.new" "directory" label "name" "t3" "ref" "n1"))
+                    (should (test-sh--pump (lambda () (test-sh--reply-for dr "n1"))))
+                    (let ((reply (test-sh--reply-for dr "n1")))
+                      (should (equal "ok" (efrit-sync-wire-type reply)))
+                      (let* ((sid (efrit-sync-wire-get reply "session"))
+                             (new (efrit-repl-session-get sid)))
+                        (should (stringp sid))
+                        (should new)
+                        (should-not (eq new session))
+                        (push (efrit-repl-session-buffer new) new-bufs)
+                        (should (equal label (alist-get 'directory (efrit-sync-wire-get reply "meta"))))
+                        (should (memq new (efrit-sync-host-sessions)))
+                        ;; the new buffer carries the opener's note
+                        (should (string-search "opened this agent"
+                                               (with-current-buffer (efrit-repl-session-buffer new) (buffer-string))))
+                        ;; and a peer may subscribe to it
+                        (efrit-sync-peer--send driver (efrit-sync-wire-frame "session.subscribe" "session" sid))
+                        (should (test-sh--pump (lambda () (cl-find-if (lambda (f) (and (equal (efrit-sync-wire-type f) "synchronized")
+                                                                                        (equal (efrit-sync-wire-get f "session") sid)))
+                                                                      (funcall dr)))))))
+                    ;; no label: the first directory
+                    (efrit-sync-peer--send driver (efrit-sync-wire-frame "session.new" "ref" "n2"))
+                    (should (test-sh--pump (lambda () (test-sh--reply-for dr "n2"))))
+                    (should (equal "ok" (efrit-sync-wire-type (test-sh--reply-for dr "n2"))))
+                    (push (efrit-repl-session-buffer (efrit-repl-session-get (efrit-sync-wire-get (test-sh--reply-for dr "n2") "session"))) new-bufs)
+                    ;; an unknown label
+                    (efrit-sync-peer--send driver (efrit-sync-wire-frame "session.new" "directory" "nowhere (at all)" "ref" "n3"))
+                    (should (test-sh--pump (lambda () (test-sh--reply-for dr "n3"))))
+                    (should (equal "denied" (efrit-sync-wire-type (test-sh--reply-for dr "n3"))))
+                    (should (equal "not-an-agent-directory" (efrit-sync-wire-get (test-sh--reply-for dr "n3") "reason")))
+                    ;; a watcher has no session:drive
+                    (efrit-sync-peer--send watcher (efrit-sync-wire-frame "session.new" "ref" "n4"))
+                    (should (test-sh--pump (lambda () (test-sh--reply-for wr "n4"))))
+                    (should (equal "denied" (efrit-sync-wire-type (test-sh--reply-for wr "n4"))))
+                    (should (equal "session:drive" (efrit-sync-wire-get (test-sh--reply-for wr "n4") "scope"))))
+                (advice-remove 'efrit-sync-peer--dispatch #'test-sh--record)
+                (setq test-sh--seen nil))))
+        (dolist (b new-bufs) (when (buffer-live-p b) (kill-buffer b)))
+        (kill-buffer host-buf)
+        (delete-directory root t)))))
+
 (ert-deftest test-sync-host-snapshot-carries-the-open-prompt ()
   "A peer that subscribes while a modal prompt is up gets the `prompt'
 event again after the replay, so it can answer it."

@@ -42,3 +42,7 @@ package-lock.json
 mcp/package-lock.json
 .beads/interactions.jsonl
 lisp/efrit-autoloads.el
+
+# Python byte code (bin/efrit-acp, test fixtures)
+__pycache__/
+*.pyc

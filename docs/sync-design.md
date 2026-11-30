@@ -544,26 +544,88 @@ It does not put efrit's own sessions on the phone; §6.2 does.
 
 ### 6.2 efrit as a t3code provider
 
-t3code spawns providers as **local stdio ACP** subprocesses. So:
+t3code spawns providers as **local stdio ACP** subprocesses: one
+JSON-RPC 2.0 object per line, no `Content-Length` framing, a stray
+line on stdout ends the session. Built in 0.30.0:
 
-- `bin/efrit-acp`: a small Python (or Node, whatever t3 already needs)
-  shim that speaks ACP on stdio and forwards to efrit-sync over the
-  **ssh transport of §3.2** (or a local Unix socket when t3 and Emacs
-  share a machine). It is a protocol translator, no logic: ACP
-  `session/new` → `session.subscribe` on a new agent instance; ACP
-  `session/prompt` → `session.send`; our events → ACP `session/update`
-  chunks; ACP `session/request_permission` ← our `prompt`, and the answer
-  back as `prompt.answer`. The shim is paired as a device with scopes
-  `session:read session:drive session:approve` and shows up in
-  `efrit-sync-devices` as "t3code@host".
-- t3code then shows efrit sessions on desktop, web and **phone**, with
-  its approvals landing in our prompt mailbox (§4.5) attributed to the
-  shim device. The t3 side cannot tell its own devices apart beyond the
-  scope, so the attribution we get is "via t3code", not which phone.
-  Acceptable for one identity; a limit to document for colleagues.
-- Register the shim in t3 as a "Local ACP command" per its docs; no t3
-  code changes. ACP compliance has to be strict (t3's policy) — we
-  implement the subset t3 exercises and answer `capabilities` honestly.
+- `bin/efrit-acp` (Python, standard library only): an ACP agent that
+  is a paired efrit-sync device. It is a translator with no agent logic
+  of its own:
+  - ACP `initialize` → the v1 shape (`protocolVersion 1`,
+    `agentCapabilities {loadSession false, promptCapabilities all
+    false}`, `authMethods []`, `agentInfo efrit-acp`), so t3 waits on
+    `session/prompt`'s `stopReason` rather than a v2 state stream.
+    `authenticate` → `{}`; `session/load` → -32601 (t3 then starts a
+    new session).
+  - ACP `session/new` → `session.new` on the host (a new host command,
+    scope `session:drive`): a fresh agent instance in one of the host's
+    agent directories (by label, as `session.set` takes, or the first),
+    then `session.subscribe` on it. The ACP session id is the shim's,
+    the efrit session id stays on the host.
+  - ACP `session/prompt` (its text blocks joined) → `session.send`; the
+    line shows in the Emacs transcript as "LABEL sends: …". The
+    prompt returns when the host's `turn-complete` arrives:
+    `end_turn`, `cancelled` for `interrupted`, `max_tokens` passed
+    through; `waiting-for-user` (a question) also ends the prompt, the
+    client's next prompt answers the question (`session.send` reports
+    `answered`).
+  - Events → `session/update`: `message.updated` becomes
+    `agent_message_chunk` deltas (the shim diffs the whole-message
+    updates; a rewrite is re-sent on a new line); `tool-start` →
+    `tool_call` (kind from a table of efrit's tool names: read / search
+    / fetch / edit / delete / execute / think / other, title "tool:
+    target", `rawInput`), `tool-result` → `tool_call_update`
+    (completed / failed, the result as a text content block, cut at
+    20 000 characters, `rawOutput`); `note` → a quoted line in the
+    message stream (sync notes, our own echo, are dropped). efrit has
+    no reasoning text on the bus, so no `agent_thought_chunk`.
+  - `prompt` (a modal prompt with remote options: the sandbox menu,
+    limits, a diff preview, a choice) → `session/request_permission`
+    with a `toolCall` carrying the label and the detail and t3's four
+    kinds mapped onto efrit's own option names: `once` = `allow_once`,
+    `session` = `allow_always`, `no` = `reject_once`, `deny-all` =
+    `reject_always` (a prompt with another vocabulary offers its names
+    as allow/reject pairs). The client's `selected optionId` goes back
+    as `prompt.answer`; `cancelled` becomes `abort` or `no`. First
+    answer wins on the host as for any device; the transcript and the
+    grant history say "by LABEL".
+  - `question` (the model asks) → `session/elicitation` (a form with
+    one `answer` string, `oneOf` the options when there are any); the
+    form's answer → `session.answer-question`. Not
+    `session/request_permission`: t3 renders a free-form question from
+    a permission request only for its Antigravity flavor.
+  - ACP `session/cancel` → `session.cancel`.
+- Transports: a Unix socket path (same machine), `ssh:HOST` (the
+  host's socket forwarded with `ssh -N -L`, `~/.ssh/config` applies),
+  or `tls:HOST:PORT` (the host's socat listener, §3.2). A TLS pairing
+  code sets the endpoint and pins the certificate's full fingerprint
+  under the shim's state directory on first use; a changed certificate
+  is refused before the handshake. The shim's own Ed25519 key is made
+  with `ssh-keygen`, signatures with `ssh-keygen -Y sign`, like
+  Emacs's; the pairing proof is the same HMAC.
+- Configuration by flags or environment (`EFRIT_ACP_HOST`,
+  `EFRIT_ACP_PAIRING`, `EFRIT_ACP_LABEL`, `EFRIT_ACP_DIRECTORY`,
+  `EFRIT_ACP_STATE`, `EFRIT_ACP_REMOTE_SOCKET`, `EFRIT_ACP_LOG`); t3's
+  provider settings carry an environment, so the pairing code and the
+  host go there. `--check` connects and prints the host and scopes.
+- Registered in t3 as a "Local ACP command" (the executable is
+  `bin/efrit-acp` or a wrapper); no t3 code changes. t3 spawns one shim
+  per thread and respawns it after an exit, so the shim keeps nothing
+  across runs but its key and pins. The device shows in
+  `efrit-sync-devices` under its label ("t3code@HOST" by default).
+- What t3 then gives: efrit sessions on desktop, web and **phone**,
+  with approvals landing in the prompt mailbox (§4.5) attributed to
+  the shim's label. The t3 side cannot tell its own devices apart, so
+  the attribution is "via t3code", not which phone. Acceptable for one
+  identity; a limit to document for colleagues.
+- Tests: `test-acp.el` (4) runs the real shim against this Emacs's
+  host with the real `ssh-keygen` signer, driven by
+  `test/fixtures/acp-fake-client.py` (initialize, session/new,
+  session/prompt, permission and elicitation answers, cancel), the
+  turn simulated by publishing events; one test pairs over the socat
+  TLS listener with a TLS pairing code (the first end-to-end TLS
+  client of the listener; Emacs's own TLS side is still untested in
+  the sandbox). Not yet run against a real t3code.
 
 ## 7. Security, in one place
 
@@ -617,6 +679,10 @@ Done in 0.29.0 (§6.1): `efrit-websocket.el`, `efrit-t3-rpc.el`,
 form-encoded token exchange. Tests: `test-websocket.el` (9),
 `test-t3-rpc.el` (5), `test-t3.el` (9), all against Python fixtures.
 
+Done in 0.30.0 (§6.2): `bin/efrit-acp` and the host's `session.new`.
+Tests: `test-acp.el` (4), the shim against the real host, once over
+TLS.
+
 1. **0.26 sync-core (L0 + L1 read)**: key, pairing, ssh transport over a
    Unix socket, handshake, scopes, revocation UI; event log + snapshot;
    `session.subscribe`; peer renders the agent buffer read-only, follows
@@ -634,7 +700,8 @@ form-encoded token exchange. Tests: `test-websocket.el` (9),
    grant history.
 4. **0.29 t3 client** (done): viewer + approver of t3 threads over an
    own WebSocket client; no external package.
-5. **0.30 t3 provider** (`bin/efrit-acp` shim + ACP subset).
+5. **0.30 t3 provider** (done): `bin/efrit-acp` shim, ACP v1 subset,
+   `session.new`.
 6. **0.31 shared editing (L2)**: CRDT text, cursors, follow, digest
    re-sync, mode allowlist, process-buffer refusal.
 7. Later: second identity class (colleagues): identity on the device
