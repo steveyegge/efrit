@@ -123,7 +123,26 @@ devices with their scopes in `.efrit/sync/devices.json`, and `M-x
 efrit-sync-devices` shows who is connected and revokes one.  Nothing
 Lisp crosses the wire: frames are JSON, events are allowlisted per
 field.  `docs/sync-design.md` has the plan: shared editing of
-ordinary buffers and T3 Code interop.
+ordinary buffers and the rest of the T3 Code interop.
+
+**T3 Code threads** (`efrit-t3`, an unofficial client): `M-x
+efrit-t3-connect` with a t3code environment's pairing URL pairs this
+Emacs (the token stays under `.efrit/t3/`, mode 0600) and opens the
+environment's thread list; `⛨` marks a thread whose agent waits for an
+approval, RET opens one.  A thread is an agent buffer fed by the
+server: the `❯` user lines, the assistant's answer as it streams, the
+agent's commands and file changes as tool rows with their output, its
+approval requests as rows with a button per option (the row says
+`— decision` once anyone, here or on the phone, answers), its
+questions typed into the input.  RET sends a message to the thread
+(it steers a running turn; M-RET queues), `C-c C-k` interrupts the
+run, the `⇄ t3 HOST` header button has the connection's menu.  What
+you may do is the pairing's scopes (`orchestration:read` to watch,
+`orchestration:operate` to answer and send); the server's refusals
+land in the buffer.  A reconnect resumes after the last event it saw.
+No external package: `efrit-websocket` is a small RFC 6455 client over
+`open-network-stream`, `efrit-t3-rpc` speaks t3code's RPC envelope on
+top of it.
 
 **Several agent buffers** (`efrit-agent-instances-mode`): one buffer
 per project, `*efrit[proj]*`; `C-u M-x efrit` opens another instance,

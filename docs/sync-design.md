@@ -487,31 +487,56 @@ Own implementation, after crdt.el's data model, without its holes.
 
 ### 6.1 Emacs as a t3code client (viewer / approver)
 
-Separate library, `efrit-t3.el`, no dependency on L0–L2 beyond the
+Three libraries, built in 0.29.0, no dependency on L0–L2 beyond the
 rendering reuse:
 
-- Pair: run `t3 pair --scope orchestration:read` (or `:operate`) on the
-  t3 host; paste the code into `M-x efrit-t3-connect URL`. Emacs checks
-  `/.well-known/t3/environment` (`environmentId`,
-  `orchestrationProtocolVersion == 2`) **before** sending the code, then
-  `POST /oauth/token` (bearer; DPoP later), stores the token in
-  auth-source (`efrit-auth` already wraps it).
-- Each session: `POST /api/auth/websocket-ticket/rpc` → `wss://…/ws?wsTicket=…&orchestrationProtocol=2`.
-  Emacs has no WebSocket; use `websocket.el` (MELPA) or drive
-  `websocat`/`curl --ws` as a subprocess. `websocket.el` is pure elisp
-  and fine for JSON frames of this size; it is the first external
-  package efrit would require, so it goes behind a soft `require`.
-- Subscribe `orchestration.subscribeThread`; apply `snapshot`, then
-  whole-entity `*.updated` events, then `synchronized`; keep `sequence`
-  for resume. Render into an `efrit-agent-mode` buffer through the same
-  remote-render path as §4.6 (t3's `assistant_message`,
-  `command_execution`, `approval_request`, `user_input_request` map onto
-  efrit's text, tool row, prompt and question).
-- Approve: `dispatchCommand {type:"runtime-request.respond", …}` with a
-  fresh `commandId` kept for retries. Send: `message.dispatch` with
-  `dispatchMode` queue/steer, which is our RET/M-RET.
+- `efrit-websocket.el`: an RFC 6455 client over `open-network-stream`
+  (plain or TLS, so `ws://` and `wss://`), masked frames, fragments,
+  ping/pong, close codes, UTF-8 checked. Pure elisp, ~400 lines; it
+  replaced the planned `websocket.el` dependency (efrit stays
+  dependency-free, and the frames are small JSON).
+- `efrit-t3-rpc.el`: t3code's Effect RPC envelope over that socket
+  (`Request`/`Chunk`/`Exit`/`Ack`/`Interrupt`/`Pong`; one Ack per Chunk
+  frame, since the server's window is eight), unary calls, streaming
+  subscriptions with per-request handlers, and the auth bootstrap:
+  `POST /oauth/token` (token exchange, bearer) with the pairing URL's
+  `#token=`, the access token saved 0600 under `efrit-data-directory/t3/`
+  per environment, then `POST /api/auth/websocket-ticket/rpc` (the bare
+  route on 404) and `ws(s)://…/ws?wsTicket=…&orchestrationProtocol=2`.
+  Not yet: the `/.well-known/t3/environment` probe before pairing, DPoP,
+  token renewal (a bearer token cannot renew; pair again).
+- `efrit-t3.el`: `efrit-t3-connect URL [PAIRING]`; the thread list from
+  `orchestration.subscribeShell` (`⛨` on a thread that waits on an
+  approval, those first; `●` on an open one; `R` connects again); a thread
+  opens as an `efrit-agent-mode` buffer fed by
+  `orchestration.subscribeThread`: the projection's `visibleTurnItems`
+  drawn in order, then whole-entity events applied as upserts by id and
+  redrawn in place (`turn-item.updated`, `runtime-request.updated`,
+  `run.*`, `thread.*`); the last `sequence` goes back as `afterSequence`
+  on a reconnect, so the transcript survives. Items map onto the agent
+  buffer's own shapes: `user_message` → the `❯` line, `assistant_message`
+  → Markdown (with a cursor while `streaming`), `reasoning` → a shadowed
+  `∴` line, `command_execution`/`file_change`/`dynamic_tool` → a tool row
+  with the output and the exit code's success, `approval_request` → a
+  row with one button per option (`decision`, `label`, `warning`) that
+  becomes `prompt — decision` once a `runtime-request.updated` settles
+  it, `user_input_request` → the questions, answered by typing (the
+  first question's id), `error` → the error face, the rest → a `·` line
+  with the type. RET sends `message.dispatch` (`start_immediately`, or
+  `steer_active` with the live run; M-RET `queue_after_active`;
+  `commandId` = `messageId` = a UUIDv4; `creationSource` `mcp`), C-c C-k
+  `run.interrupt {holdQueue}`, C-c C-a asks for a decision by name; the
+  header's `⇄ t3 HOST` button has the connection's menu, the model /
+  approval / folder buttons read the thread's `modelSelection`,
+  `runtimeMode` and `branch`. What the server refuses (scope, state) lands
+  in the buffer as a `⇄` warning line.
 - Trademark: the library is "efrit-t3, an unofficial client for T3 Code";
   no T3 logo, plain-text mention only.
+- Tests: `test-websocket.el` (9, against a stdlib Python ws server),
+  `test-t3-rpc.el` (5) and `test-t3.el` (9) against
+  `test/fixtures/t3-fake-server.py`, which speaks the three HTTP routes
+  and the RPC envelope with two threads and one pending approval. Not
+  yet run against a real t3code server.
 
 Value: watch and approve Claude Code / Codex threads from Emacs; and,
 through t3code's phone app, approve **t3-driven** agents from the phone.
@@ -587,6 +612,10 @@ labels and `session.set directory` takes one; grant history events
 carry the answering device; the devices buffer shows listeners, live
 links and what they watch. Tests: `test-sync-tls.el` (6).
 
+Done in 0.29.0 (§6.1): `efrit-websocket.el`, `efrit-t3-rpc.el`,
+`efrit-t3.el`; `efrit-http-post-json` takes a `:content-type` for the
+form-encoded token exchange. Tests: `test-websocket.el` (9),
+`test-t3-rpc.el` (5), `test-t3.el` (9), all against Python fixtures.
 
 1. **0.26 sync-core (L0 + L1 read)**: key, pairing, ssh transport over a
    Unix socket, handshake, scopes, revocation UI; event log + snapshot;
@@ -603,8 +632,8 @@ links and what they watch. Tests: `test-sync-tls.el` (6).
    pinning, explicit bind address; `efrit-sync-devices` dashboard; the
    host's directory list for the peer's folder menu; who-granted in the
    grant history.
-4. **0.29 t3 client** (`efrit-t3.el`): viewer + approver of t3 threads;
-   needs `websocket.el`.
+4. **0.29 t3 client** (done): viewer + approver of t3 threads over an
+   own WebSocket client; no external package.
 5. **0.30 t3 provider** (`bin/efrit-acp` shim + ACP subset).
 6. **0.31 shared editing (L2)**: CRDT text, cursors, follow, digest
    re-sync, mode allowlist, process-buffer refusal.

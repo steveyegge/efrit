@@ -100,16 +100,18 @@ themselves ((NAME . VALUE) ...).  A function: called for the list."
             (format "curl exited %d" status)
           (truncate-string-to-width text 300 nil nil "…")))))
 
-(cl-defun efrit-http-post-json (url body callback &key auth headers label timeout)
+(cl-defun efrit-http-post-json (url body callback &key auth headers label timeout content-type)
   "POST BODY (a Lisp object, JSON-encoded) to URL; CALLBACK gets the answer.
 AUTH as in `efrit-http-auth-headers'; HEADERS extra ((NAME . VALUE) ...);
 LABEL names the request in the log; TIMEOUT overrides `efrit-http-timeout'.
-`efrit-api-request-transforms' apply, as to every efrit request.
-CALLBACK is (lambda (TEXT ERROR)): TEXT the response body on success,
-ERROR a string otherwise (\"cancelled\" after `efrit-http-cancel').
-Returns the request."
-  (let* ((all-headers (append '(("content-type" . "application/json")
-                                ("accept" . "application/json"))
+CONTENT-TYPE, when given, replaces application/json and BODY is then a
+string sent as it is (a form-encoded body, say); the answer is still
+expected as JSON.  `efrit-api-request-transforms' apply, as to every
+efrit request.  CALLBACK is (lambda (TEXT ERROR)): TEXT the response
+body on success, ERROR a string otherwise (\"cancelled\" after
+`efrit-http-cancel').  Returns the request."
+  (let* ((all-headers (append (list (cons "content-type" (or content-type "application/json"))
+                                    '("accept" . "application/json"))
                               (efrit-http-auth-headers auth)
                               headers))
          (req (efrit-api-apply-transforms url all-headers body))
@@ -122,7 +124,9 @@ Returns the request."
          (out (generate-new-buffer " *efrit-http*" t)))
     (with-temp-file body-file
       (set-buffer-multibyte nil)
-      (insert (encode-coding-string (json-encode (plist-get req :body)) 'utf-8)))
+      (insert (encode-coding-string (let ((b (plist-get req :body)))
+                                      (if (and content-type (stringp b)) b (json-encode b)))
+                                    'utf-8)))
     (set-file-modes body-file #o600)
     (efrit-log 'debug "http: POST %s" (efrit-http-request-label request))
     (let* ((default-directory (if (file-directory-p default-directory)

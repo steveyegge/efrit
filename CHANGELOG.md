@@ -28,6 +28,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.29.0] - 2026-11-30
+
+### Added
+
+- efrit-t3, an unofficial client for T3 Code: `efrit-t3-connect URL [PAIRING]` pairs with a t3code environment (the pairing URL's token exchanged for a bearer token, kept 0600 under `efrit-data-directory/t3/`), opens its RPC socket and shows the thread list (`⛨` on a thread that waits for an approval, those first; `●` on one open here; `R` connects again).  A thread opens as an agent buffer fed by the server's projection and events: the `❯` user lines, the assistant's Markdown (with a cursor while it streams), reasoning as a shadowed `∴` line, commands and file changes as tool rows with their output and exit code, approval requests as rows with one button per option that fold into `prompt — decision` once anyone answers, the agent's questions typed into the input.  RET sends a message (`steer_active` while a run is live, M-RET queues it), C-c C-k interrupts the run, C-c C-a answers by decision name; the `⇄ t3 HOST` header button has the connection's menu and the model / approval / folder buttons read the thread's model, runtime mode and branch.  A reconnect subscribes after the last sequence and keeps the transcript.  What the server refuses lands in the buffer as a `⇄` warning
+- `efrit-websocket.el`, an RFC 6455 client over `open-network-stream` (`ws://` and `wss://`): masked frames, fragments, ping/pong, close codes, UTF-8 checked, protocol errors close the socket with the right code.  No external package
+- `efrit-t3-rpc.el`, t3code's Effect RPC envelope over that socket (Request / Chunk / Exit / Ack / Interrupt / Pong; one Ack per Chunk frame for the server's window of eight), unary calls, streaming subscriptions, `efrit-t3-rpc-call-sync`, and the auth bootstrap (`/oauth/token` token exchange, `/api/auth/websocket-ticket/rpc` with the bare route as fallback, `orchestrationProtocol=2`)
+- `efrit-http-post-json` takes `:content-type`; a string body is then sent as is (the token exchange is form-encoded)
+
+### Fixed
+
+- A peer buffer's prompt rows failed with `text-read-only` when `efrit-sync-peer` ran byte-compiled: `efrit-agent--with-render` is a macro and was declared as a function, so the `.elc` called it.  The file requires `efrit-agent-core` now
+
 ## [0.28.0] - 2026-11-29
 
 ### Added

@@ -282,13 +282,16 @@ Network Security Manager as `open-network-stream' arranges."
     (10 nil)                             ; pong: nothing waits on it
     (_ (efrit-websocket--protocol-error ws 1002 (format "reserved opcode %d" opcode)))))
 
+(defun efrit-websocket--utf8 (bytes)
+  "BYTES decoded as UTF-8, or nil when they are not UTF-8.
+`decode-coding-string' never fails: it keeps a bad byte as an eight-bit
+raw character (#x3fff80..#x3fffff), which is how we tell."
+  (let ((text (decode-coding-string bytes 'utf-8 t)))
+    (and (not (string-match-p "[\x3fff80-\x3fffff]" text)) text)))
+
 (defun efrit-websocket--deliver (ws opcode payload)
   "Hand a complete message to ON-MESSAGE: text decoded as UTF-8, binary as is."
-  (let ((text (if (= opcode 1)
-                  (condition-case nil
-                      (decode-coding-string payload 'utf-8 t)
-                    (error nil))
-                payload)))
+  (let ((text (if (= opcode 1) (efrit-websocket--utf8 payload) payload)))
     (if (and (= opcode 1) (null text))
         (efrit-websocket--protocol-error ws 1007 "text frame is not UTF-8")
       (when-let* ((fn (efrit-websocket-on-message ws)))
@@ -299,7 +302,7 @@ Network Security Manager as `open-network-stream' arranges."
 (defun efrit-websocket--on-close-frame (ws payload)
   "The server sent close: echo it (if we did not start it), then finish."
   (let ((code (and (>= (length payload) 2) (logior (ash (aref payload 0) 8) (aref payload 1))))
-        (reason (and (> (length payload) 2) (decode-coding-string (substring payload 2) 'utf-8 t))))
+        (reason (and (> (length payload) 2) (efrit-websocket--utf8 (substring payload 2)))))
     (when (eq (efrit-websocket-state ws) 'open)
       (setf (efrit-websocket-state ws) 'closing)
       (ignore-errors (efrit-websocket--send-frame ws 8 (if code (substring payload 0 2) ""))))

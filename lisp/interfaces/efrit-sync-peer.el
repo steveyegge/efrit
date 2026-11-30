@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.28.0
+;; Version: 0.29.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -47,22 +47,18 @@
 (require 'efrit-events)
 (require 'efrit-sync-wire)
 (require 'efrit-sync-auth)
+;; `efrit-agent--with-render' is a macro: declared as a function it
+;; compiled to a call that failed with `text-read-only' once the peer
+;; buffer drew a prompt from the .elc (found 2026-11-30).
+(require 'efrit-agent-core)
 
 (declare-function efrit-agent-mode "efrit-agent")
-(declare-function efrit-agent--init-regions "efrit-agent-core")
-(declare-function efrit-agent--setup-regions "efrit-agent-core")
-(declare-function efrit-agent--get-input "efrit-agent-core")
-(declare-function efrit-agent--clear-input "efrit-agent-core")
-(declare-function efrit-agent--insertion-point "efrit-agent-core")
-(declare-function efrit-agent--seal-rendered "efrit-agent-core" (start end))
 (declare-function efrit-agent--set-input-prompt "efrit-agent-input" (text))
 (declare-function efrit-agent--add-to-history "efrit-agent-input" (input))
 (declare-function efrit-agent--reset-history-navigation "efrit-agent-input")
 (declare-function efrit-agent--stream-start-message "efrit-agent-render" (text))
 (declare-function efrit-agent--stream-end-message "efrit-agent-render")
 (declare-function efrit-agent--add-user-message "efrit-agent-render" (text &optional kind))
-(declare-function efrit-agent--append-to-conversation "efrit-agent-core" (text &optional properties))
-(declare-function efrit-agent--with-render "efrit-agent-core")
 (declare-function efrit-agent--find-note "efrit-agent-integration" (key))
 (declare-function widget-create "wid-edit")
 (defvar efrit-agent-option-widget-map)
@@ -78,11 +74,8 @@
 (declare-function tramp-file-name-host "tramp" (vec))
 (declare-function tramp-file-name-user "tramp" (vec))
 (declare-function tramp-file-name-port "tramp" (vec))
-(defvar efrit-agent--session-id)
 (defvar efrit-agent--repl-session)
 (defvar efrit-agent--streaming-message)
-(defvar efrit-agent--conversation-end)
-(defvar efrit-agent--status)
 
 ;;;; Links
 
