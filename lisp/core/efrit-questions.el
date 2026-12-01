@@ -38,6 +38,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'efrit-chat-response)
+(require 'efrit-provenance)   ; efrit-provenance-strip
 
 (defconst efrit-questions-user-question-regexp
   "\\(?:\\?\\s-*\\'\\|\\`\\s-*\\(?:what\\|which\\|why\\|how\\|where\\|when\\|who\\|is\\|are\\|does\\|do\\|can\\|could\\|should\\|would\\)\\b\\)"
@@ -58,15 +59,22 @@ the user did not type it."
   (let ((text nil))
     (cl-loop for m across (vconcat messages)
              when (equal (efrit-questions--get m "role") "user")
-             do (let ((content (efrit-questions--get m "content")))
-                  (cond
-                   ((stringp content) (setq text content))
-                   ((or (vectorp content) (listp content))
-                    (let ((parts (cl-loop for block across (vconcat content)
-                                          when (equal (efrit-questions--get block "type") "text")
-                                          collect (efrit-questions--get block "text"))))
-                      (when parts (setq text (string-join parts "\n"))))))))
+             do (let* ((content (efrit-questions--get m "content"))
+                       (found (cond
+                               ((stringp content) content)
+                               ((or (vectorp content) (listp content))
+                                (let ((parts (cl-loop for block across (vconcat content)
+                                                      when (equal (efrit-questions--get block "type") "text")
+                                                      collect (efrit-questions--get block "text"))))
+                                  (and parts (string-join parts "\n")))))))
+                  ;; efrit's own note that carries a turn past the round
+                  ;; limit is not the user's text (efrit-lookback, 0.33.0)
+                  (when (and found (not (and (fboundp 'efrit-lookback-frame-p)
+                                             (efrit-lookback-frame-p found))))
+                    (setq text found))))
     text))
+
+(declare-function efrit-lookback-frame-p "efrit-lookback" (text))
 
 (defun efrit-questions--get (block key)
   (cond ((hash-table-p block) (gethash key block))
@@ -137,8 +145,11 @@ long as the model re-asked: 19 rows on 2026-10-21."
                                  ((equal type "text") (setq refused nil))
                                  ((and (equal type "tool_result")
                                        (let ((c (efrit-questions--get block "content")))
+                                         ;; behind a result id, when the
+                                         ;; refusal was stamped (0.33.0)
                                          (and (stringp c)
-                                              (string-prefix-p efrit-questions-answer-first-message c))))
+                                              (string-prefix-p efrit-questions-answer-first-message
+                                                               (efrit-provenance-strip c)))))
                                   (setq refused t))))))))
     refused))
 

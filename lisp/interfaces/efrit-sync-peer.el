@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.31.0
+;; Version: 0.33.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -79,8 +79,14 @@
 
 ;;;; Links
 
+(defvar efrit-sync-peer--link-counter 0)
+
 (cl-defstruct (efrit-sync-link (:constructor efrit-sync-link--make))
   "A connection from this Emacs to a host."
+  ;; a stable key for tables: `equal' hashing of the record itself
+  ;; changes as the process, handshake and state slots change, which
+  ;; a reconnect does (the replica table lost its entries, 2026-12-01)
+  (id (cl-incf efrit-sync-peer--link-counter))
   name                 ; what the user called it ("work", a host name)
   process              ; the network process
   ssh                  ; the ssh forwarding process, or nil
@@ -91,12 +97,177 @@
   (sessions nil)       ; last `sessions' answer: list of meta alists
   (subscriptions (make-hash-table :test 'equal)) ; session id -> peer buffer
   (cursors (make-hash-table :test 'equal))       ; session id -> last seq
-  (state 'connecting)  ; connecting | ready | closed
+  (state 'connecting)  ; connecting | ready | closed | reconnecting
   on-ready             ; thunk run once welcome arrived
-  (pending nil))       ; (REF . FN) replies awaited by `efrit-sync-link-request'
+  (pending nil)        ; (REF . FN) replies awaited by `efrit-sync-link-request'
+  ;; reconnecting (0.33.0): how this link was opened, so it can be
+  ;; opened again; how many times in a row that failed; the timers
+  spec                 ; plist (:tls (HOST PORT PREFIX)) | (:local t) | (:host H :forwarded t)
+  key                  ; the public key line this link handshook with: a reconnect presents the same
+  (attempts 0)         ; failed reconnects in a row
+  reconnect-timer      ; the pending reconnect, or nil
+  handshake-timer      ; the stall timer from socket open to welcome, or nil
+  (user-closed nil))   ; the user disconnected: never reconnect
 
 (defvar efrit-sync-peer--links nil
   "The live links, newest first.")
+
+;;;; Reconnecting
+;;
+;; A dropped ssh forward or TLS socket used to leave the link
+;; `closed' and every peer buffer and replica stale until the user
+;; connected again by hand.  Now a close the user did not ask for
+;; schedules a reconnect: 2 s, then 4, 8, … up to
+;; `efrit-sync-reconnect-max-seconds'; the counter resets when a
+;; handshake completes; `efrit-sync-disconnect' (and a `bye' from the
+;; host) never reconnect.  The same link object comes back: the
+;; subscriptions and replicas are its, they are subscribed again once
+;; the host welcomes us, and a replica's edits made while down are
+;; sent then (efrit-sync-share).  A handshake that does not complete
+;; within `efrit-sync-handshake-seconds' of the socket opening is a
+;; failure like any other (after ethermacs, 0.33.0).
+
+(defcustom efrit-sync-reconnect t
+  "Non-nil reconnects a link that closed without the user asking."
+  :type 'boolean
+  :group 'efrit-sync)
+
+(defcustom efrit-sync-reconnect-seconds 2
+  "Seconds before the first reconnect; doubled after each failure."
+  :type 'number
+  :group 'efrit-sync)
+
+(defcustom efrit-sync-reconnect-max-seconds 60
+  "The longest pause between two reconnects."
+  :type 'number
+  :group 'efrit-sync)
+
+(defcustom efrit-sync-reconnect-max-attempts 30
+  "Reconnects in a row before a link is given up (about 25 minutes at the cap).
+Each attempt over ssh starts an ssh; this bounds them."
+  :type 'integer
+  :group 'efrit-sync)
+
+(defcustom efrit-sync-handshake-seconds 20
+  "Seconds from the socket opening to the host's welcome before the link is given up."
+  :type 'number
+  :group 'efrit-sync)
+
+(defvar-local efrit-sync-peer--pending nil
+  "In a peer buffer: requests awaiting the host's reply, (REF . THUNK).
+THUNK is called with the reply frame.")
+
+(defvar efrit-sync-link-state-functions nil
+  "Functions (LINK STATE REASON) called when a link changes state.
+STATE is `connecting', `ready', `reconnecting' or `closed'; REASON a
+string for the last two.  efrit-sync-share keeps its replicas'
+mode lines current from here and subscribes them again on `ready'.")
+
+(defun efrit-sync-peer--set-state (link state &optional reason)
+  (setf (efrit-sync-link-state link) state)
+  (run-hook-with-args 'efrit-sync-link-state-functions link state reason))
+
+(defun efrit-sync-peer--reconnect-delay (link)
+  "The pause before LINK's next reconnect, from its failed attempts."
+  (min efrit-sync-reconnect-max-seconds
+       (* efrit-sync-reconnect-seconds (expt 2 (efrit-sync-link-attempts link)))))
+
+(defun efrit-sync-peer--cancel-timers (link)
+  (dolist (slot '(reconnect-timer handshake-timer))
+    (let ((timer (cl-struct-slot-value 'efrit-sync-link slot link)))
+      (when (timerp timer) (cancel-timer timer))
+      (setf (cl-struct-slot-value 'efrit-sync-link slot link) nil))))
+
+(defun efrit-sync-peer--schedule-reconnect (link reason)
+  "Arrange LINK's next connect attempt after its backoff; say so in its buffers."
+  (let ((delay (efrit-sync-peer--reconnect-delay link)))
+    (setf (efrit-sync-link-attempts link) (1+ (efrit-sync-link-attempts link)))
+    (efrit-log 'info "efrit-sync: link %s: %s; reconnecting in %s s (attempt %d)"
+               (efrit-sync-link-name link) reason (efrit-sync-peer--seconds delay) (efrit-sync-link-attempts link))
+    (setf (efrit-sync-link-reconnect-timer link)
+          (run-with-timer delay nil #'efrit-sync-peer--reconnect link))
+    ;; the state first: the prompt text reads it
+    (efrit-sync-peer--set-state link 'reconnecting reason)
+    (efrit-sync-peer--in-subscriptions
+     link (lambda ()
+            (efrit-sync-peer--note (format "link to %s lost (%s); reconnecting in %s s"
+                                           (efrit-sync-link-name link) reason (efrit-sync-peer--seconds delay)))
+            (efrit-sync-peer--set-prompt)))
+    (efrit-publish 'sync-link-reconnecting `((:name . ,(efrit-sync-link-name link)) (:reason . ,reason)
+                                             (:delay . ,delay) (:attempt . ,(efrit-sync-link-attempts link))))))
+
+(defun efrit-sync-peer--seconds (n)
+  "N seconds for a message: whole when whole, else one decimal."
+  (if (= n (floor n)) (format "%d" n) (format "%.1f" n)))
+
+(defun efrit-sync-peer--reconnect (link)
+  "Open LINK again from its spec; its subscriptions and replicas stay."
+  (setf (efrit-sync-link-reconnect-timer link) nil)
+  (when (and (eq (efrit-sync-link-state link) 'reconnecting)
+             (not (efrit-sync-link-user-closed link)))
+    (efrit-log 'info "efrit-sync: reconnecting to %s" (efrit-sync-link-name link))
+    ;; the device is paired by now: a plain handshake with the same key
+    (let ((hs (efrit-sync-auth-client-handshake)))
+      (setf (efrit-sync-client-handshake-key hs) (efrit-sync-link-key link)
+            (efrit-sync-link-handshake link) hs))
+    (condition-case err
+        (efrit-sync-peer--open link)
+      (error (efrit-sync-peer--close link (format "reconnect: %s" (error-message-string err)))))))
+
+(defun efrit-sync-peer-close (link reason)
+  "Close LINK for good, saying REASON: no reconnect.
+`efrit-sync-disconnect' is the user's command for it; tests and the
+drive call this."
+  (setf (efrit-sync-link-user-closed link) t)
+  (efrit-sync-peer--close link reason))
+
+(defun efrit-sync-peer--in-subscriptions (link fn)
+  "Call FN in every live peer buffer of LINK."
+  (maphash (lambda (_id buf) (when (buffer-live-p buf) (with-current-buffer buf (funcall fn))))
+           (efrit-sync-link-subscriptions link)))
+
+(defun efrit-sync-peer--start-handshake-timer (link)
+  "Give LINK's handshake up after `efrit-sync-handshake-seconds' without a welcome."
+  (when (timerp (efrit-sync-link-handshake-timer link)) (cancel-timer (efrit-sync-link-handshake-timer link)))
+  (setf (efrit-sync-link-handshake-timer link)
+        (run-with-timer efrit-sync-handshake-seconds nil
+                        (lambda ()
+                          (setf (efrit-sync-link-handshake-timer link) nil)
+                          (when (eq (efrit-sync-link-state link) 'connecting)
+                            (efrit-sync-peer--close link (format "no welcome from the host in %.0f s"
+                                                                 efrit-sync-handshake-seconds)))))))
+
+(defun efrit-sync-peer--resubscribe (link)
+  "LINK came back: subscribe its session buffers again, from their cursors.
+The replicas of shared buffers subscribe themselves, from
+`efrit-sync-link-state-functions'."
+  (maphash (lambda (id buf)
+             (when (buffer-live-p buf)
+               (efrit-sync-peer--send link (efrit-sync-wire-frame
+                                            "session.subscribe" "session" id
+                                            "after" (gethash id (efrit-sync-link-cursors link) 0)))
+               (with-current-buffer buf
+                 (efrit-sync-peer--note (format "reconnected to %s" (efrit-sync-link-name link)))
+                 (efrit-sync-peer--set-prompt))))
+           (efrit-sync-link-subscriptions link)))
+
+(defun efrit-sync-peer--fail-pending (link reason)
+  "Answer every reply LINK still owes with a `denied' frame saying REASON.
+The callers show a message instead of waiting for a reply that never
+comes; `efrit-sync-open-buffer' and the buffer list are such callers."
+  (let ((frame (efrit-sync-wire-frame "denied" "of" "link" "reason" reason))
+        (pending (efrit-sync-link-pending link)))
+    (setf (efrit-sync-link-pending link) nil)
+    (dolist (cell pending)
+      (condition-case err (funcall (cdr cell) frame)
+        (error (efrit-log 'debug "efrit-sync: pending reply handler: %s" (error-message-string err)))))
+    (efrit-sync-peer--in-subscriptions
+     link (lambda ()
+            (let ((cells efrit-sync-peer--pending))
+              (setq efrit-sync-peer--pending nil)
+              (dolist (cell cells)
+                (condition-case err (funcall (cdr cell) frame)
+                  (error (efrit-log 'debug "efrit-sync: pending reply handler: %s" (error-message-string err))))))))))
 
 (defun efrit-sync-peer-links ()
   "The links that are up."
@@ -107,26 +278,61 @@
     (when (process-live-p proc)
       (process-send-string proc (efrit-sync-wire-encode frame)))))
 
+(defun efrit-sync-peer--tear-down (link)
+  "Drop LINK's processes, inbox and forwarded socket; the link object stays."
+  (dolist (p (list (efrit-sync-link-process link) (efrit-sync-link-ssh link)))
+    (when (process-live-p p) (set-process-sentinel p nil) (set-process-filter p nil) (delete-process p)))
+  (setf (efrit-sync-link-process link) nil (efrit-sync-link-ssh link) nil)
+  (when (buffer-live-p (efrit-sync-link-inbox link))
+    (with-current-buffer (efrit-sync-link-inbox link) (erase-buffer)))
+  (when-let* ((path (efrit-sync-link-local-path link)))
+    (when (and (plist-get (efrit-sync-link-spec link) :forwarded) (file-exists-p path))
+      (ignore-errors (delete-file path)))))
+
+(defconst efrit-sync-peer--final-reasons
+  (rx (or "revoked" "unknown-device" (seq "bad-" (+ alpha)) (seq "expected-" (+ alpha))
+          "protocol" "certificate" "no-pin" "refused"))
+  "Close reasons after which a reconnect would end the same way.
+A host that stopped (`host-stopped') is not here: the usual reason is
+a restart, and the backoff waits for it.")
+
+(defun efrit-sync-peer--reconnectable-p (link reason)
+  "Whether LINK's close for REASON is one to recover from by itself.
+Not when the user closed it, when `efrit-sync-reconnect' is off, when
+the host refused the device (the next try would be refused the same
+way: revoked, unknown, a bad signature, a certificate that changed,
+the host stopped on purpose), or when this link never connected at
+all (a wrong host name is better told than retried)."
+  (and efrit-sync-reconnect
+       (not (efrit-sync-link-user-closed link))
+       (efrit-sync-link-spec link)
+       (or (efrit-sync-link-host-id link) (> (efrit-sync-link-attempts link) 0))
+       (< (efrit-sync-link-attempts link) efrit-sync-reconnect-max-attempts)
+       (not (string-match-p efrit-sync-peer--final-reasons reason))))
+
 (defun efrit-sync-peer--close (link reason)
-  "Close LINK and say why; the peer buffers stay, marked disconnected."
+  "Close LINK and say why; the peer buffers stay, marked disconnected.
+A link that was up and that the user did not close comes back by
+itself after a pause (`efrit-sync-reconnect')."
   (unless (eq (efrit-sync-link-state link) 'closed)
-    (setf (efrit-sync-link-state link) 'closed)
-    (efrit-log 'info "efrit-sync: link %s closed (%s)" (efrit-sync-link-name link) reason)
-    (dolist (p (list (efrit-sync-link-process link) (efrit-sync-link-ssh link)))
-      (when (process-live-p p) (set-process-sentinel p nil) (delete-process p)))
-    (when (buffer-live-p (efrit-sync-link-inbox link)) (kill-buffer (efrit-sync-link-inbox link)))
-    (when-let* ((path (efrit-sync-link-local-path link)))
-      (when (and (efrit-sync-link-ssh link) (file-exists-p path)) (ignore-errors (delete-file path))))
-    (maphash (lambda (_id buf)
-               (when (buffer-live-p buf)
-                 (with-current-buffer buf
-                   (efrit-agent--append-to-conversation
-                    (propertize (format "  ⇄ link to %s closed: %s\n" (efrit-sync-link-name link) reason) 'face 'warning)
-                    '(efrit-type sync-note))
-                   (efrit-sync-peer--mark-disconnected))))
-             (efrit-sync-link-subscriptions link))
-    (setq efrit-sync-peer--links (delq link efrit-sync-peer--links))
-    (efrit-publish 'sync-link-closed `((:name . ,(efrit-sync-link-name link)) (:reason . ,reason)))))
+    (efrit-sync-peer--cancel-timers link)
+    (efrit-sync-peer--tear-down link)
+    (efrit-sync-peer--fail-pending link (format "link %s: %s" (efrit-sync-link-name link) reason))
+    (cond
+     ((efrit-sync-peer--reconnectable-p link reason)
+      (efrit-sync-peer--schedule-reconnect link reason))
+     (t
+      (efrit-log 'info "efrit-sync: link %s closed (%s)" (efrit-sync-link-name link) reason)
+      (when (buffer-live-p (efrit-sync-link-inbox link)) (kill-buffer (efrit-sync-link-inbox link)))
+      (efrit-sync-peer--in-subscriptions
+       link (lambda ()
+              (efrit-agent--append-to-conversation
+               (propertize (format "  ⇄ link to %s closed: %s\n" (efrit-sync-link-name link) reason) 'face 'warning)
+               '(efrit-type sync-note))
+              (efrit-sync-peer--mark-disconnected)))
+      (setq efrit-sync-peer--links (delq link efrit-sync-peer--links))
+      (efrit-sync-peer--set-state link 'closed reason)
+      (efrit-publish 'sync-link-closed `((:name . ,(efrit-sync-link-name link)) (:reason . ,reason)))))))
 
 ;;;; Connecting
 
@@ -191,15 +397,32 @@ the host too, so HOST may be empty then.  Once connected,
                      (t (efrit-sync-peer--local-socket-for host))))
          (link (efrit-sync-link--make :name host :local-path path
                                       :inbox (generate-new-buffer " *efrit-sync link*" t)
-                                      :handshake (efrit-sync-auth-client-handshake pairing-code))))
+                                      ;; the pairing code is spent on the first handshake;
+                                      ;; a reconnect handshakes as the paired device
+                                      :handshake (efrit-sync-auth-client-handshake pairing-code)
+                                      :spec (cond (tls (list :tls tls))
+                                                  (local (list :local t))
+                                                  (t (list :host host :forwarded t))))))
     (with-current-buffer (efrit-sync-link-inbox link) (set-buffer-multibyte nil))
     (push link efrit-sync-peer--links)
+    (efrit-sync-peer--open link)
+    link))
+
+(defun efrit-sync-peer--open (link)
+  "Open LINK's transport from its spec and start the handshake."
+  (let ((spec (efrit-sync-link-spec link)))
+    (efrit-sync-peer--set-state link 'connecting)
     (cond
-     (tls (efrit-sync-peer--open-tls link (nth 0 tls) (nth 1 tls) (nth 2 tls)))
-     (local (efrit-sync-peer--open-socket link))
+     ((plist-get spec :tls)
+      ;; the prefix matters on the first open only: once the pin is
+      ;; stored, `efrit-sync-tls-check-pin' compares against the pin
+      (apply #'efrit-sync-peer--open-tls link (plist-get spec :tls)))
+     ((plist-get spec :local) (efrit-sync-peer--open-socket link))
      (t
       ;; forward first; connect when the local socket appears
-      (let ((cmd (efrit-sync-peer--ssh-command host path (concat "./" efrit-sync-remote-socket-path))))
+      (let* ((host (plist-get spec :host))
+             (path (efrit-sync-link-local-path link))
+             (cmd (efrit-sync-peer--ssh-command host path (concat "./" efrit-sync-remote-socket-path))))
         (efrit-log 'info "efrit-sync: forwarding with %s" (string-join cmd " "))
         (setf (efrit-sync-link-ssh link)
               (make-process :name (format "efrit-sync-ssh %s" host) :command cmd :noquery t
@@ -207,8 +430,7 @@ the host too, so HOST may be empty then.  Once connected,
                             :sentinel (lambda (_p event)
                                         (unless (string-match-p "run" event)
                                           (efrit-sync-peer--close link (format "ssh: %s" (string-trim event)))))))
-        (efrit-sync-peer--wait-for-socket link path 15))))
-    link))
+        (efrit-sync-peer--wait-for-socket link path 15))))))
 
 (defun efrit-sync-peer--parse-tls-host (spec)
   "SPEC `tls:HOST:PORT' (IPv6 in brackets) as (HOST PORT nil), or signal."
@@ -220,13 +442,7 @@ the host too, so HOST may be empty then.  Once connected,
   "Open LINK over TLS to HOST:PORT (pin checked, PREFIX allows the first pin) and start the handshake."
   (require 'efrit-sync-tls)
   (condition-case err
-      (let ((proc (efrit-sync-tls-open host port prefix)))
-        (setf (efrit-sync-link-process link) proc)
-        (set-process-filter proc (lambda (_p bytes) (efrit-sync-peer--filter link bytes)))
-        (set-process-sentinel proc (lambda (_p event)
-                                     (unless (string-match-p "open" event)
-                                       (efrit-sync-peer--close link (string-trim event)))))
-        (efrit-sync-peer--send link (efrit-sync-auth-client-hello (efrit-sync-link-handshake link))))
+      (efrit-sync-peer--start link (efrit-sync-tls-open host port prefix))
     (error (efrit-sync-peer--close link (format "tls: %s" (error-message-string err))))))
 
 (defun efrit-sync-peer--wait-for-socket (link path seconds)
@@ -234,7 +450,7 @@ the host too, so HOST may be empty then.  Once connected,
   (let ((deadline (time-add (current-time) seconds)))
     (cl-labels ((try ()
                   (cond
-                   ((eq (efrit-sync-link-state link) 'closed) nil)
+                   ((not (eq (efrit-sync-link-state link) 'connecting)) nil)
                    ((file-exists-p path) (efrit-sync-peer--open-socket link))
                    ((time-less-p deadline (current-time))
                     (efrit-sync-peer--close link "ssh forward did not come up"))
@@ -244,16 +460,22 @@ the host too, so HOST may be empty then.  Once connected,
 (defun efrit-sync-peer--open-socket (link)
   "Open LINK's socket and start the handshake."
   (condition-case err
-      (let ((proc (make-network-process :name (format "efrit-sync %s" (efrit-sync-link-name link))
-                                        :family 'local :service (efrit-sync-link-local-path link)
-                                        :noquery t :coding 'binary)))
-        (setf (efrit-sync-link-process link) proc)
-        (set-process-filter proc (lambda (_p bytes) (efrit-sync-peer--filter link bytes)))
-        (set-process-sentinel proc (lambda (_p event)
-                                     (unless (string-match-p "open" event)
-                                       (efrit-sync-peer--close link (string-trim event)))))
-        (efrit-sync-peer--send link (efrit-sync-auth-client-hello (efrit-sync-link-handshake link))))
+      (efrit-sync-peer--start link (make-network-process :name (format "efrit-sync %s" (efrit-sync-link-name link))
+                                                         :family 'local :service (efrit-sync-link-local-path link)
+                                                         :noquery t :coding 'binary))
     (error (efrit-sync-peer--close link (format "connect: %s" (error-message-string err))))))
+
+(defun efrit-sync-peer--start (link proc)
+  "PROC is LINK's open transport: wire it up, start the handshake and its clock."
+  (setf (efrit-sync-link-process link) proc)
+  (set-process-filter proc (lambda (_p bytes) (efrit-sync-peer--filter link bytes)))
+  (set-process-sentinel proc (lambda (_p event)
+                               (unless (string-match-p "open" event)
+                                 (efrit-sync-peer--close link (string-trim event)))))
+  (efrit-sync-peer--start-handshake-timer link)
+  (let ((hello (efrit-sync-auth-client-hello (efrit-sync-link-handshake link))))
+    (setf (efrit-sync-link-key link) (efrit-sync-client-handshake-key (efrit-sync-link-handshake link)))
+    (efrit-sync-peer--send link hello)))
 
 ;;;; Reading
 
@@ -272,23 +494,27 @@ the host too, so HOST may be empty then.  Once connected,
     (pcase status
       ('failed (efrit-sync-peer--close link (or (efrit-sync-wire-get frame "reason") "refused")))
       ('done
-       (let ((hs (efrit-sync-link-handshake link)))
-         (setf (efrit-sync-link-state link) 'ready
-               (efrit-sync-link-host-id link) (efrit-sync-client-handshake-host-id hs)
+       (let ((hs (efrit-sync-link-handshake link))
+             (again (> (efrit-sync-link-attempts link) 0)))
+         (efrit-sync-peer--cancel-timers link)
+         (setf (efrit-sync-link-host-id link) (efrit-sync-client-handshake-host-id hs)
                (efrit-sync-link-identity link) (efrit-sync-client-handshake-identity hs)
                (efrit-sync-link-scopes link) (efrit-sync-client-handshake-scopes hs)
-               (efrit-sync-link-handshake link) nil))
-       (efrit-log 'info "efrit-sync: connected to %s as %s with %s"
-                  (efrit-sync-link-name link) (efrit-sync-link-identity link)
+               (efrit-sync-link-handshake link) nil
+               (efrit-sync-link-attempts link) 0)
+         (efrit-log 'info "efrit-sync: %s to %s as %s with %s" (if again "reconnected" "connected")
+                    (efrit-sync-link-name link) (efrit-sync-link-identity link)
+                    (string-join (efrit-sync-link-scopes link) " "))
+         (message "efrit-sync: %s to %s (%s)" (if again "reconnected" "connected") (efrit-sync-link-name link)
                   (string-join (efrit-sync-link-scopes link) " "))
-       (message "efrit-sync: connected to %s (%s)" (efrit-sync-link-name link)
-                (string-join (efrit-sync-link-scopes link) " "))
-       (efrit-publish 'sync-link-ready `((:name . ,(efrit-sync-link-name link))))
-       (when-let* ((thunk (efrit-sync-link-on-ready link)))
-         (setf (efrit-sync-link-on-ready link) nil)
-         (funcall thunk))
-       ;; ask for the list at once
-       (efrit-sync-peer--send link (efrit-sync-wire-frame "session.list"))))))
+         (efrit-sync-peer--set-state link 'ready)
+         (efrit-publish 'sync-link-ready `((:name . ,(efrit-sync-link-name link)) (:again . ,again)))
+         (when again (efrit-sync-peer--resubscribe link))
+         (when-let* ((thunk (efrit-sync-link-on-ready link)))
+           (setf (efrit-sync-link-on-ready link) nil)
+           (funcall thunk))
+         ;; ask for the list at once
+         (efrit-sync-peer--send link (efrit-sync-wire-frame "session.list")))))))
 
 (defun efrit-sync-peer--dispatch (link frame)
   (pcase (efrit-sync-wire-type frame)
@@ -307,6 +533,13 @@ the host too, so HOST may be empty then.  Once connected,
     ("unknown" (efrit-log 'debug "efrit-sync: host does not know %s" (efrit-sync-wire-get frame "of")))
     ("bye" (efrit-sync-peer--close link (or (efrit-sync-wire-get frame "reason") "bye")))
     ("pong" nil)
+    ("proposal"
+     ;; the host's user sent or dropped a line this device proposed
+     (maphash (lambda (_id buf)
+                (when (buffer-live-p buf)
+                  (with-current-buffer buf
+                    (efrit-sync-peer--note (format "your proposal was %s" (efrit-sync-wire-get frame "outcome"))))))
+              (efrit-sync-link-subscriptions link)))
     (_ (unless (run-hook-with-args-until-success 'efrit-sync-peer-frame-functions link frame)
          (efrit-log 'debug "efrit-sync: ignoring frame %s" (efrit-sync-wire-type frame))))))
 
@@ -415,8 +648,14 @@ host's prompts and questions with `session:approve'."
   (cond
    ((not efrit-sync-peer--link) "disconnected ")
    ((eq (efrit-sync-link-state efrit-sync-peer--link) 'closed) "disconnected ")
+   ((eq (efrit-sync-link-state efrit-sync-peer--link) 'reconnecting)
+    (format "reconnecting to %s… " (efrit-sync-link-name efrit-sync-peer--link)))
+   ((eq (efrit-sync-link-state efrit-sync-peer--link) 'connecting)
+    (format "connecting to %s… " (efrit-sync-link-name efrit-sync-peer--link)))
    ((efrit-sync-peer--scope-p "session:drive")
     (format "%s> " (efrit-sync-link-name efrit-sync-peer--link)))
+   ((efrit-sync-peer--scope-p "session:propose")
+    (format "propose to %s> " (efrit-sync-link-name efrit-sync-peer--link)))
    (t (format "watching %s (read-only) " (efrit-sync-link-name efrit-sync-peer--link)))))
 
 (defun efrit-sync-peer--set-prompt ()
@@ -492,10 +731,6 @@ host's prompts and questions with `session:approve'."
 
 ;;;; Driving: the input line and the keys, as on the host
 
-(defvar-local efrit-sync-peer--pending nil
-  "In a peer buffer: requests awaiting the host's reply, (REF . THUNK).
-THUNK is called with the reply frame.")
-
 (defvar efrit-sync-peer--ref-counter 0)
 
 (defun efrit-sync-peer--request (type &rest fields)
@@ -554,15 +789,21 @@ With QUEUE (M-RET), queue it for after the running turn instead.  The
 host decides what the line becomes and echoes it as a `user-input'
 event, which is when it appears here; the draft stays until then."
   (interactive "P")
-  (efrit-sync-peer--require-scope "session:drive" "send input")
-  (let ((input (efrit-agent--get-input)))
-    (if (or (null input) (string-empty-p (string-trim input)))
-        (message "Nothing to send")
-      (efrit-agent--add-to-history input)
-      (efrit-agent--reset-history-navigation)
-      (let ((buf (current-buffer)) (text input))
-        (efrit-sync-peer--expect
-         (efrit-sync-peer--request "session.send" "text" input "mode" (if queue "queue" "send"))
+  (let ((propose (and (not (efrit-sync-peer--scope-p "session:drive"))
+                      (efrit-sync-peer--scope-p "session:propose"))))
+    (unless propose
+      (efrit-sync-peer--require-scope "session:drive" "send input"))
+    (let ((input (efrit-agent--get-input)))
+      (if (or (null input) (string-empty-p (string-trim input)))
+          (message "Nothing to send")
+        (efrit-agent--add-to-history input)
+        (efrit-agent--reset-history-navigation)
+        (let ((buf (current-buffer)) (text input))
+          (efrit-sync-peer--expect
+           (if propose
+               ;; the host's user decides: the line waits there with buttons
+               (efrit-sync-peer--request "session.propose" "text" input)
+             (efrit-sync-peer--request "session.send" "text" input "mode" (if queue "queue" "send")))
          (lambda (reply)
            (when (buffer-live-p buf)
              (with-current-buffer buf
@@ -576,9 +817,12 @@ event, which is when it appears here; the draft stays until then."
                                                  ("steered" "steering the host's turn")
                                                  ("queued" "queued on the host")
                                                  ("answered" "answered the question")
-                                                 (d (format "host says %s" d)))))
+                                                 ("proposed" "proposed; the host's user decides")
+                                                 (d (format "host says %s" d))))
+                     (when (equal (efrit-sync-wire-get reply "did") "proposed")
+                       (efrit-sync-peer--note (format "proposed: %s" (truncate-string-to-width text 60 nil nil "…")))))
                  (message "efrit-sync: the host refused the line: %s"
-                          (or (efrit-sync-wire-get reply "scope") (efrit-sync-wire-get reply "reason"))))))))))))
+                          (or (efrit-sync-wire-get reply "scope") (efrit-sync-wire-get reply "reason")))))))))))))
 
 (defun efrit-sync-peer-send-queue ()
   "Queue the input on the host for after its running turn (M-RET)."
@@ -755,7 +999,11 @@ one) is drawn once."
                 `(menu-item ,(format "   scopes: %s" (string-join (efrit-sync-link-scopes link) " ")) ignore :enable nil))
     (define-key menu [what]
                 `(menu-item ,(format "⇄ %s · %s" (efrit-sync-link-name link)
-                                     (if (eq (efrit-sync-link-state link) 'ready) "connected" "closed"))
+                                     (pcase (efrit-sync-link-state link)
+                                       ('ready "connected")
+                                       ('reconnecting (format "reconnecting (attempt %d)" (efrit-sync-link-attempts link)))
+                                       ('connecting "connecting")
+                                       (_ "closed")))
                             ignore :enable nil))
     menu))
 
@@ -790,13 +1038,14 @@ one) is drawn once."
 
 ;;;###autoload
 (defun efrit-sync-disconnect (link)
-  "Close LINK."
+  "Close LINK for good: no reconnect."
   (interactive
    (list (let ((links efrit-sync-peer--links))
            (cond ((null links) (user-error "efrit-sync: no links"))
-                 ((cdr links) (efrit-sync-peer--link-by-name
-                               (completing-read "Disconnect from: " (mapcar #'efrit-sync-link-name links) nil t)))
+                 ((cdr links) (let ((name (completing-read "Disconnect from: " (mapcar #'efrit-sync-link-name links) nil t)))
+                                (cl-find name links :key #'efrit-sync-link-name :test #'equal)))
                  (t (car links))))))
+  (setf (efrit-sync-link-user-closed link) t)
   (efrit-sync-peer--close link "user"))
 
 (provide 'efrit-sync-peer)

@@ -48,7 +48,7 @@ directory and the peer connects to it as \"local\"."
            ;; `efrit-sync-auth-ensure-key' must not call ssh-keygen: the fake key exists
            ,@body)
        (when efrit-sync-host-mode (efrit-sync-host-mode -1))
-       (dolist (l (copy-sequence efrit-sync-peer--links)) (efrit-sync-peer--close l "test"))
+       (dolist (l (copy-sequence efrit-sync-peer--links)) (efrit-sync-peer-close l "test"))
        (delete-directory efrit-data-directory t))))
 
 (ert-deftest test-sync-host-pairs-lists-subscribes-and-renders ()
@@ -180,6 +180,114 @@ unknown device without a code."
       (let ((link (efrit-sync-connect "local")))
         (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'closed))))
         (should (null (efrit-sync-host-peers)))))))
+
+(ert-deftest test-sync-host-link-reconnects-with-backoff-after-a-drop ()
+  "The host drops a peer's socket: the link goes `reconnecting', comes
+back after the first backoff as the same paired device, subscribes its
+session buffer again from its cursor, and the counter resets.  A
+second drop doubles the pause.  The user's disconnect never reconnects;
+a refusal (revoked) never reconnects."
+  (test-sh--with-host-and-peer
+    (efrit-sync-host-mode 1)
+    (let* ((efrit-sync-reconnect-seconds 0.2)
+           (efrit-sync-reconnect-max-seconds 1)
+           (host-buf (generate-new-buffer "*efrit[hostproj]*"))
+           (session nil) (states nil))
+      (with-current-buffer host-buf
+        (efrit-agent-mode)
+        (efrit-agent--init-regions) (efrit-agent--setup-regions)
+        (setq session (efrit-agent-repl-session host-buf)))
+      (unwind-protect
+          (let* ((sid (efrit-repl-session-id session))
+                 (code (efrit-sync-pairing-new '("session:read")))
+                 (link (efrit-sync-connect "local" code))
+                 (recorder (lambda (l state reason) (when (eq l link) (push (cons state reason) states)))))
+            (add-hook 'efrit-sync-link-state-functions recorder)
+            (unwind-protect
+                (progn
+                  (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'ready))))
+                  (let ((peer-buf (save-window-excursion (efrit-sync-subscribe link sid))))
+                    (should (test-sh--pump (lambda () (with-current-buffer peer-buf
+                                                        (string-search "synchronized" (buffer-string))))))
+                    (with-current-buffer host-buf (efrit-agent--add-user-message "before the drop"))
+                    (should (test-sh--pump (lambda () (with-current-buffer peer-buf
+                                                        (string-search "❯ before the drop" (buffer-string))))))
+                    (should (> (gethash sid (efrit-sync-link-cursors link) 0) 0))
+                    (let ((cursor (gethash sid (efrit-sync-link-cursors link))))
+                      ;; the host drops the socket (not a bye: a network fault)
+                      (efrit-sync-host--drop (car (efrit-sync-host-peers)) "test fault")
+                      (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'reconnecting))))
+                      (should (= 1 (efrit-sync-link-attempts link)))
+                      (should (memq link efrit-sync-peer--links))
+                      (with-current-buffer peer-buf
+                        (should (string-search "reconnecting in" (buffer-string)))
+                        (should (string-search "reconnecting to local" (buffer-substring-no-properties (point-min) (point-max)))))
+                      ;; back within the pause, the same device, counter reset
+                      (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'ready)) 3))
+                      (should (= 0 (efrit-sync-link-attempts link)))
+                      (should (= 1 (length (efrit-sync-auth-devices))))
+                      (should (= 1 (length (efrit-sync-host-peers))))
+                      ;; resubscribed from the cursor: the host replays nothing already seen, new events flow
+                      (should (test-sh--pump (lambda () (member sid (efrit-sync-peer-subscriptions (car (efrit-sync-host-peers)))))))
+                      (should (test-sh--pump (lambda () (with-current-buffer peer-buf
+                                                          (string-search "reconnected to local" (buffer-string))))))
+                      ;; drawn once: the resubscribe asked for events after the cursor, not a replay
+                      (should (= 1 (with-current-buffer peer-buf
+                                     (let ((n 0) (start 0))
+                                       (while (setq start (string-search "before the drop" (buffer-string) start))
+                                         (cl-incf n) (cl-incf start))
+                                       n))))
+                      (with-current-buffer host-buf (efrit-agent--add-user-message "after the drop"))
+                      (should (test-sh--pump (lambda () (with-current-buffer peer-buf
+                                                          (string-search "❯ after the drop" (buffer-string))))))
+                      (should (> (gethash sid (efrit-sync-link-cursors link) 0) cursor)))
+                    ;; a second drop while the first attempt is pending: the pause doubles
+                    (efrit-sync-host--drop (car (efrit-sync-host-peers)) "test fault 2")
+                    (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'reconnecting))))
+                    (let ((timer (efrit-sync-link-reconnect-timer link)))
+                      (should (timerp timer))
+                      ;; attempt 1 again (the counter reset on welcome): 0.2 s
+                      (should (< (abs (- (float-time (time-subtract (timer--time timer) (current-time))) 0.2)) 0.15)))
+                    (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'ready)) 3))
+                    ;; the user disconnects: closed for good, no timer, out of the list
+                    (efrit-sync-disconnect link)
+                    (should (eq (efrit-sync-link-state link) 'closed))
+                    (should-not (efrit-sync-link-reconnect-timer link))
+                    (should-not (memq link efrit-sync-peer--links))
+                    (accept-process-output nil 0.5)
+                    (should (eq (efrit-sync-link-state link) 'closed))
+                    ;; the recorder was added after the first `connecting'
+                    (should (equal '(ready reconnecting connecting ready reconnecting connecting ready closed)
+                                   (reverse (mapcar #'car states))))
+                    (kill-buffer peer-buf)))
+              (remove-hook 'efrit-sync-link-state-functions recorder))
+            ;; a refusal is final: revoke, then the next frame ends the link without a reconnect
+            (let ((link2 (efrit-sync-connect "local")))
+              (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link2) 'ready))))
+              (efrit-sync-auth-revoke-device (alist-get 'id (car (efrit-sync-auth-devices))))
+              (efrit-sync-peer--send link2 (efrit-sync-wire-frame "ping" "n" 1))
+              (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link2) 'closed))))
+              (should-not (efrit-sync-link-reconnect-timer link2))
+              (should-not (memq link2 efrit-sync-peer--links))))
+        (kill-buffer host-buf)))))
+
+(ert-deftest test-sync-host-handshake-stall-closes-the-link ()
+  "A host that accepts the socket and never answers: the peer gives the
+link up after `efrit-sync-handshake-seconds'.  A link that never got a
+welcome does not reconnect (a wrong host is told, not retried)."
+  (test-sh--with-host-and-peer
+    (efrit-sync-host-mode 1)
+    (let ((efrit-sync-handshake-seconds 0.3)
+          (efrit-sync-reconnect-seconds 0.1))
+      ;; the host side stays mute: its handshake step is a no-op
+      (cl-letf (((symbol-function 'efrit-sync-host--handshake-step) #'ignore))
+        (let ((link (efrit-sync-connect "local" (efrit-sync-pairing-new '("session:read")))))
+          (should (eq (efrit-sync-link-state link) 'connecting))
+          (should (timerp (efrit-sync-link-handshake-timer link)))
+          (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'closed)) 3))
+          (should-not (efrit-sync-link-handshake-timer link))
+          (should-not (efrit-sync-link-reconnect-timer link))
+          (should-not (memq link efrit-sync-peer--links)))))))
 
 (defun test-sh--fake-key (n)
   "A syntactically valid ed25519 public key line distinct per N."
@@ -452,6 +560,78 @@ is denied."
         (dolist (b new-bufs) (when (buffer-live-p b) (kill-buffer b)))
         (kill-buffer host-buf)
         (delete-directory root t)))))
+
+(ert-deftest test-sync-host-colleague-proposes-and-the-user-sends-or-drops ()
+  "A device paired under another identity with session:propose (no drive):
+its RET is `session.propose', which draws a proposal row with Send and
+Drop in the host's buffer and runs nothing; the transcript names it
+\"IDENTITY via LABEL\"; Send runs the line as the host's user's own
+turn and the proposer is told; Drop tells them too; session.send from
+that device is denied; the devices list shows the identity."
+  (test-sh--with-host-and-peer
+    (efrit-sync-host-mode 1)
+    (let* ((host-buf (generate-new-buffer "*efrit[hostproj]*"))
+           (session nil) (sent nil))
+      (with-current-buffer host-buf
+        (efrit-agent-mode)
+        (efrit-agent--init-regions) (efrit-agent--setup-regions)
+        (setq session (efrit-agent-repl-session host-buf)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'efrit-repl-continue)
+                     (lambda (_s input &rest _) (push input sent) t)))
+            (let* ((sid (efrit-repl-session-id session))
+                   (key (test-sh--fake-key 4))
+                   (colleague (cl-letf (((symbol-function 'efrit-sync-auth-ensure-key) (lambda () key)))
+                                (efrit-sync-connect "local" (efrit-sync-pairing-new '("session:read" "session:propose") "ana")))))
+              (should (test-sh--pump (lambda () (eq (efrit-sync-link-state colleague) 'ready))))
+              (should (equal "ana" (alist-get 'identity (car (last (efrit-sync-auth-devices))))))
+              (should (string-search "(ana)" (car (car (last (efrit-sync-devices-lines))))))
+              (let ((cr (test-sh--replies colleague)))
+                (unwind-protect
+                    (progn
+                      ;; drive is denied
+                      (efrit-sync-peer--send colleague (efrit-sync-wire-frame "session.send" "session" sid "text" "run it" "ref" "c0"))
+                      (should (test-sh--pump (lambda () (test-sh--reply-for cr "c0"))))
+                      (should (equal "session:drive" (efrit-sync-wire-get (test-sh--reply-for cr "c0") "scope")))
+                      ;; a proposal: the row, no turn
+                      (efrit-sync-peer--send colleague (efrit-sync-wire-frame "session.propose" "session" sid "text" "please add tests" "ref" "c1"))
+                      (should (test-sh--pump (lambda () (test-sh--reply-for cr "c1"))))
+                      (should (equal "proposed" (efrit-sync-wire-get (test-sh--reply-for cr "c1") "did")))
+                      (should-not sent)
+                      (with-current-buffer host-buf
+                        (should (string-search "✎ ana via" (buffer-string)))
+                        (should (string-search "please add tests" (buffer-string)))
+                        (should (= 1 (length efrit-sync-host--proposals))))
+                      ;; the user presses Send: the line runs as theirs
+                      (should (test-sh--press-button host-buf "Send"))
+                      (should (test-sh--pump (lambda () (equal sent '("please add tests")))))
+                      (with-current-buffer host-buf
+                        (should (null efrit-sync-host--proposals))
+                        (should (string-search "proposed: please add tests — sent" (buffer-string)))
+                        (should (string-search "you sent ana via" (buffer-string)))
+                        (should (string-search "❯ please add tests" (buffer-string))))
+                      ;; the proposer heard
+                      (should (test-sh--pump (lambda () (cl-find-if (lambda (f) (and (equal (efrit-sync-wire-type f) "proposal")
+                                                                                     (equal (efrit-sync-wire-get f "outcome") "sent")))
+                                                                   (funcall cr)))))
+                      ;; a second proposal, dropped
+                      (efrit-sync-peer--send colleague (efrit-sync-wire-frame "session.propose" "session" sid "text" "delete everything" "ref" "c2"))
+                      (should (test-sh--pump (lambda () (test-sh--reply-for cr "c2"))))
+                      (should (test-sh--press-button host-buf "Drop"))
+                      (should (equal sent '("please add tests")))
+                      (with-current-buffer host-buf
+                        (should (string-search "delete everything — dropped" (buffer-string))))
+                      (should (test-sh--pump (lambda () (cl-find-if (lambda (f) (and (equal (efrit-sync-wire-type f) "proposal")
+                                                                                     (equal (efrit-sync-wire-get f "outcome") "dropped")))
+                                                                   (funcall cr)))))
+                      ;; the peer buffer's prompt says what it may do
+                      (let ((peer-buf (save-window-excursion (efrit-sync-subscribe colleague sid))))
+                        (unwind-protect
+                            (should (string-prefix-p "propose to " (with-current-buffer peer-buf (efrit-sync-peer--prompt-text))))
+                          (kill-buffer peer-buf))))
+                  (advice-remove 'efrit-sync-peer--dispatch #'test-sh--record)
+                  (setq test-sh--seen nil)))))
+        (kill-buffer host-buf)))))
 
 (ert-deftest test-sync-host-snapshot-carries-the-open-prompt ()
   "A peer that subscribes while a modal prompt is up gets the `prompt'

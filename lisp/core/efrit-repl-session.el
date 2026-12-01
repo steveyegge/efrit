@@ -342,8 +342,11 @@ IS-ERROR indicates if this is an error result."
       (setf (efrit-repl-session-last-activity session) (current-time)))))
 
 (defconst efrit-repl-session-orphan-tool-result
-  "Error: the tool did not finish (the turn was interrupted before its result was recorded). Treat it as not run."
-  "The tool_result written for a tool_use that never got one.")
+  "Error: interrupted. Emacs stopped (or the turn died) while this call ran, before its result was recorded; it may have had effects. Do not assume it ran, and do not assume it did not: check the state it would have changed before repeating it."
+  "The tool_result written for a tool_use that never got one.
+\"Treat it as not run\" was the old wording; a write or a shell line
+that was half done then got done twice (superchat's crash recovery
+says \"it may have had effects\", 0.33.0).")
 
 (defun efrit-repl-session--content-blocks (message)
   "The content blocks of API MESSAGE as a list, or nil for a string."
@@ -362,66 +365,122 @@ so every later request failed (2026-10-22).  The missing results go
 into the message that directly follows the tool_use when that message
 is tool results already; otherwise a new tool_result message is put
 between the two.  Stray tool_results whose tool_use is not in the
-message before them are dropped.  Returns the number of edits."
+message before them are dropped.  Each orphan gets
+`efrit-repl-session-orphan-tool-result', which says the call may have
+had effects; a `note' names the tools so the user knows what to check
+\(0.33.0).  Returns the number of edits."
   (when session
     (let ((msgs (efrit-repl-session-api-messages session))
-          (out nil) (edits 0) (prev-uses nil))
-      (while msgs
-        (let* ((m (car msgs))
-               (role (alist-get 'role m))
-               (blocks (efrit-repl-session--content-blocks m))
-               (uses (and (equal role "assistant")
-                          (cl-loop for b in blocks
-                                   when (equal (efrit-repl-session--block-get b "type") "tool_use")
-                                   collect (efrit-repl-session--block-get b "id"))))
-               (results (and (equal role "user")
-                             (cl-loop for b in blocks
-                                      when (equal (efrit-repl-session--block-get b "type") "tool_result")
-                                      collect b))))
-          (cond
-           ;; a user message of tool results: must answer prev-uses, all of them, nothing else
-           (results
-            (let* ((keep (cl-remove-if-not
-                          (lambda (b) (member (efrit-repl-session--block-get b "tool_use_id") prev-uses))
-                          results))
-                   (have (mapcar (lambda (b) (efrit-repl-session--block-get b "tool_use_id")) keep))
-                   (missing (cl-remove-if (lambda (id) (member id have)) prev-uses))
-                   (others (cl-remove-if (lambda (b) (equal (efrit-repl-session--block-get b "type") "tool_result"))
-                                         blocks)))
-              (let ((content (append keep (mapcar #'efrit-repl-session--orphan-result missing) others)))
-                (when (or missing (< (length keep) (length results)))
-                  (cl-incf edits)
-                  (setq m (and content `((role . "user") (content . ,(vconcat content))))))
-                ;; a message of nothing but stray results vanishes
-                (when m (push m out)))
-              (setq prev-uses nil)))
-           ;; anything else right after a tool_use message: answer first
-           (prev-uses
-            (cl-incf edits)
-            (push `((role . "user")
-                    (content . ,(vconcat (mapcar #'efrit-repl-session--orphan-result prev-uses))))
-                  out)
-            (push m out)
-            (setq prev-uses uses))
-           (t
-            (push m out)
-            (setq prev-uses uses))))
-        (setq msgs (cdr msgs)))
-      ;; a tool_use at the very end
-      (when prev-uses
-        (cl-incf edits)
-        (push `((role . "user")
-                (content . ,(vconcat (mapcar #'efrit-repl-session--orphan-result prev-uses))))
-              out))
+          (out nil) (edits 0) (prev-uses nil) (prev-names nil) (orphans nil))
+      (cl-flet ((orphan (ids)
+                  (dolist (id ids)
+                    (push (or (cdr (assoc id prev-names)) "a tool") orphans))
+                  (mapcar #'efrit-repl-session--orphan-result ids)))
+        (while msgs
+          (let* ((m (car msgs))
+                 (role (alist-get 'role m))
+                 (blocks (efrit-repl-session--content-blocks m))
+                 (use-blocks (and (equal role "assistant")
+                                  (cl-remove-if-not
+                                   (lambda (b) (equal (efrit-repl-session--block-get b "type") "tool_use"))
+                                   blocks)))
+                 (uses (mapcar (lambda (b) (efrit-repl-session--block-get b "id")) use-blocks))
+                 (names (mapcar (lambda (b) (cons (efrit-repl-session--block-get b "id")
+                                                  (efrit-repl-session--block-get b "name")))
+                                use-blocks))
+                 (results (and (equal role "user")
+                               (cl-loop for b in blocks
+                                        when (equal (efrit-repl-session--block-get b "type") "tool_result")
+                                        collect b))))
+            (cond
+             ;; a user message of tool results: must answer prev-uses, all of them, nothing else
+             (results
+              (let* ((keep (cl-remove-if-not
+                            (lambda (b) (member (efrit-repl-session--block-get b "tool_use_id") prev-uses))
+                            results))
+                     (have (mapcar (lambda (b) (efrit-repl-session--block-get b "tool_use_id")) keep))
+                     (missing (cl-remove-if (lambda (id) (member id have)) prev-uses))
+                     (others (cl-remove-if (lambda (b) (equal (efrit-repl-session--block-get b "type") "tool_result"))
+                                           blocks)))
+                (let ((content (append keep (orphan missing) others)))
+                  (when (or missing (< (length keep) (length results)))
+                    (cl-incf edits)
+                    (setq m (and content `((role . "user") (content . ,(vconcat content))))))
+                  ;; a message of nothing but stray results vanishes
+                  (when m (push m out)))
+                (setq prev-uses nil prev-names nil)))
+             ;; anything else right after a tool_use message: answer first
+             (prev-uses
+              (cl-incf edits)
+              (push `((role . "user") (content . ,(vconcat (orphan prev-uses)))) out)
+              (push m out)
+              (setq prev-uses uses prev-names names))
+             (t
+              (push m out)
+              (setq prev-uses uses prev-names names))))
+          (setq msgs (cdr msgs)))
+        ;; a tool_use at the very end
+        (when prev-uses
+          (cl-incf edits)
+          (push `((role . "user") (content . ,(vconcat (orphan prev-uses)))) out)))
       (when (> edits 0)
         (efrit-log 'warn "REPL session %s: tool_use/tool_result pairing repaired (%d edit(s))"
                    (efrit-repl-session-id session) edits)
-        (setf (efrit-repl-session-api-messages session) (nreverse out)))
+        (setf (efrit-repl-session-api-messages session) (nreverse out))
+        (when orphans
+          (efrit-publish 'note
+                         `((:session-id . ,(efrit-repl-session-id session))
+                           (:kind . interrupted) (:face . warning)
+                           (:text . ,(format "⏹ %d tool call%s never got a result (%s); the model is told each may have had effects"
+                                             (length orphans) (if (cdr orphans) "s" "")
+                                             (mapconcat #'identity (delete-dups (reverse orphans)) ", ")))))))
       edits)))
 
 (defun efrit-repl-session--orphan-result (id)
   `((type . "tool_result") (tool_use_id . ,id)
     (content . ,efrit-repl-session-orphan-tool-result) (is_error . t)))
+
+(defun efrit-repl-session-drop-last-tool-results (session)
+  "Remove SESSION's last API message when it is a tool-results message.
+A tool batch run again after a deferred permission (efrit-deferred,
+0.33.0) records fresh results in place of its first run's.  Returns
+non-nil when a message was removed."
+  (let ((messages (efrit-repl-session-api-messages session)))
+    (when (and messages (efrit-repl-session-tool-result-message-p (car (last messages))))
+      (setf (efrit-repl-session-api-messages session) (butlast messages))
+      t)))
+
+(defun efrit-repl-session-rewrite-tool-result (session tool-use-id text)
+  "Replace the text of TOOL-USE-ID's tool_result in SESSION's history with TEXT.
+Returns non-nil when it was found.  The user denied a deferred
+permission: the call's result, which said it waits, now says no."
+  (let ((found nil))
+    (setf (efrit-repl-session-api-messages session)
+          (mapcar
+           (lambda (m)
+             (if (not (efrit-repl-session-tool-result-message-p m))
+                 m
+               (let* ((content (efrit-repl-session--block-get m "content"))
+                      (blocks (mapcar
+                               (lambda (b)
+                                 (if (and (equal (efrit-repl-session--block-get b "type") "tool_result")
+                                          (equal (efrit-repl-session--block-get b "tool_use_id") tool-use-id))
+                                     (progn
+                                       (setq found t)
+                                       (if (hash-table-p b)
+                                           (let ((copy (copy-hash-table b)))
+                                             (puthash "content" text copy) (puthash "is_error" t copy) copy)
+                                         `((type . "tool_result") (tool_use_id . ,tool-use-id)
+                                           (content . ,text) (is_error . t))))
+                                   b))
+                               (append content nil))))
+                 (if (vectorp content)
+                     (let ((copy (copy-alist m)))
+                       (setf (alist-get 'content copy) (vconcat blocks))
+                       copy)
+                   m))))
+           (efrit-repl-session-api-messages session)))
+    found))
 
 (defun efrit-repl-session-get-api-messages (session)
   "Get API messages from SESSION for sending to Claude.

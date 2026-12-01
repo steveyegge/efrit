@@ -217,34 +217,91 @@ Returns the buffer contents as a string."
 
 ;;; Buffer Info Tool
 
+(defcustom efrit-tool-buffer-info-max-commands 60
+  "Most commands of a buffer's local keymap `buffer_info' lists."
+  :type 'integer
+  :group 'efrit)
+
+(defun efrit-tool-buffer-info--keymap-commands (map)
+  "The commands MAP binds, as (KEY . COMMAND) pairs, sorted by key; prefixes walked."
+  (let (out)
+    (cl-labels ((walk (m prefix)
+                  (map-keymap
+                   (lambda (event binding)
+                     (let ((key (vconcat prefix (vector event))))
+                       (cond
+                        ((and (symbolp binding) (commandp binding))
+                         (push (cons (key-description key) binding) out))
+                        ((keymapp binding)
+                         (walk binding key)))))
+                   m)))
+      (walk map []))
+    (sort out (lambda (a b) (string< (car a) (car b))))))
+
+(defun efrit-tool-buffer-info--doc-line (command)
+  "The first line of COMMAND's docstring, or \"\"."
+  (let ((doc (ignore-errors (documentation command t))))
+    (if (and doc (not (string-empty-p doc)))
+        (car (split-string doc "\n"))
+      "")))
+
 (defun efrit-tool-buffer-info (args)
   "Get information about a buffer.
 
-ARGS is an alist with key:
+ARGS is an alist with keys:
   - buffer (required): Buffer name or buffer object
+  - commands (optional): non-nil adds the commands the buffer's local
+    keymap binds, each with its key and first doc line (0.33.0: what
+    superchat's describe tool gives for a buffer, so the model learns a
+    mode's commands before calling them with eval_sexp)
 
-Returns an alist with buffer properties."
+Returns an alist with buffer properties: name, file, modified,
+read-only, size, major-mode, mode-name, minor-modes, point, point-min,
+point-max, narrowed, remote, and with commands the keymap listing."
   (condition-case err
       (let* ((buffer-arg (alist-get 'buffer args))
+             (want-commands (let ((v (alist-get 'commands args))) (and v (not (eq v :json-false)))))
              (buffer (cond
                       ((bufferp buffer-arg) buffer-arg)
                       ((stringp buffer-arg) (get-buffer buffer-arg))
                       (t (error "Invalid buffer argument")))))
-        
+
         (unless buffer
           (error "Buffer %s not found" buffer-arg))
         (efrit-sandbox-check-buffer buffer "buffer_info")
 
         (with-current-buffer buffer
-          `((name . ,(buffer-name))
-            (file . ,buffer-file-name)
-            (modified . ,(buffer-modified-p))
-            (read-only . ,buffer-read-only)
-            (size . ,(buffer-size))
-            (major-mode . ,(symbol-name major-mode))
-            (point . ,(point))
-            (point-min . ,(point-min))
-            (point-max . ,(point-max)))))
+          ;; the buffer's own minor modes: global ones (every buffer
+          ;; has them) say nothing about this buffer
+          (let ((minor (cl-loop for mode in minor-mode-list
+                                when (and (boundp mode) (symbol-value mode)
+                                          (local-variable-p mode)
+                                          (not (memq mode '(font-lock-mode auto-composition-mode))))
+                                collect (symbol-name mode))))
+            `((name . ,(buffer-name))
+              (file . ,buffer-file-name)
+              (modified . ,(buffer-modified-p))
+              (read-only . ,buffer-read-only)
+              (size . ,(buffer-size))
+              (major-mode . ,(symbol-name major-mode))
+              (mode-name . ,(format-mode-line mode-name))
+              (minor-modes . ,(vconcat (sort minor #'string<)))
+              (point . ,(point))
+              (point-min . ,(point-min))
+              (point-max . ,(point-max))
+              (narrowed . ,(buffer-narrowed-p))
+              (remote . ,(and buffer-file-name (file-remote-p buffer-file-name)))
+              ,@(when want-commands
+                  (let* ((all (if-let* ((map (current-local-map)))
+                                  (efrit-tool-buffer-info--keymap-commands map)
+                                nil))
+                         (shown (seq-take all efrit-tool-buffer-info-max-commands)))
+                    `((commands . ,(vconcat (mapcar (lambda (c)
+                                                      `((key . ,(car c))
+                                                        (command . ,(symbol-name (cdr c)))
+                                                        (doc . ,(efrit-tool-buffer-info--doc-line (cdr c)))))
+                                                    shown)))
+                      (commands-total . ,(length all)))))))))
     (efrit-sandbox-denied (signal (car err) (cdr err)))
     (error
      (format "Error getting buffer info: %s" (error-message-string err)))))

@@ -2647,6 +2647,306 @@ was failing every time.)"
           (with-temp-file file (insert original))
           (ignore-errors (delete-directory efrit-data-directory t)))))))
 
+;;;; Section 13: several Emacsen in one (efrit-sync)
+
+(declare-function efrit-sync-host-mode "efrit-sync-host")
+(declare-function efrit-sync-host-socket-path "efrit-sync-host")
+(declare-function efrit-sync-host-peers "efrit-sync-host")
+(declare-function efrit-sync-pairing-new "efrit-sync-auth" (scopes))
+(declare-function efrit-sync-auth-devices "efrit-sync-auth")
+(declare-function efrit-sync-auth-directory "efrit-sync-auth")
+(declare-function efrit-sync-auth-key-file "efrit-sync-auth")
+(declare-function efrit-sync-auth-revoke-device "efrit-sync-auth" (id))
+(declare-function efrit-sync-connect "efrit-sync-peer" (host &optional pairing-code))
+(declare-function efrit-sync-subscribe "efrit-sync-peer" (link session-id))
+(declare-function efrit-sync-link-state "efrit-sync-peer" (link))
+(declare-function efrit-sync-link-scopes "efrit-sync-peer" (link))
+(declare-function efrit-sync-link-sessions "efrit-sync-peer" (link))
+(declare-function efrit-sync-link-attempts "efrit-sync-peer" (link))
+(declare-function efrit-sync-host-peers "efrit-sync-host")
+(declare-function efrit-sync-host--drop "efrit-sync-host" (peer reason))
+(declare-function efrit-sync-peer--send "efrit-sync-peer" (link frame))
+(declare-function efrit-sync-peer-close "efrit-sync-peer" (link reason))
+(declare-function efrit-sync-peer-send "efrit-sync-peer" (&optional queue))
+(declare-function efrit-sync-wire-frame "efrit-sync-wire" (type &rest fields))
+(declare-function efrit-sync-wire-type "efrit-sync-wire" (frame))
+(declare-function efrit-share-buffer "efrit-sync-share" (&optional buffer))
+(declare-function efrit-unshare-buffer "efrit-sync-share" (&optional buffer))
+(declare-function efrit-sync-open-buffer "efrit-sync-share" (link name))
+(declare-function efrit-sync-share-cursors "efrit-sync-share")
+(declare-function efrit-crdt-attached-p "efrit-crdt" (&optional buffer))
+(declare-function efrit-crdt-dump "efrit-crdt")
+(declare-function efrit-sync-tls-parse-pairing-code "efrit-sync-tls" (string))
+(declare-function efrit-sync-pair "efrit-sync-host" (&optional scopes))
+(defvar efrit-sync-host-mode)
+(defvar efrit-sync-host--peers)
+(defvar efrit-sync-peer--links)
+(defvar efrit-sync-host--logs)
+(defvar efrit-sync-host--streams)
+(defvar efrit-sync-auth--devices)
+(defvar efrit-sync-auth--devices-loaded)
+(defvar efrit-sync-auth--pairings)
+(defvar efrit-sync-message-flush-seconds)
+(defvar efrit-sync-share--shares)
+(defvar efrit-sync-share--replicas)
+(defvar efrit-sync-share-digest-seconds)
+(defvar efrit-sync-share-cursor-seconds)
+(defvar efrit-sync-share-batch-idle-seconds)
+(defvar efrit-sync-reconnect-seconds)
+(defvar efrit-sync-tls-bind)
+(defvar efrit-sync-tls-port)
+(defvar efrit-sync-tls--listener)
+(defvar efrit-sync-share--name)
+(defvar efrit-sync-share--site)
+
+(defun efrit-testdrive--pump (pred &optional seconds)
+  "Run the event loop until PRED is non-nil or SECONDS pass; PRED's value."
+  (let ((deadline (time-add (current-time) (or seconds 8))))
+    (while (and (not (funcall pred)) (time-less-p (current-time) deadline))
+      (accept-process-output nil 0.05))
+    (funcall pred)))
+
+(defmacro efrit-testdrive--with-sync-host (&rest body)
+  "BODY with this Emacs hosting efrit-sync in a throwaway data directory.
+The real `ssh-keygen -Y' signs and verifies when it is there (that is
+the point of the pre-flight); every device is this Emacs's own key,
+which is what the host records.  Everything is torn down after."
+  (declare (indent 0))
+  `(let* ((efrit-data-directory (make-temp-file "efrit-drive-sync-" t))
+          (efrit-sync-auth--devices nil) (efrit-sync-auth--devices-loaded nil)
+          (efrit-sync-auth--pairings nil)
+          (efrit-sync-host--peers nil) (efrit-sync-peer--links nil)
+          (efrit-sync-host--logs (make-hash-table :test 'equal))
+          (efrit-sync-host--streams (make-hash-table :test 'equal))
+          (efrit-sync-share--shares (make-hash-table :test 'equal))
+          (efrit-sync-share--replicas (make-hash-table :test 'equal))
+          (efrit-sync-message-flush-seconds 0.05)
+          (efrit-sync-share-digest-seconds 0.3)
+          (efrit-sync-share-cursor-seconds 0.05)
+          (efrit-sync-tls-bind nil)
+          (efrit-agent-auto-show nil))
+     (unwind-protect
+         (progn ,@body)
+       (when efrit-sync-host-mode (efrit-sync-host-mode -1))
+       (dolist (l (copy-sequence efrit-sync-peer--links)) (efrit-sync-peer-close l "drive"))
+       (ignore-errors (delete-directory efrit-data-directory t)))))
+
+(defun efrit-testdrive--section-13 ()
+  "efrit-sync in one Emacs: host, pair, watch, drive, approve, share a buffer, TLS."
+  (efrit-testdrive--out "\n## 13. Several Emacsen (efrit-sync), all in this one")
+  (require 'efrit-sync-host) (require 'efrit-sync-peer) (require 'efrit-sync-share)
+  (efrit-testdrive--step 13 "host mode listens on a 0600 socket with a real ssh-keygen device key"
+    (if (not (executable-find "ssh-keygen"))
+        '(SKIP . "no ssh-keygen; efrit-sync needs OpenSSH 8.1+")
+      (efrit-testdrive--with-sync-host
+        (efrit-sync-host-mode 1)
+        (let ((path (efrit-sync-host-socket-path)))
+          (efrit-testdrive--check
+           (and efrit-sync-host-mode (file-exists-p path) (= #o600 (file-modes path))
+                (file-exists-p (efrit-sync-auth-key-file)) (= #o600 (file-modes (efrit-sync-auth-key-file))))
+           (format "socket %s mode %o, key %s" (abbreviate-file-name path) (or (and (file-exists-p path) (file-modes path)) 0)
+                   (if (file-exists-p (efrit-sync-auth-key-file)) "present" "missing")))))))
+  (efrit-testdrive--step 13 "pair with a code, list sessions, subscribe, watch a turn, drive it, answer a prompt"
+    (if (not (executable-find "ssh-keygen"))
+        '(SKIP . "no ssh-keygen")
+      (efrit-testdrive--with-sync-host
+        (efrit-sync-host-mode 1)
+        (let* ((host-buf (efrit-testdrive--agent-buffer))
+               (session (efrit-testdrive--session))
+               (sid (efrit-repl-session-id session))
+               (code (efrit-sync-pairing-new '("session:read" "session:drive" "session:approve")))
+               (link (efrit-sync-connect "local" code))
+               (notes nil))
+          (unless (efrit-testdrive--pump (lambda () (memq (efrit-sync-link-state link) '(ready closed))) 20)
+            (error "the link neither opened nor closed in 20 s"))
+          (unless (eq (efrit-sync-link-state link) 'ready)
+            (error "the link closed during the handshake (see *efrit-log*): %s"
+                   (string-join (efrit-testdrive--log-lines-matching "efrit-sync" 5) " | ")))
+          (push (format "paired as %s with %s" (alist-get 'label (car (efrit-sync-auth-devices)))
+                        (string-join (efrit-sync-link-scopes link) " "))
+                notes)
+          ;; the list names our session
+          (unless (efrit-testdrive--pump (lambda () (efrit-sync-link-sessions link)))
+            (error "no session list from the host"))
+          (unless (cl-find sid (efrit-sync-link-sessions link) :key (lambda (m) (alist-get 'id m)) :test #'equal)
+            (error "the host's list lacks the drive session %s" sid))
+          ;; subscribe and watch
+          (let ((peer-buf (save-window-excursion (efrit-sync-subscribe link sid))))
+            (unwind-protect
+                (progn
+                  (unless (efrit-testdrive--pump (lambda () (with-current-buffer peer-buf
+                                                              (string-search "synchronized" (buffer-string)))))
+                    (error "no snapshot/synchronized in the peer buffer"))
+                  ;; a turn on the host shows on the peer
+                  (efrit-testdrive--turn "Reply with exactly: PEER-SEES-THIS")
+                  (unless (efrit-testdrive--pump (lambda () (with-current-buffer peer-buf
+                                                              (string-search "PEER-SEES-THIS" (buffer-string)))))
+                    (error "the host's answer did not reach the peer buffer"))
+                  (push "watched a turn" notes)
+                  ;; drive: a line typed on the peer is the host's next turn
+                  (efrit-testdrive--clear-events)
+                  (with-current-buffer peer-buf
+                    (goto-char (point-max))
+                    (insert "Reply with exactly: DRIVEN-FROM-PEER")
+                    (efrit-sync-peer-send))
+                  (unless (efrit-testdrive--pump #'efrit-testdrive--turn-ended-p 60)
+                    (error "the peer's line did not run a turn on the host"))
+                  (unless (with-current-buffer host-buf (string-search "DRIVEN-FROM-PEER" (buffer-string)))
+                    (error "the host transcript lacks the driven reply"))
+                  (unless (with-current-buffer host-buf (string-search "sends:" (buffer-string)))
+                    (error "the host transcript does not name the device that sent the line"))
+                  (push "drove a turn from the peer" notes)
+                  ;; a modal prompt answered from the peer
+                  (let ((efrit-prompt--owner nil) (efrit-prompt--open nil) (efrit-prompt--last-by nil)
+                        (efrit-prompt-policy-function nil) (efrit-prompt-session-policy-function nil)
+                        (applied nil) (outcome nil))
+                    (cl-letf (((symbol-function 'efrit-prompt--apply-later) (lambda (fn v _) (funcall fn v))))
+                      (setq outcome
+                            (let ((efrit-current-session-id sid))
+                              (efrit-with-prompt-turn "drive's sandbox request" nil
+                                (efrit-prompt-register-answerer (lambda (v) (setq applied v) v)
+                                                                '((once . "once") (no . "no")) 'sandbox "echo drive")
+                                (let ((pid (efrit-prompt-current-id)))
+                                  (efrit-sync-peer--send link (efrit-sync-wire-frame "prompt.answer" "session" sid
+                                                                                     "prompt" pid "answer" "once" "ref" "d1"))
+                                  (unless (efrit-testdrive--pump (lambda () applied))
+                                    (error "the peer's prompt answer was not applied"))
+                                  applied)))))
+                    (unless (eq outcome 'once) (error "prompt outcome %S, expected once" outcome))
+                    (unless (equal (efrit-prompt-answered-by) (alist-get 'label (car (efrit-sync-auth-devices))))
+                      (error "the answer is not attributed to the device: %S" (efrit-prompt-answered-by)))
+                    (push "answered a prompt from the peer, attributed" notes))
+                  ;; revoke: the next frame ends the link
+                  (efrit-sync-auth-revoke-device (alist-get 'id (car (efrit-sync-auth-devices))))
+                  (efrit-sync-peer--send link (efrit-sync-wire-frame "ping" "n" 1))
+                  (unless (efrit-testdrive--pump (lambda () (eq (efrit-sync-link-state link) 'closed)))
+                    (error "a revoked device's link stayed open"))
+                  (push "revocation closed the link" notes)
+                  (cons 'PASS (string-join (nreverse notes) "; ")))
+              (when (buffer-live-p peer-buf) (kill-buffer peer-buf))))))))
+  (efrit-testdrive--step 13 "share a buffer: a peer replica follows, edits from both sides meet, undo stays local"
+    (if (not (executable-find "ssh-keygen"))
+        '(SKIP . "no ssh-keygen")
+      (efrit-testdrive--with-sync-host
+        (efrit-sync-host-mode 1)
+        (let* ((shared (generate-new-buffer "drive-shared.txt"))
+               (code (efrit-sync-pairing-new '("buffer:read" "buffer:write")))
+               (link nil) (replica nil))
+          (unwind-protect
+              (progn
+                (with-current-buffer shared (text-mode) (insert "line one\nline two\n"))
+                (efrit-share-buffer shared)
+                (setq link (efrit-sync-connect "local" code))
+                (unless (efrit-testdrive--pump (lambda () (eq (efrit-sync-link-state link) 'ready)) 20)
+                  (error "the link did not open"))
+                (setq replica (save-window-excursion
+                                (efrit-sync-open-buffer link (buffer-local-value 'efrit-sync-share--name shared))))
+                (unless (efrit-testdrive--pump (lambda () (with-current-buffer replica (efrit-crdt-attached-p))))
+                  (error "the replica got no snapshot"))
+                (unless (equal (with-current-buffer replica (buffer-string)) "line one\nline two\n")
+                  (error "replica text differs after the snapshot"))
+                (unless (eq (buffer-local-value 'major-mode replica) 'text-mode)
+                  (error "replica mode is %s, not text-mode" (buffer-local-value 'major-mode replica)))
+                ;; both sides type at once
+                (with-current-buffer shared (goto-char (point-max)) (insert "host adds\n"))
+                (with-current-buffer replica (goto-char 1) (insert "peer: "))
+                (unless (efrit-testdrive--pump (lambda () (equal (with-current-buffer shared (buffer-string))
+                                                                (with-current-buffer replica (buffer-string)))))
+                  (error "the two sides did not converge: host %S peer %S"
+                         (with-current-buffer shared (buffer-string)) (with-current-buffer replica (buffer-string))))
+                (unless (equal (with-current-buffer shared (buffer-string)) "peer: line one\nline two\nhost adds\n")
+                  (error "converged to an unexpected text: %S" (with-current-buffer shared (buffer-string))))
+                ;; the ids agree too
+                (unless (equal (with-current-buffer shared (efrit-crdt-dump)) (with-current-buffer replica (efrit-crdt-dump)))
+                  (error "texts equal but id runs differ"))
+                ;; the peer's point shows on the host
+                (with-current-buffer replica (goto-char 3) (run-hooks 'post-command-hook))
+                (unless (efrit-testdrive--pump (lambda () (with-current-buffer shared (efrit-sync-share-cursors))))
+                  (error "the peer's cursor did not reach the host"))
+                (let ((text (with-current-buffer shared (buffer-string)))
+                      (cursors (with-current-buffer shared (efrit-sync-share-cursors))))
+                  ;; unshare: the replica is read-only
+                  (efrit-unshare-buffer shared)
+                  (unless (efrit-testdrive--pump (lambda () (buffer-local-value 'buffer-read-only replica)))
+                    (error "the replica stayed writable after unshare"))
+                  (cons 'PASS (format "converged on %S; the peer's cursor on the host: %S; unshare made the replica read-only"
+                                      text cursors))))
+            (when (buffer-live-p replica) (kill-buffer replica))
+            (when (buffer-live-p shared) (kill-buffer shared)))))))
+  (efrit-testdrive--step 13 "a dropped link reconnects by itself; edits typed meanwhile arrive after; one frame per typing pause"
+    (if (not (executable-find "ssh-keygen"))
+        '(SKIP . "no ssh-keygen")
+      (efrit-testdrive--with-sync-host
+        (efrit-sync-host-mode 1)
+        (let* ((efrit-sync-reconnect-seconds 0.3)
+               (efrit-sync-share-batch-idle-seconds 0.1)
+               (shared (generate-new-buffer "drive-reconnect.txt"))
+               (code (efrit-sync-pairing-new '("buffer:read" "buffer:write")))
+               (link nil) (replica nil) (frames 0))
+          (unwind-protect
+              (progn
+                (with-current-buffer shared (text-mode) (insert "start\n"))
+                (efrit-share-buffer shared)
+                (setq link (efrit-sync-connect "local" code))
+                (unless (efrit-testdrive--pump (lambda () (eq (efrit-sync-link-state link) 'ready)) 20)
+                  (error "the link did not open"))
+                (setq replica (save-window-excursion
+                                (efrit-sync-open-buffer link (buffer-local-value 'efrit-sync-share--name shared))))
+                (unless (efrit-testdrive--pump (lambda () (with-current-buffer replica (efrit-crdt-attached-p))))
+                  (error "the replica got no snapshot"))
+                ;; five keystrokes, one frame
+                (advice-add 'efrit-sync-peer--send :before
+                            (lambda (l f) (when (and (eq l link) (equal (efrit-sync-wire-type f) "buffer.op")) (cl-incf frames)))
+                            '((name . efrit-testdrive--count-ops)))
+                (with-current-buffer replica (goto-char (point-max)) (dotimes (_ 5) (insert "a")))
+                (unless (efrit-testdrive--pump (lambda () (equal (with-current-buffer shared (buffer-string)) "start\naaaaa")))
+                  (error "the batch did not reach the host: host %S" (with-current-buffer shared (buffer-string))))
+                (unless (= 1 frames) (error "%d buffer.op frames for five keystrokes, expected 1" frames))
+                ;; the host drops the socket; the peer types while down; the link comes back
+                (efrit-sync-host--drop (car (efrit-sync-host-peers)) "drive fault")
+                (unless (efrit-testdrive--pump (lambda () (eq (efrit-sync-link-state link) 'reconnecting)))
+                  (error "the link did not go reconnecting after the drop (state %s)" (efrit-sync-link-state link)))
+                (with-current-buffer replica
+                  (goto-char (point-max)) (insert "\nwhile down")
+                  (unless (string-search "edits kept" mode-line-process)
+                    (error "the replica's mode line does not show the kept edits: %S" mode-line-process)))
+                (with-current-buffer shared (goto-char (point-min)) (insert "host meanwhile\n"))
+                (unless (efrit-testdrive--pump (lambda () (eq (efrit-sync-link-state link) 'ready)) 10)
+                  (error "the link did not come back (state %s, attempts %d)" (efrit-sync-link-state link) (efrit-sync-link-attempts link)))
+                (unless (efrit-testdrive--pump (lambda () (equal (with-current-buffer shared (buffer-string))
+                                                                (with-current-buffer replica (buffer-string)))) 10)
+                  (error "no convergence after the reconnect: host %S peer %S"
+                         (with-current-buffer shared (buffer-string)) (with-current-buffer replica (buffer-string))))
+                (unless (equal (with-current-buffer shared (buffer-string)) "host meanwhile\nstart\naaaaa\nwhile down")
+                  (error "converged to an unexpected text: %S" (with-current-buffer shared (buffer-string))))
+                (cons 'PASS (format "one frame for five keystrokes; after the drop the link came back by itself and the host holds %S"
+                                    (with-current-buffer shared (buffer-string)))))
+            (advice-remove 'efrit-sync-peer--send 'efrit-testdrive--count-ops)
+            (when (buffer-live-p replica) (kill-buffer replica))
+            (when (buffer-live-p shared) (kill-buffer shared)))))))
+  (efrit-testdrive--step 13 "TLS listener: socat fronts the socket, the pairing code names endpoint and certificate"
+    (cond
+     ((not (executable-find "ssh-keygen")) '(SKIP . "no ssh-keygen"))
+     ((not (and (executable-find "socat") (executable-find "openssl"))) '(SKIP . "no socat/openssl; TLS hosting needs both"))
+     (t
+      (require 'efrit-sync-tls)
+      (efrit-testdrive--with-sync-host
+        (let ((efrit-sync-tls-bind "127.0.0.1")
+              (efrit-sync-tls-port (+ 20000 (random 20000))))
+          (efrit-sync-host-mode 1)
+          (unless (efrit-testdrive--pump (lambda () (process-live-p efrit-sync-tls--listener)) 5)
+            (error "the socat listener did not start (see *efrit-log*)"))
+          (let* ((code (efrit-sync-pair '("session:read")))
+                 (parsed (efrit-sync-tls-parse-pairing-code code)))
+            (unless parsed (error "the pairing code has no TLS endpoint: %s" code))
+            (efrit-testdrive--check
+             (and (= efrit-sync-tls-port (plist-get parsed :port))
+                  (= 16 (length (plist-get parsed :prefix))))
+             (format "code %s; %s" code
+                     (if (gnutls-available-p)
+                         "this Emacs can also connect to it (GnuTLS): do that between two machines"
+                       "this Emacs has no GnuTLS: it can host over TLS, not connect"))))))))))
+
 (defconst efrit-testdrive--sections
   '((0 "Setup" efrit-testdrive--section-0)
     (1 "A round trip" efrit-testdrive--section-1)
@@ -2660,7 +2960,8 @@ was failing every time.)"
     (9 "Several sessions: instances, parallel turns, per-session sandbox state, attention, worktrees" efrit-testdrive--section-9)
     (10 "Navigation and context: xref/imenu tools, ediff edits, context indicator, range mentions" efrit-testdrive--section-10)
     (11 "Briefs, pins, next steps, last error, diagnostics baseline" efrit-testdrive--section-11)
-    (12 "User commands: send-dwim, investigate-exception, :shell, refactor, grill-me, dashboard, magit hunks, code review" efrit-testdrive--section-12))
+    (12 "User commands: send-dwim, investigate-exception, :shell, refactor, grill-me, dashboard, magit hunks, code review" efrit-testdrive--section-12)
+    (13 "Several Emacsen: host, pair, watch, drive, approve, shared buffer, TLS listener" efrit-testdrive--section-13))
   "The automatic drive's sections.")
 
 ;;;; The tour: what needs eyes

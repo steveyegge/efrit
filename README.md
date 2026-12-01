@@ -155,7 +155,24 @@ has an id that sorts between its neighbours' (a Logoot CRDT,
 `efrit-crdt.el`), the host sequences the ops, your own undo stays
 yours.  Shells, terminals and anything with a live process cannot be
 shared.  `M-x efrit-sync-share-to-host` shares a peer's buffer the
-other way round, through the host.
+other way round, through the host.  `C-c C-f` follows another
+device's point; `M-x efrit-sync-buffers` lists what a host shares.
+`C-c C-a` colours what each other device typed (one colour per
+device, the same one its cursor wears), `C-c C-w` lists who is in the
+buffer, `C-c C-=` checks the replica against the host and re-syncs
+it when they differ.  Keystrokes go out in one frame per pause, not
+one per key.  A link that drops (the ssh forward, the VPN, the host
+restarting) comes back by itself with a growing pause; meanwhile
+your replica stays editable and the mode line counts the edits it
+keeps, which land on the host's text once the link is back, next to
+whatever the others typed.
+
+**A colleague's device** pairs under their name (`C-u M-x
+efrit-sync-pair` asks); what it does is written down as theirs
+(`ana via laptop`) in the transcript, the prompt answers and the grant
+history.  With the `session:propose` scope instead of `session:drive`
+they can suggest a line: it appears in your agent buffer as a
+proposal with Send and Drop, and nothing runs until you press Send.
 
 **efrit on your phone, through T3 Code** (`efrit-acp`): the other
 direction.  The shim is a Python script kept outside this repository
@@ -247,6 +264,50 @@ menu's toggles with `customize-save-variable`.
   and type headers with line ranges (tree-sitter, else which-function).
   `path#L3-L5` and `path:L3-L5` in answers open the file with the range
   selected.
+
+**A turn that can be left alone** (after superchat):
+
+- Every tool result the model reads is numbered (`#12`), and an answer
+  built on results ends with `Sources: #12 #15`.  efrit checks the
+  line: the ids that name a real, successful result of this turn are
+  the answer's references (shown as a note, listed to the reviewer
+  next to the calls); an invented or stale id is counted as dropped.
+- A turn going round (the same failure back for the eighth time, one
+  file edited four times) gets one PROCESS CHECK in its prompt with
+  its own counts and a line to change course.  It is never stopped.
+- At the iteration cap, instead of a dead `failed`, the model writes a
+  look-back with no tools: `Status: finished | blocked | continue`,
+  then done, failed and why, left, plan, what to check.  Unattended
+  (or at the YOLO level) a `continue` goes to a judge, a second
+  request apart from the turn; its CONTINUE raises the cap one step,
+  at most twice.  The judge never approves a tool call and never
+  grants anything.
+- Unattended, an unusual sandbox request is deferred, not denied: the
+  turn waits on it as on a question (`waiting`), the question survives
+  a restart, and your answer, from here, a paired device or the phone,
+  runs the batch again with a one-time grant, or denies it and the
+  model goes on, or stops the turn.
+- Timers: `follow_up` (once) and `schedule` (every N seconds, daily at
+  HH:MM) tools, or `M-x efrit-timers-show`.  A due timer starts a new
+  turn of its session with the timer's text as the user's line and
+  prompts answered by policy.  Kept in `timers.json`; missed firings
+  collapse to one.
+- Notes: the model keeps facts, decisions (with their why) and
+  rejected approaches per project (`note` / `notes` tools,
+  `efrit-notes-show`), read into every request under a budget.  A note
+  may supersede earlier ones; nothing is deleted by the model.
+  `efrit-notes-consolidate` merges duplicates and marks stale notes.
+- `/handoff` replaces a long history with one written handoff (the old
+  history is saved first, under the old session id); `/fork` opens a
+  new agent buffer that starts from a copy of this one's history.
+- `efrit-complete-mode`: ghost text at point when typing pauses, TAB
+  takes it; no session, no tools, no sandbox.
+- A call orphaned by a crash is marked as such at resume (the model
+  is told it may have run); tool results leave room for the notes
+  appended after them; the diagnostics note after an edit also names
+  stray control and private-use characters; `buffer_info` describes a
+  buffer's mode, minor modes and commands; an empty model response is
+  retried like a dropped connection.
 
 **Outside the agent buffer:**
 

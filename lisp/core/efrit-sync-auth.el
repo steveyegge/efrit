@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.29.0
+;; Version: 0.33.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -182,8 +182,11 @@ decoded key blob, as OpenSSH prints it."
 ;;;; Devices
 
 (defconst efrit-sync-scopes
-  '("session:read" "session:drive" "session:approve" "buffer:read" "buffer:write" "host:admin")
-  "Every scope.  A device record's scopes are a subset.")
+  '("session:read" "session:drive" "session:propose" "session:approve" "buffer:read" "buffer:write" "host:admin")
+  "Every scope.  A device record's scopes are a subset.
+`session:propose' is `session:drive' for someone else: the line goes
+into the host's transcript as a proposal the host's user sends or
+drops, instead of running at once.")
 
 (defvar efrit-sync-auth--devices nil
   "The device records loaded from devices.json: list of alists with
@@ -282,7 +285,7 @@ same key is replaced (re-pairing after a revoke)."
   :group 'efrit-sync)
 
 (defvar efrit-sync-auth--pairings nil
-  "Open pairing codes: list of (CODE SCOPES EXPIRES).")
+  "Open pairing codes: list of (CODE SCOPES EXPIRES IDENTITY).")
 
 (defun efrit-sync-auth--base32 (bytes)
   "BYTES as Crockford base32 (no I, L, O, U), uppercase."
@@ -295,13 +298,16 @@ same key is replaced (re-pairing after a revoke)."
     (when (> bits 0) (push (aref alphabet (logand (ash acc (- 5 bits)) 31)) out))
     (concat (nreverse out))))
 
-(defun efrit-sync-pairing-new (scopes)
+(defun efrit-sync-pairing-new (scopes &optional identity)
   "Open a pairing code granting SCOPES; returns the code \"EFRIT-XXXX-XXXX\".
 Ten base32 characters of /dev/urandom (50 bits); good for
-`efrit-sync-pairing-ttl-seconds'; spent on first use."
+`efrit-sync-pairing-ttl-seconds'; spent on first use.  IDENTITY names
+the person the device belongs to (default the host's own user, see
+`efrit-sync-auth-add-device'); a colleague's device pairs under their
+name, and everything they do is attributed to it."
   (let* ((raw (efrit-sync-auth--base32 (efrit-sync-auth-random-bytes 7)))
          (code (format "EFRIT-%s-%s" (substring raw 0 5) (substring raw 5 10))))
-    (push (list code scopes (time-add (current-time) efrit-sync-pairing-ttl-seconds))
+    (push (list code scopes (time-add (current-time) efrit-sync-pairing-ttl-seconds) identity)
           efrit-sync-auth--pairings)
     code))
 
@@ -327,11 +333,11 @@ Both sides compute it; the code itself never crosses."
      (hmac-sha256 (encode-coding-string transcript 'utf-8) (encode-coding-string code 'utf-8)))))
 
 (defun efrit-sync-pairing-check (proof host-id public-key-line nonce)
-  "Spend the open code whose proof matches PROOF; return its scopes, or nil.
+  "Spend the open code whose proof matches PROOF; return (SCOPES . IDENTITY), or nil.
 Every open code is tried with a constant-time compare, and the code
 that matched is removed; a code that did not match stays (a typo on
 the device costs nothing), but each code is single-use once it
-matched."
+matched.  IDENTITY is nil for the host's own user."
   (efrit-sync-pairing-open-codes)
   (let ((hit (cl-find-if (lambda (p)
                            (efrit-sync-auth-ct-equal
@@ -339,7 +345,7 @@ matched."
                          efrit-sync-auth--pairings)))
     (when hit
       (setq efrit-sync-auth--pairings (delq hit efrit-sync-auth--pairings))
-      (nth 1 hit))))
+      (cons (nth 1 hit) (nth 3 hit)))))
 
 ;;;; The handshake
 
@@ -409,16 +415,17 @@ device) or `failed' (close after sending REPLY, a bye)."
                   (record (efrit-sync-auth-device (efrit-sync-handshake-device-id hs))))
              ;; pairing first: a proof with an open code records the device
              (when (and (stringp proof) (or (null record) (efrit-sync-auth-device-revoked-p record)))
-               (when-let* ((scopes (efrit-sync-pairing-check
-                                    proof (efrit-sync-handshake-host-id hs)
-                                    (efrit-sync-handshake-device-key hs)
-                                    (efrit-sync-handshake-host-nonce hs))))
+               (when-let* ((grant (efrit-sync-pairing-check
+                                   proof (efrit-sync-handshake-host-id hs)
+                                   (efrit-sync-handshake-device-key hs)
+                                   (efrit-sync-handshake-host-nonce hs))))
                  (setq record (efrit-sync-auth-add-device
                                (efrit-sync-handshake-device-key hs)
                                (if (stringp label) label (efrit-sync-handshake-device-id hs))
-                               scopes))
-                 (efrit-log 'info "efrit-sync: paired device %s (%s) with %s"
-                            (alist-get 'id record) (alist-get 'label record) (string-join scopes " "))))
+                               (car grant) (cdr grant)))
+                 (efrit-log 'info "efrit-sync: paired device %s (%s, %s) with %s"
+                            (alist-get 'id record) (alist-get 'label record) (alist-get 'identity record)
+                            (string-join (car grant) " "))))
              (cond
               ((null record) (bye "unknown-device"))
               ((efrit-sync-auth-device-revoked-p record) (bye "revoked"))
@@ -456,10 +463,12 @@ device) or `failed' (close after sending REPLY, a bye)."
    :label (or label (format "%s emacs %d" (system-name) (emacs-pid)))))
 
 (defun efrit-sync-auth-client-hello (hs)
-  "The hello frame to open with; advances HS."
+  "The hello frame to open with; advances HS.
+HS's key, when set beforehand, is the one presented (a reconnecting
+link presents the key it paired with); else this device's."
   (setf (efrit-sync-client-handshake-peer-nonce hs) (efrit-sync-auth-random-bytes 32)
         (efrit-sync-client-handshake-state hs) 'hello-sent)
-  (let ((key (efrit-sync-auth-ensure-key)))
+  (let ((key (or (efrit-sync-client-handshake-key hs) (efrit-sync-auth-ensure-key))))
     (setf (efrit-sync-client-handshake-key hs) key)
     (efrit-sync-wire-frame "hello"
                            "protocol" efrit-sync-protocol-version

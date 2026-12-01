@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Maintainer: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.31.0
+;; Version: 0.33.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience, ai, assistant, claude
 ;; URL: https://github.com/steveyegge/efrit
@@ -313,6 +313,27 @@ Executes all ERT tests and displays results in a buffer."
 ;;;###autoload
 (autoload 'efrit-permissions "efrit-permissions-ui"
   "Edit grants, review policy and limits for every known project." t)
+;;;###autoload
+(autoload 'efrit-complete-mode "efrit-complete"
+  "Ghost-text completion from the model when typing pauses; TAB accepts." t)
+;;;###autoload
+(autoload 'efrit-complete "efrit-complete"
+  "Ask for a completion at point once; shown as ghost text." t)
+;;;###autoload
+(autoload 'efrit-handoff "efrit-handoff"
+  "Start a fresh history from a summary of this conversation (/handoff)." t)
+;;;###autoload
+(autoload 'efrit-fork "efrit-handoff"
+  "A new agent with a copy of this conversation (/fork)." t)
+;;;###autoload
+(autoload 'efrit-timers-show "efrit-timers"
+  "List the timers that may still fire (follow_up / schedule)." t)
+;;;###autoload
+(autoload 'efrit-notes-show "efrit-notes"
+  "Show this project's notes (prefix: every note, replaced ones too)." t)
+;;;###autoload
+(autoload 'efrit-notes-consolidate "efrit-notes"
+  "Ask the model to merge duplicate or stale notes of this project." t)
 ;;;###autoload
 (autoload 'efrit-register-tool "efrit-tool-registry"
   "Offer the model a tool implemented by another package.")

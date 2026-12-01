@@ -223,6 +223,48 @@ Uses `efrit-do--tool-dispatch-table' for lookup."
           (efrit-log 'warn "Unknown tool: %s with input: %S" tool-name tool-input)
           (format "\n[Unknown tool: %s]" tool-name)))))
 
+;;; Room for notices
+;;
+;; A tool's text is followed by notices efrit appends: the new
+;; diagnostics of an edited file, the error-loop warning, the routine
+;; note.  Those are the part the model must read; the tool's own text
+;; is the part it can ask for again.  So the text is cut first, to a
+;; room that leaves the notices space under the cap (superchat's
+;; "room", 0.33.0).
+
+(defcustom efrit-do-tool-result-max-chars 120000
+  "Longest text one tool result carries to the model, notices included.
+The tool's own text is cut to `efrit-do--tool-result-room' so the
+notices appended after it (new diagnostics, the error-loop warning,
+the routine note) fit under this cap.  The tools' own limits
+\(`efrit-do-shell-output-max', `efrit-tool-read-file-max-size',
+`efrit-fetch-url-max-length', …) apply first and are smaller; this is
+the backstop for the rest.  0 disables the cut."
+  :type 'integer
+  :group 'efrit-do)
+
+(defconst efrit-do--tool-result-reserve-max 1000
+  "Most characters kept back for the notices after a tool's text.")
+
+(defun efrit-do--tool-result-room ()
+  "Characters a tool's own text may take under `efrit-do-tool-result-max-chars', or nil.
+A quarter of the cap, at most `efrit-do--tool-result-reserve-max', is
+kept for the notices."
+  (when (> efrit-do-tool-result-max-chars 0)
+    (max 1 (- efrit-do-tool-result-max-chars
+              (min efrit-do--tool-result-reserve-max
+                   (/ efrit-do-tool-result-max-chars 4))))))
+
+(defun efrit-do--fit-tool-result (text)
+  "TEXT cut to the room, with a line that says how much was left out.
+The head is kept: a tool whose tail matters (shell output) already
+kept its tail under its own, smaller limit."
+  (let ((room (efrit-do--tool-result-room)))
+    (if (or (null room) (not (stringp text)) (<= (length text) room))
+        text
+      (format "%s\n[%d more characters left out: this result is longer than %d. Narrow the call (a line range, a pattern, a smaller max) to read the rest.]"
+              (substring text 0 room) (- (length text) room) room))))
+
 (defconst efrit-do--session-complete-marker "[SESSION-COMPLETE: "
   "How `efrit-do--handle-session-complete' begins its string (after whitespace).")
 
@@ -356,16 +398,21 @@ Applies circuit breaker limits to prevent infinite loops."
           (let* ((warning (cdr breaker-check))
                  (result (efrit-diagnostics-baseline-after-tool
                           tool-name tool-input
-                          (condition-case err
-                             (efrit-do--dispatch-tool tool-name tool-input input-str)
-                           ;; The scope sandbox refused and the user
-                           ;; declined to widen it: a distinguished
-                           ;; result the loop engine recognises to end
-                           ;; the turn (like a permission denial)
-                           (efrit-sandbox-denied
-                            (efrit-log 'info "Sandbox denied %s" tool-name)
-                            (concat efrit-sandbox-denied-prefix
-                                    (efrit-sandbox-denied-tool-result (cadr err)))))))
+                          ;; the tool's own text is cut to the room
+                          ;; first, so the notices appended below it
+                          ;; (diagnostics, the loop warning, the
+                          ;; routine note) survive the cap
+                          (efrit-do--fit-tool-result
+                           (condition-case err
+                               (efrit-do--dispatch-tool tool-name tool-input input-str)
+                             ;; The scope sandbox refused and the user
+                             ;; declined to widen it: a distinguished
+                             ;; result the loop engine recognises to end
+                             ;; the turn (like a permission denial)
+                             (efrit-sandbox-denied
+                              (efrit-log 'info "Sandbox denied %s" tool-name)
+                              (concat efrit-sandbox-denied-prefix
+                                      (efrit-sandbox-denied-tool-result (cadr err))))))))
                  ;; Check result for error loops and inject warnings if needed
                  (loop-check (efrit-do--error-loop-check-result result))
                  ;; the same short call sequence for the third time: say

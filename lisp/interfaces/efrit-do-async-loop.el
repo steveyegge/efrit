@@ -137,6 +137,9 @@ Returns the session ID."
     (efrit-sandbox-begin-turn (efrit-session-command session))
     (efrit-review-forget-session session-id)
     (efrit-loop-stall-reset session-id)
+    (efrit-guard-reset session-id)
+    (efrit-lookback-reset session-id)
+    (efrit-provenance-begin-turn session-id (efrit-session-api-messages session))
 
     ;; Store loop state
     (puthash session-id

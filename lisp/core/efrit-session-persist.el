@@ -88,6 +88,45 @@
 
 ;;; Serialization
 
+(defun efrit-session-persist--deferred-json (session)
+  "SESSION's deferred-permission question as a JSON object, or an empty one.
+The pending question is (QUESTION OPTIONS TIME META); only one whose
+META is `efrit-deferred-meta' shaped (kind permission) is kept."
+  (let* ((pending (efrit-repl-session-pending-question session))
+         (meta (nth 3 pending)))
+    (if (and pending (eq (plist-get meta :kind) 'permission))
+        (list (cons "question" (nth 0 pending))
+              (cons "options" (vconcat (nth 1 pending)))
+              (cons "cap" (plist-get meta :cap))
+              (cons "target" (plist-get meta :target))
+              (cons "tool" (plist-get meta :tool))
+              (cons "detail" (or (plist-get meta :detail) ""))
+              (cons "tool_id" (plist-get meta :tool-id))
+              (cons "uses" (vconcat (mapcar (lambda (u)
+                                              (list (cons "id" (nth 0 u)) (cons "name" (nth 1 u))
+                                                    (cons "input" (or (nth 2 u) (make-hash-table :test 'equal)))))
+                                            (plist-get meta :uses)))))
+      (make-hash-table :test 'equal))))
+
+(defun efrit-session-persist--deferred-pending (data)
+  "The pending question a saved \"deferred\" object DATA describes, or nil."
+  (when (and (consp data) (cdr (assoc "question" data)))
+    (list (cdr (assoc "question" data))
+          (append (cdr (assoc "options" data)) nil)
+          (current-time)
+          (list :kind 'permission
+                :cap (cdr (assoc "cap" data))
+                :target (let ((target (cdr (assoc "target" data))))
+                          (if (eq target t) t target))
+                :tool (cdr (assoc "tool" data))
+                :detail (let ((d (cdr (assoc "detail" data)))) (and (stringp d) (not (string-empty-p d)) d))
+                :tool-id (cdr (assoc "tool_id" data))
+                :uses (mapcar (lambda (u)
+                                (list (cdr (assoc "id" u)) (cdr (assoc "name" u))
+                                      (let ((input (cdr (assoc "input" u))))
+                                        (and (consp input) input))))
+                              (append (cdr (assoc "uses" data)) nil))))))
+
 (defun efrit-session-persist--serialize-session (session)
   "Serialize REPL SESSION to JSON-compatible alist."
   (list
@@ -106,6 +145,11 @@
                       (push (cons (substring (symbol-name (car meta)) 1) (cadr meta)) out))
                     (setq meta (cddr meta)))
                   (or (nreverse out) (make-hash-table :test 'equal))))
+   ;; A permission that waits for the user (efrit-deferred, 0.33.0)
+   ;; survives a restart: the question, its options and the batch to
+   ;; run again.  Other pending questions (the model's own, the
+   ;; reviewer's) are not kept: their turn is gone with the loop.
+   (cons "deferred" (efrit-session-persist--deferred-json session))
    
    ;; Conversation history (human-readable)
    (cons "conversation"
@@ -186,6 +230,9 @@
                                         content)))))
                   api-messages-data))
          
+         ;; a permission that waited for the user when Emacs stopped
+         ;; (efrit-deferred): the session comes back waiting on it
+         (pending (efrit-session-persist--deferred-pending (cdr (assoc "deferred" data))))
          ;; Create session
          (session (make-efrit-repl-session
                    :id id
@@ -193,11 +240,12 @@
                    :last-activity last-activity
                    :project-root project
                    :title title
-                   :status status
+                   :status (if pending 'waiting status)
                    :conversation conversation
                    :api-messages api-messages
+                   :pending-question pending
                    :meta meta)))
-    
+
     session))
 
 ;;; I/O Operations

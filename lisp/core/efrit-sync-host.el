@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.31.0
+;; Version: 0.32.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -200,6 +200,8 @@ a peer re-renders the whole message each time."
     ("session.cancel" "session:drive" efrit-sync-host--cmd-cancel)
     ("session.set" "session:drive" efrit-sync-host--cmd-set)
     ("session.new" "session:drive" efrit-sync-host--cmd-new)
+    ;; propose: a line the host's user sends or drops (colleagues)
+    ("session.propose" "session:propose" efrit-sync-host--cmd-propose)
     ;; approve: stand in for the user at a question or a modal prompt
     ("session.answer-question" "session:approve" efrit-sync-host--cmd-answer-question)
     ("prompt.answer" "session:approve" efrit-sync-host--cmd-prompt-answer)
@@ -291,8 +293,22 @@ request cannot take the connection down."
                                                                  (error-message-string err)))))))))
 
 (defun efrit-sync-host--by (peer)
-  "How PEER is named in the transcript: its device label."
-  (efrit-sync-host--peer-name peer))
+  "How PEER is named in the transcript, the prompt mailbox and the grant history.
+One of your own devices is its label; a colleague's device is
+\"IDENTITY via LABEL\", so what they did is theirs wherever it is
+written down (the identity is the one on the device record, set when
+the pairing code was made)."
+  (let* ((record (efrit-sync-peer-record peer))
+         (label (efrit-sync-host--peer-name peer))
+         (identity (alist-get 'identity record)))
+    (if (and (stringp identity) (not (equal identity (user-login-name))))
+        (format "%s via %s" identity label)
+      label)))
+
+(defun efrit-sync-host--colleague-p (peer)
+  "Non-nil when PEER's device belongs to someone other than this user."
+  (let ((identity (alist-get 'identity (efrit-sync-peer-record peer))))
+    (and (stringp identity) (not (equal identity (user-login-name))))))
 
 (defun efrit-sync-host--cmd-send (peer frame)
   "A line from PEER: start a turn, or while one runs steer or queue by `mode'.
@@ -387,6 +403,109 @@ the places the host already works in, it does not name new ones."
         (_ (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "unknown-key")))))))
 
 (declare-function efrit-agent-instance-create "efrit-agent-instances" (&optional root name))
+(declare-function efrit-agent--append-to-conversation "efrit-agent-core" (text &optional properties))
+(declare-function efrit-agent--seal-rendered "efrit-agent-core" (start end))
+(declare-function efrit-agent--insertion-point "efrit-agent-core")
+(declare-function widget-create "wid-edit")
+(declare-function widget-get "wid-edit")
+(defvar efrit-agent-option-widget-map)
+(defvar efrit-agent--conversation-end)
+
+(defvar-local efrit-sync-host--proposals nil
+  "In an agent buffer: the proposals waiting, (ID TEXT BY START END), newest first.")
+
+(defun efrit-sync-host--cmd-propose (peer frame)
+  "PEER proposes a line: it waits in the transcript until the host's user sends or drops it.
+This is `session.send' for a device whose owner may suggest but not
+run things here (`session:propose' without `session:drive'): the text
+shows as a proposal row with Send and Drop buttons, attributed to the
+proposer; Send runs it as the user's own line (so the model, the
+sandbox and the grant history see the host's user, with the proposer
+named in the transcript), Drop removes it.  The proposer's device is
+told which happened."
+  (efrit-sync-host--in-session peer frame
+    (let ((text (efrit-sync-wire-get frame "text")))
+      (cond
+       ((or (not (stringp text)) (string-empty-p (string-trim text)))
+        (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "empty")))
+       (t
+        (let* ((id (format "prop-%d-%d" (float-time) (random 100000)))
+               (by (efrit-sync-host--by peer))
+               (buf (current-buffer)))
+          (efrit-sync-host--draw-proposal id text by peer)
+          (efrit-publish 'proposal `((:session-id . ,(efrit-repl-session-id efrit-agent--repl-session))
+                                     (:proposal-id . ,id) (:text . ,text) (:by . ,by)))
+          (efrit-sync-host--send peer (efrit-sync-host--reply frame "ok" "did" "proposed" "proposal" id))
+          (message "efrit-sync: %s proposes a line in %s (buttons in the buffer)" by (buffer-name buf))))))))
+
+(defun efrit-sync-host--draw-proposal (id text by peer)
+  "Draw proposal ID of TEXT from BY in the current agent buffer, with its buttons."
+  (require 'wid-edit)
+  (let ((buf (current-buffer)) (start nil) (end nil))
+    (let ((inhibit-read-only t) (buffer-undo-list t))
+      (save-excursion
+        (goto-char (efrit-agent--insertion-point))
+        (setq start (point))
+        (insert (propertize (format "  ✎ %s proposes:\n" by) 'face 'efrit-agent-question))
+        (dolist (line (split-string (string-trim-right text) "\n"))
+          (insert (propertize (concat "     " line "\n") 'face 'default)))
+        (insert "     ")
+        (widget-create 'push-button
+                       :keymap efrit-agent-option-widget-map
+                       :notify (lambda (&rest _) (with-current-buffer buf (efrit-sync-host-proposal-send id)))
+                       :help-echo "send this line as your own turn"
+                       :button-face 'efrit-agent-option
+                       :format "%[%v%]" "Send")
+        (insert "  ")
+        (widget-create 'push-button
+                       :keymap efrit-agent-option-widget-map
+                       :notify (lambda (&rest _) (with-current-buffer buf (efrit-sync-host-proposal-drop id)))
+                       :help-echo "drop the proposal"
+                       :button-face 'efrit-agent-option
+                       :format "%[%v%]" "Drop")
+        (insert "\n\n")
+        (setq end (point))
+        (add-text-properties start end (list 'efrit-type 'sync-proposal 'efrit-sync-proposal-id id))
+        (efrit-agent--seal-rendered start end)))
+    (push (list id text by (copy-marker start) (copy-marker end t) peer) efrit-sync-host--proposals)))
+
+(defun efrit-sync-host--take-proposal (id outcome)
+  "Replace proposal ID's row with its OUTCOME line; return (TEXT BY PEER) or nil."
+  (when-let* ((p (assoc id efrit-sync-host--proposals)))
+    (setq efrit-sync-host--proposals (delq p efrit-sync-host--proposals))
+    (pcase-let ((`(,_ ,text ,by ,start ,end ,peer) p))
+      (when (and (marker-position start) (marker-position end))
+        (let ((inhibit-read-only t) (buffer-undo-list t))
+          (save-excursion
+            (delete-region start end)
+            (goto-char start)
+            (let ((s (point)))
+              (insert (propertize (format "  ✎ %s proposed: %s — %s\n\n" by
+                                          (truncate-string-to-width (string-trim text) 60 nil nil "…") outcome)
+                                  'face 'shadow))
+              (add-text-properties s (point) '(efrit-type sync-proposal-done))
+              (efrit-agent--seal-rendered s (point))))))
+      (when (and peer (memq peer efrit-sync-host--peers))
+        (efrit-sync-host--send peer (efrit-sync-wire-frame "proposal" "proposal" id "outcome" outcome)))
+      (list text by peer))))
+
+(defun efrit-sync-host-proposal-send (id)
+  "Send proposal ID as this user's own line: a turn, or a steer/queue while one runs."
+  (interactive (list (or (car (car efrit-sync-host--proposals)) (user-error "No proposal waiting"))))
+  (when-let* ((taken (efrit-sync-host--take-proposal id "sent")))
+    (pcase-let ((`(,text ,by ,_) taken))
+      (efrit-sync-host--note (format "you sent %s's proposal" by))
+      (cond
+       ((efrit-agent--session-busy-p) (efrit-agent-busy-submit-steer text))
+       ((eq efrit-agent--status 'waiting) (efrit-agent--answer-question text))
+       (t (efrit-agent--add-user-message text)
+          (efrit-agent--repl-send text))))))
+
+(defun efrit-sync-host-proposal-drop (id)
+  "Drop proposal ID."
+  (interactive (list (or (car (car efrit-sync-host--proposals)) (user-error "No proposal waiting"))))
+  (when-let* ((taken (efrit-sync-host--take-proposal id "dropped")))
+    (efrit-sync-host--note (format "you dropped %s's proposal" (nth 1 taken)))))
 
 (defun efrit-sync-host--cmd-new (peer frame)
   "PEER opens a new agent instance in one of the host's directories.
@@ -749,17 +868,23 @@ Listens on a Unix socket under `efrit-data-directory'/sync/ (mode
 ;;;; Pairing and devices, for the user
 
 ;;;###autoload
-(defun efrit-sync-pair (&optional scopes)
+(defun efrit-sync-pair (&optional scopes identity)
   "Show a one-time code a new device uses to pair with this host.
 SCOPES default to every scope but `host:admin'; with a prefix
-argument, choose them.  The code is good for
+argument, choose them and name the IDENTITY the device belongs to
+\(empty: yourself).  A colleague's device gets their name: every line,
+answer and grant from it is written down as theirs, and the scopes
+you give them decide what they may do (`session:propose' lets them
+suggest lines you send or drop).  The code is good for
 `efrit-sync-pairing-ttl-seconds' and is put in the kill ring."
   (interactive
-   (list (if current-prefix-arg
-             (completing-read-multiple "Scopes for the new device: " efrit-sync-scopes nil t)
-           (remove "host:admin" efrit-sync-scopes))))
+   (if current-prefix-arg
+       (list (completing-read-multiple "Scopes for the new device: " efrit-sync-scopes nil t)
+             (let ((who (string-trim (read-string (format "Whose device is it? (empty: %s) " (user-login-name))))))
+               (and (not (string-empty-p who)) who)))
+     (list (remove "host:admin" efrit-sync-scopes) nil)))
   (unless efrit-sync-host-mode (efrit-sync-host-mode 1))
-  (let* ((code (efrit-sync-pairing-new scopes))
+  (let* ((code (efrit-sync-pairing-new scopes identity))
          ;; with a TLS listener the code also says where to connect and
          ;; which certificate to expect; an ssh peer may use the plain
          ;; part (`efrit-sync-tls-parse-pairing-code' strips it)
@@ -767,8 +892,9 @@ argument, choose them.  The code is good for
                     (efrit-sync-tls-pairing-code code nil)
                   code)))
     (kill-new shown)
-    (message "efrit-sync: pairing code %s (copied; %d min; grants %s)"
-             shown (/ efrit-sync-pairing-ttl-seconds 60) (string-join scopes " "))
+    (message "efrit-sync: pairing code %s (copied; %d min; grants %s%s)"
+             shown (/ efrit-sync-pairing-ttl-seconds 60) (string-join scopes " ")
+             (if identity (format " to %s" identity) ""))
     shown))
 
 ;;;###autoload
@@ -788,7 +914,10 @@ Separate from the drawing so a test can read it."
               (revoked (efrit-sync-auth-device-revoked-p d)))
          (cons (format "%s %-28s %-14s %-44s %s%s"
                        (cond (revoked "✗") (live "●") (t " "))
-                       (alist-get 'label d)
+                       (let ((identity (alist-get 'identity d)) (label (alist-get 'label d)))
+                         (if (and (stringp identity) (not (equal identity (user-login-name))))
+                             (format "%s (%s)" label identity)
+                           label))
                        (cond (revoked "revoked")
                              (live (format "%d link%s" (length live) (if (cdr live) "s" "")))
                              (t (format "seen %s" (let ((s (alist-get 'last-seen d)))

@@ -667,6 +667,16 @@ EXAMPLES:
                                       ("include_hidden" . (("type" . "boolean") ("description" . "Also names starting with a space (default false)")))
                                       ("max" . (("type" . "integer") ("description" . "Default 200")))))
                       ("required" . []))))
+   (("name" . "buffer_info")
+    ("description" . "One buffer: file, major and minor modes, size, point, narrowing, remote host. With commands=true, the commands its local keymap binds (key, command, first doc line): learn a mode's own commands before driving it with eval_sexp. Read-only; passes the sandbox's buffer check.
+
+EXAMPLES:
+- buffer_info buffer=\"*Group*\" commands=true
+- buffer_info buffer=\"init.el\"")
+    ("input_schema" . (("type" . "object")
+                      ("properties" . (("buffer" . (("type" . "string") ("description" . "Buffer name")))
+                                      ("commands" . (("type" . "boolean") ("description" . "Also list the local keymap's commands (default false)")))))
+                      ("required" . ["buffer"]))))
    (("name" . "buffer_scan")
     ("description" . "Regexp matches with surrounding lines in one buffer, or in every live buffer whose name matches buffer_regexp. Read-only; each buffer passes the sandbox's buffer check. Use it instead of re-search-forward loops in eval_sexp: logs (*efrit-log*, *Messages*), the agent transcript, any buffer.
 

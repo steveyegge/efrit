@@ -258,6 +258,51 @@ are listed in the report."
       (efrit-testdrive--cleanup)
       (setq efrit-testdrive--root nil))))
 
+(ert-deftest test-testdrive-section-13-runs-the-sync-pre-flight-in-batch ()
+  "Section 13 (efrit-sync in one Emacs) runs with a fake model: every step
+passes or skips, none fails.  This is the automated pre-flight of the
+live test plan; it needs ssh-keygen (real signatures) and runs without
+a person."
+  (skip-unless (executable-find "ssh-keygen"))
+  (require 'efrit-agent)
+  (require 'efrit-sync-host)
+  (test-td--fresh
+    (setq efrit-testdrive--root (efrit-testdrive--make-project))
+    (let* ((agent (generate-new-buffer "*efrit[drive-13]*"))
+           (efrit-testdrive--buffer-name (buffer-name agent))
+           (efrit-agent-question-menu nil))
+      (with-current-buffer agent
+        (setq default-directory efrit-testdrive--root)
+        (efrit-agent-mode)
+        (efrit-agent--init-regions) (efrit-agent--setup-regions)
+        (efrit-agent-repl-session agent))
+      (efrit-subscribe t #'efrit-testdrive--on-event)
+      (unwind-protect
+          ;; the fake model: echoes the "Reply with exactly:" text and ends the turn
+          (cl-letf (((symbol-function 'efrit-repl-continue)
+                     (lambda (session input &rest _)
+                       (let ((sid (efrit-repl-session-id session))
+                             (text (if (string-match "Reply with exactly: \\(.*\\)" input) (match-string 1 input) "ok")))
+                         (efrit-repl-session-set-status session 'working)
+                         (run-at-time 0.05 nil
+                                      (lambda ()
+                                        (efrit-publish 'text-delta `((:session-id . ,sid) (:text . ,text)))
+                                        (efrit-publish 'text-end `((:session-id . ,sid)))
+                                        (efrit-repl-session-set-status session 'idle)
+                                        (efrit-publish 'turn-complete `((:session-id . ,sid) (:stop-reason . "end_turn")))))
+                         t))))
+            (efrit-testdrive--section-13)
+            (let ((rs (cl-remove-if-not (lambda (r) (= 13 (car r))) efrit-testdrive--results)))
+              (should (= 5 (length rs)))
+              (dolist (r rs)
+                (when (eq (nth 2 r) 'FAIL) (message "step %s: %s" (nth 1 r) (nth 3 r)))
+                (should (memq (nth 2 r) '(PASS SKIP))))
+              ;; the first four never skip when ssh-keygen is there
+              (should (cl-every (lambda (r) (eq (nth 2 r) 'PASS))
+                                (cl-remove-if (lambda (r) (string-match-p "TLS" (nth 1 r))) rs)))))
+        (efrit-unsubscribe t #'efrit-testdrive--on-event)
+        (kill-buffer agent)))))
+
 (ert-deftest test-testdrive-sections-are-well-formed ()
   (dolist (s efrit-testdrive--sections)
     (should (numberp (car s)))

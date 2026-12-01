@@ -86,7 +86,9 @@ nil: never ask, keep retrying with the last backoff."
     "rate_limit_error" "api_error"
     ;; a gateway dropped the upstream stream before the final event
     "provider_connection_failed" "closed the stream" "ended mid-stream"
-    "connection ended" "stream ended")
+    "connection ended" "stream ended"
+    ;; a well-formed answer with nothing in it (efrit-loop, 0.33.0)
+    "\\`empty response")
   "Error texts that mean the request never got a real answer and may be repeated.")
 
 (defconst efrit-reconnect--permanent-regexps

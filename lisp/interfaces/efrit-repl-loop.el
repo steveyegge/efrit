@@ -203,6 +203,10 @@ Returns the session ID."
          ;; rejections count per turn, not per session
          (efrit-review-forget-session session-id)
          (efrit-loop-stall-reset session-id)
+         (efrit-guard-reset session-id)
+         (efrit-lookback-reset session-id)
+         ;; result ids continue from where the history left them
+         (efrit-provenance-begin-turn session-id (efrit-repl-session-api-messages session))
          (efrit-diagnostics-baseline-begin-turn)
          ;; the user's and the model's own tools, re-read when their
          ;; JSON changed (efrit-tool-defs)
@@ -264,6 +268,41 @@ the retry re-enters the same turn (efrit-reconnect, 0.12.12)."
   (efrit-publish 'thinking-stop `((:session-id . ,(efrit-repl-session-id session)))))
 
 (setq efrit-loop--mark-waiting-function #'efrit-repl-loop--mark-waiting)
+
+;; a tool batch run again after a deferred permission edits the
+;; history (efrit-deferred, 0.33.0)
+(defvar efrit-loop--drop-last-tool-results-function)
+(defvar efrit-loop--rewrite-tool-result-function)
+(setq efrit-loop--drop-last-tool-results-function #'efrit-repl-session-drop-last-tool-results
+      efrit-loop--rewrite-tool-result-function #'efrit-repl-session-rewrite-tool-result)
+
+(defun efrit-repl-loop-resume-after-deferred-answer (session deferred answer &optional on-turn-complete)
+  "Act on ANSWER to the deferred-permission question of SESSION; DEFERRED is the `efrit-deferred'.
+`allow' and `deny' resume the paused turn under a fresh loop entry
+\(the batch runs again, or the model reads the denial), with
+ON-TURN-COMPLETE as the turn's callback; `stop' ends it as
+interrupted.  Returns the answer's kind."
+  (require 'efrit-deferred)
+  (let ((kind (efrit-deferred-answer-kind answer))
+        (session-id (efrit-repl-session-id session)))
+    (if (eq kind 'stop)
+        (progn
+          (efrit-publish 'turn-complete `((:session-id . ,session-id) (:stop-reason . "interrupted")))
+          (efrit-repl-loop--end-turn session "interrupted")
+          (when on-turn-complete (funcall on-turn-complete session "interrupted")))
+      ;; the turn's loop entry went with the pause: a new one, as a
+      ;; continued turn (no new user message; the clock restarts)
+      (efrit-repl-loop--with-session
+       session
+       (lambda ()
+         (efrit-tools--reset-rate-limits)
+         (efrit-do--circuit-breaker-reset)
+         (efrit-sandbox-begin-turn)))
+      (efrit-repl-session-begin-turn session)
+      (efrit-publish 'status `((:session-id . ,session-id) (:status . working)))
+      (puthash session-id (list session on-turn-complete 0) efrit-repl-loop--active)
+      (efrit-loop-answer-deferred session efrit-repl-loop--adapter deferred answer))
+    kind))
 
 (defun efrit-repl-loop-resume-after-reconnect-answer (session answer)
   "Act on ANSWER to the connectivity question; non-nil when the turn resumes here.
@@ -531,7 +570,11 @@ refused with \"busy\" (2026-09-27); or the entry exists but never
 sent a request (`efrit-repl-loop--entry-dead-p', 2026-10-21).  Ending
 the turn publishes `status' and `turn-complete' as an interruption,
 so subscribers (a batch driver) hear it too.  Steering that was never
-delivered becomes queued input, as at a normal turn end."
+delivered becomes queued input, as at a normal turn end.  A tool call
+the dead turn left without a result is answered now
+\(`efrit-repl-session-repair-tool-results'): the model reads that it
+may have had effects, and the note names it, before anyone sends the
+next input (0.33.0)."
   (when (and session
              (eq (efrit-repl-session-status session) 'working)
              (or (not (efrit-repl-loop-active-p session))
@@ -539,6 +582,7 @@ delivered becomes queued input, as at a normal turn end."
     (efrit-log 'warn "REPL session %s: working with no live loop; ending the stale turn"
                (efrit-repl-session-id session))
     (efrit-repl-loop-abandon-turn session)
+    (efrit-repl-session-repair-tool-results session)
     t))
 
 (provide 'efrit-repl-loop)

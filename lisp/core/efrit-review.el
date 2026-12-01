@@ -372,11 +372,18 @@ Content is a string, or a vector of blocks; only text blocks count."
       (substring text (match-end 0))
     text))
 
+(declare-function efrit-lookback-frame-p "efrit-lookback" (text))
+
 (defun efrit-review--last-request-index (messages)
   "Index in MESSAGES (a list) of the user's last real message, or nil.
-Tool results are role user too but carry no request."
+Tool results are role user too but carry no request; so is the note
+efrit adds when the judge lets a turn go on past the round limit
+\(efrit-lookback, 0.33.0)."
   (cl-position-if (lambda (m) (and (equal (alist-get 'role m) "user")
-                                   (efrit-review--message-text m)))
+                                   (let ((text (efrit-review--message-text m)))
+                                     (and text
+                                          (not (and (fboundp 'efrit-lookback-frame-p)
+                                                    (efrit-lookback-frame-p text)))))))
                   messages :from-end t))
 
 (defun efrit-review-user-intent (messages)
@@ -479,15 +486,19 @@ The latest steps are the ones a proposed call usually completes."
             ((vectorp v) (format "%d items" (length v)))
             (t nil)))))
 
-(defun efrit-review-turn-recap (messages)
+(declare-function efrit-provenance-id-for-tool-use "efrit-provenance" (session-id tool-id))
+
+(defun efrit-review-turn-recap (messages &optional session-id)
   "What the agent did earlier in this turn: its text and tool calls, in order.
 Walks MESSAGES back to the user's last real message (not a tool
 result), then forward: assistant text blocks are quoted, tool_use
-blocks become one line each (name and target).  Cut to
-`efrit-review-recap-max-chars' from the end.  nil when the turn has no
-earlier steps.  The reviewer judged a removal from custom.el as
-unasked-for when it was the second half of a move whose first half,
-an addition to libraries.el, had run two calls before (2026-10-20)."
+blocks become one line each (name and target, and the result id the
+model read when SESSION-ID is given, so \"per #12\" in its words can
+be checked).  Cut to `efrit-review-recap-max-chars' from the end.
+nil when the turn has no earlier steps.  The reviewer judged a removal
+from custom.el as unasked-for when it was the second half of a move
+whose first half, an addition to libraries.el, had run two calls
+before (2026-10-20)."
   (let* ((list (append messages nil))
          (start (efrit-review--last-request-index list))
          (turn (and start (nthcdr (1+ start) list)))
@@ -507,8 +518,13 @@ an addition to libraries.el, had run two calls before (2026-10-20)."
                  ((equal type "tool_use")
                   (let* ((name (if (hash-table-p block) (gethash "name" block) (alist-get 'name block)))
                          (input (if (hash-table-p block) (gethash "input" block) (alist-get 'input block)))
-                         (target (efrit-review--tool-use-target input)))
-                    (push (format "- %s%s" name (if target (format " %s" target) "")) lines)))))))))))
+                         (id (if (hash-table-p block) (gethash "id" block) (alist-get 'id block)))
+                         (target (efrit-review--tool-use-target input))
+                         (result-id (and session-id id (fboundp 'efrit-provenance-id-for-tool-use)
+                                         (efrit-provenance-id-for-tool-use session-id id))))
+                    (push (format "- %s%s%s" name (if target (format " %s" target) "")
+                                  (if result-id (format " -> #%d" result-id) ""))
+                          lines)))))))))))
     (when lines
       (let ((text (string-join (nreverse (cl-remove-if #'string-empty-p lines)) "\n")))
         (if (> (length text) efrit-review-recap-max-chars)
@@ -899,7 +915,7 @@ the calls in the reviewer's view and never decide anything."
   "The review request proper; see `efrit-review-turn'.  ADVISOR-LINES per call, or nil."
   (let* ((intent (efrit-review-user-intent messages))
          (conversation (efrit-review-conversation-recap messages))
-         (recap (efrit-review-turn-recap messages))
+         (recap (efrit-review-turn-recap messages session-id))
          (proposer (efrit-review--proposer-text content))
          (batch (efrit-review-describe-batch content advisor-lines))
          ;; the calls, not the batch's lines: FLAG, SANDBOX and ADVISOR

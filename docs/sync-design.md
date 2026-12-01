@@ -724,6 +724,31 @@ Done in 0.31.0 (§5): `efrit-crdt.el`, `efrit-sync-share.el`, the
 `buffer.*` host commands and `buf.*` frames, both directions. Tests:
 `test-crdt.el` (9), `test-sync-share.el` (9).
 
+Done in 0.32.0: follow mode and the shared-buffer list; `efrit-unshare-buffer`
+from the peer that shared; the doctor's Sync layer and test-drive
+section 13 (the automated pre-flight); the first colleagues slice:
+identity on the pairing code and the device record, `IDENTITY via
+LABEL` attribution, `session:propose` with Send/Drop rows on the host.
+Tests: `test-sync-share.el` (11), `test-sync-host.el` (8),
+`test-testdrive.el` (+1).
+
+Done in 0.33.0 (after a review of ethermacs, an Etherpad client):
+links reconnect with exponential backoff (2 s doubling to 60 s, 30
+attempts, reset on welcome; never after `efrit-sync-disconnect` or a
+refusal), a 20 s handshake stall closes the link, the same link object
+comes back and its peer buffers and replicas subscribe again
+(`efrit-sync-link-state-functions`); replicas keep an outbox while the
+link is down and re-apply and send it on the host's fresh snapshot; the
+host keeps a dropped peer's site number for the same device and keeps
+a relayed share for the owner's return (60 s grace); edits go out as
+one `ops` array per typing pause (100 ms idle, 2 s hard), both
+directions, flat fields kept for a single op; author colours by CRDT
+site, who-here, a check command (`buffer.digest`), a wire debug switch;
+`test-sync-live.el` runs the peer side against a real host when
+`EFRIT_TEST_SYNC_HOST` names it.  Tests: `test-sync-share.el` (18),
+`test-sync-host.el` (10), `test-sync-live.el` (3, env-gated),
+`test-testdrive.el` section 13 (+1 step).
+
 1. **0.26 sync-core (L0 + L1 read)**: key, pairing, ssh transport over a
    Unix socket, handshake, scopes, revocation UI; event log + snapshot;
    `session.subscribe`; peer renders the agent buffer read-only, follows
@@ -746,9 +771,11 @@ Done in 0.31.0 (§5): `efrit-crdt.el`, `efrit-sync-share.el`, the
 6. **0.31 shared editing (L2)** (done): CRDT text, cursors, digest
    re-sync, mode allowlist, process-buffer refusal, the reverse
    direction through a host relay. Not done: follow mode.
-7. Later: second identity class (colleagues): identity on the device
-   record, per-identity scopes, attribution in the reviewer's facts, a
-   "propose, owner sends" mode like t3's guest links.
+7. Colleagues: identity on the device record, per-identity scopes,
+   attribution everywhere, a "propose, owner sends" mode like t3's
+   guest links (first slice done in 0.32.0: identity at pairing,
+   `IDENTITY via LABEL`, `session:propose`). Not done: per-identity
+   policy beyond scopes, a colleague's own view of their proposals.
 
 Order rationale: 1–2 are the daily win and prove the event model; 3 is
 needed before any non-ssh device; 4 and 5 are independent of each other

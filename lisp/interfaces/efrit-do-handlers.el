@@ -1318,8 +1318,13 @@ TOOL-INPUT contains buffer name to get info about."
   (or (efrit-do--validate-hash-table tool-input "buffer_info")
       (efrit-do--validate-required tool-input "buffer_info" "buffer")
       (let* ((buffer (gethash "buffer" tool-input))
-             (args `((buffer . ,buffer))))
-        (format "\n[%s]" (efrit-tool-buffer-info args)))))
+             (args `((buffer . ,buffer) (commands . ,(gethash "commands" tool-input))))
+             (result (efrit-tool-buffer-info args)))
+        ;; the alist as JSON, as the other read tools answer; the old
+        ;; "[((name . …))]" print was hard for the model to read
+        (if (stringp result)
+            (format "\n[%s]" result)
+          (efrit-do--format-tool-result result "Buffer Info")))))
 
 (defun efrit-do--handle-editor-state (tool-input)
   "Handle editor_state: return the editor-context snapshot.

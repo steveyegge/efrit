@@ -675,6 +675,134 @@ carries a cache_control block, which is the caching probe."
                (not (symbol-value 'efrit-enable-global-keymap)))
       (efrit-doctor--info "Global keymap disabled" "Set efrit-enable-global-keymap or bind M-x efrit yourself."))))
 
+;;; Sync: several Emacsen, TLS, T3 Code, shared buffers
+
+(declare-function efrit-sync-auth-directory "efrit-sync-auth")
+(declare-function efrit-sync-auth-key-file "efrit-sync-auth")
+(declare-function efrit-sync-auth-public-key "efrit-sync-auth")
+(declare-function efrit-sync-auth-fingerprint "efrit-sync-auth" (public-key-line))
+(declare-function efrit-sync-auth-devices "efrit-sync-auth")
+(declare-function efrit-sync-auth-device-scopes "efrit-sync-auth" (record))
+(declare-function efrit-sync-auth-device-revoked-p "efrit-sync-auth" (record))
+(declare-function efrit-sync-host-socket-path "efrit-sync-host")
+(declare-function efrit-sync-host-peers "efrit-sync-host")
+(declare-function efrit-sync-tls-bind-allowed-p "efrit-sync-tls" (address))
+(declare-function efrit-sync-tls-certificate-file "efrit-sync-tls")
+(declare-function efrit-sync-tls-certificate-fingerprint "efrit-sync-tls")
+(declare-function efrit-sync-peer-links "efrit-sync-peer")
+(declare-function efrit-sync-link-name "efrit-sync-peer" (link))
+(declare-function efrit-sync-link-scopes "efrit-sync-peer" (link))
+(declare-function efrit-sync-share-names "efrit-sync-share")
+(defvar efrit-sync-host-mode)
+(defvar efrit-sync-ssh-keygen)
+(defvar efrit-sync-tls-bind)
+(defvar efrit-sync-tls-port)
+(defvar efrit-sync-tls--listener)
+(defvar efrit-sync-socat-program)
+(defvar efrit-sync-openssl-program)
+(defvar efrit-data-directory)
+
+(defun efrit-doctor--program-version (program &rest args)
+  "The first line PROGRAM prints with ARGS, or nil when it is not found or fails."
+  (when-let* ((exe (executable-find program)))
+    (with-temp-buffer
+      (when (zerop (apply #'call-process exe nil t nil args))
+        (string-trim (buffer-substring (point-min) (line-end-position)))))))
+
+(defun efrit-doctor--check-sync ()
+  "The pieces the sync layers need, in the order the live test plan uses them."
+  (efrit-doctor--layer "Sync"
+    (if (not (require 'efrit-sync-auth nil t))
+        (efrit-doctor--info "efrit-sync not loadable" "lisp/core/efrit-sync-*.el missing; the several-Emacsen features are off.")
+      ;; ssh-keygen -Y: OpenSSH 8.1 (2019) or later
+      (let ((ver (or (efrit-doctor--program-version "ssh" "-V") "")))
+        (cond
+         ((not (executable-find efrit-sync-ssh-keygen))
+          (efrit-doctor--fail (format "%s not found" efrit-sync-ssh-keygen)
+                              "Device keys and handshake signatures use ssh-keygen -Y.  Install OpenSSH 8.1+."))
+         ((and (string-match "OpenSSH_\\([0-9]+\\)\\.\\([0-9]+\\)" ver)
+               (version< (format "%s.%s" (match-string 1 ver) (match-string 2 ver)) "8.1"))
+          (efrit-doctor--fail (format "OpenSSH too old for ssh-keygen -Y (%s)" ver) "Needs 8.1 or later."))
+         (t (efrit-doctor--ok (format "ssh-keygen with -Y sign/verify (%s)" (if (string-empty-p ver) "version unknown" ver))))))
+      ;; the device key
+      (let ((key (efrit-sync-auth-key-file)))
+        (if (not (file-exists-p key))
+            (efrit-doctor--info "No device key yet" "Made on the first efrit-sync-host-mode or efrit-sync-connect.")
+          (let ((modes (file-modes key)))
+            (if (/= 0 (logand modes #o077))
+                (efrit-doctor--fail (format "Device key %s is mode %o" (abbreviate-file-name key) modes)
+                                    "The private key must be 0600." "chmod 600" (lambda () (set-file-modes key #o600)))
+              (efrit-doctor--ok (format "Device key %s" (efrit-sync-auth-fingerprint (efrit-sync-auth-public-key)))
+                                (abbreviate-file-name key))))))
+      ;; the host side
+      (when (require 'efrit-sync-host nil t)
+        (let ((path (efrit-sync-host-socket-path)))
+          (if (bound-and-true-p efrit-sync-host-mode)
+              (let ((modes (and (file-exists-p path) (file-modes path))))
+                (if (and modes (/= 0 (logand modes #o077)))
+                    (efrit-doctor--fail (format "Host socket %s is mode %o" (abbreviate-file-name path) modes)
+                                        "Anyone on this machine could connect; it must be 0600.")
+                  (efrit-doctor--ok (format "Hosting on %s, %d peer(s) connected" (abbreviate-file-name path)
+                                            (length (efrit-sync-host-peers))))))
+            (efrit-doctor--info "Not hosting" (format "M-x efrit-sync-host-mode listens on %s" (abbreviate-file-name path)))))
+        (let* ((devices (efrit-sync-auth-devices))
+               (live (cl-remove-if #'efrit-sync-auth-device-revoked-p devices)))
+          (if (null devices)
+              (efrit-doctor--info "No paired devices" "M-x efrit-sync-pair shows a code for another Emacs or for efrit-acp.")
+            (efrit-doctor--ok (format "%d paired device(s), %d revoked" (length live) (- (length devices) (length live)))
+                              (mapconcat (lambda (d) (format "%s: %s" (alist-get 'label d)
+                                                             (string-join (efrit-sync-auth-device-scopes d) " ")))
+                                         live "\n")))))
+      ;; TLS, when asked for
+      (when (and (boundp 'efrit-sync-tls-bind) efrit-sync-tls-bind (require 'efrit-sync-tls nil t))
+        (cond
+         ((not (efrit-sync-tls-bind-allowed-p efrit-sync-tls-bind))
+          (efrit-doctor--fail (format "efrit-sync-tls-bind is %s" efrit-sync-tls-bind)
+                              "Every-interface addresses are refused; use a loopback or VPN address of this machine."))
+         ((not (executable-find efrit-sync-socat-program))
+          (efrit-doctor--fail (format "%s not found" efrit-sync-socat-program) "The TLS listener is socat in front of the Unix socket."))
+         ((not (executable-find efrit-sync-openssl-program))
+          (efrit-doctor--fail (format "%s not found" efrit-sync-openssl-program) "The self-signed certificate is made with openssl."))
+         (t
+          (efrit-doctor--ok (format "TLS listener %s:%d (%s)" efrit-sync-tls-bind efrit-sync-tls-port
+                                    (if (and (boundp 'efrit-sync-tls--listener) (process-live-p efrit-sync-tls--listener)) "up" "not running"))
+                            (if (file-exists-p (efrit-sync-tls-certificate-file))
+                                (format "certificate fingerprint %s…" (substring (efrit-sync-tls-certificate-fingerprint) 0 16))
+                              "no certificate yet; made when the listener starts"))
+          (unless (gnutls-available-p)
+            (efrit-doctor--warn "This Emacs has no GnuTLS" "It can host over TLS (socat does the TLS) but cannot connect to a TLS host.")))))
+      ;; the peer side
+      (when (require 'efrit-sync-peer nil t)
+        (let ((links (efrit-sync-peer-links)))
+          (when links
+            (efrit-doctor--ok (format "%d link(s) up" (length links))
+                              (mapconcat (lambda (l) (format "%s: %s" (efrit-sync-link-name l)
+                                                             (string-join (efrit-sync-link-scopes l) " ")))
+                                         links "\n")))))
+      ;; shared buffers
+      (when (and (require 'efrit-sync-share nil t) (efrit-sync-share-names))
+        (efrit-doctor--ok (format "Sharing %s" (string-join (efrit-sync-share-names) ", "))))
+      ;; T3 Code: what the client and the provider shim need
+      (let ((t3dir (expand-file-name "t3" efrit-data-directory)))
+        (when (file-directory-p t3dir)
+          (let ((creds (directory-files t3dir nil "\\.json\\'")))
+            (dolist (f creds)
+              (let ((modes (file-modes (expand-file-name f t3dir))))
+                (when (/= 0 (logand modes #o077))
+                  (efrit-doctor--fail (format "T3 token %s is mode %o" f modes) "Access tokens must be 0600."))))
+            (when creds
+              (efrit-doctor--ok (format "T3 Code token(s) for %s" (mapconcat #'file-name-sans-extension creds ", ")))))))
+      (let ((shim (and (locate-library "efrit")
+                       (expand-file-name "../bin/efrit-acp" (file-name-directory (locate-library "efrit"))))))
+        (cond
+         ((not (and shim (file-exists-p shim)))
+          (efrit-doctor--info "No bin/efrit-acp" "The T3 Code provider shim is not in this checkout (it is not part of the repository)."))
+         ((not (file-executable-p shim))
+          (efrit-doctor--fail "bin/efrit-acp is not executable" "T3 spawns it directly." "chmod +x" (lambda () (set-file-modes shim #o755))))
+         ((not (executable-find "python3"))
+          (efrit-doctor--fail "python3 not found" "bin/efrit-acp is a Python 3 script."))
+         (t (efrit-doctor--ok (format "bin/efrit-acp with %s" (or (efrit-doctor--program-version "python3" "--version") "python3")))))))))
+
 ;;; Report
 
 (defun efrit-doctor--insert-report (live)
@@ -749,6 +877,7 @@ endpoint, model and prompt-caching setting work end to end."
   (efrit-doctor--check-context)
   (efrit-doctor--check-emacs-index)
   (efrit-doctor--check-ui)
+  (efrit-doctor--check-sync)
   (with-current-buffer (get-buffer-create "*efrit-doctor*")
     (let ((inhibit-read-only t))
       (erase-buffer)

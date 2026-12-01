@@ -131,5 +131,29 @@
       (should (eq (efrit-tool-result-status r) 'ok))
       (should (equal (efrit-tool-result-text r) "ran")))))
 
+(ert-deftest efrit-tool-result-room-keeps-notices-under-the-cap ()
+  "The tool's own text is cut to the room (the cap minus a reserve for
+notices); a notice appended after the cut still fits under the cap;
+0 disables the cut (0.33.0)."
+  (let ((efrit-do-tool-result-max-chars 4000))
+    ;; a quarter of 4000 is 1000, the reserve's ceiling too
+    (should (= 3000 (efrit-do--tool-result-room)))
+    (should (equal "short" (efrit-do--fit-tool-result "short")))
+    (let* ((long (make-string 5000 ?x))
+           (cut (efrit-do--fit-tool-result long))
+           (notice "\n[new diagnostics in a.el since your first edit this turn (1): 3: error: void-variable y]"))
+      (should (< (length cut) 3200))
+      (should (string-prefix-p (make-string 3000 ?x) cut))
+      (should (string-match-p "2000 more characters left out" cut))
+      ;; what the dispatcher appends after the cut stays under the cap
+      (should (<= (length (concat cut notice)) 4000))))
+  (let ((efrit-do-tool-result-max-chars 100000))
+    ;; the reserve is capped at 1000, not a quarter of a large cap
+    (should (= 99000 (efrit-do--tool-result-room))))
+  (let ((efrit-do-tool-result-max-chars 0))
+    (should-not (efrit-do--tool-result-room))
+    (let ((long (make-string 5000 ?x)))
+      (should (eq long (efrit-do--fit-tool-result long))))))
+
 (provide 'test-efrit-result-struct)
 ;;; test-efrit-result-struct.el ends here

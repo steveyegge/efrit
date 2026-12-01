@@ -196,6 +196,20 @@ transports publish deltas, the non-streaming one as a single delta)."
   (when-let* ((session (efrit-transcript--session event)))
     (efrit-transcript--append session (format "\n**error:** %s\n" (alist-get :message event)))))
 
+(defun efrit-transcript--on-sources (event)
+  "The answer's references, as efrit resolved them (efrit-provenance, 0.33.0)."
+  (when-let* ((session (efrit-transcript--session event)))
+    (efrit-transcript--flush-answer session)
+    (let ((refs (alist-get :refs event)) (dropped (or (alist-get :dropped event) 0)))
+      (efrit-transcript--append
+       session (format "\n_sources: %s%s_\n"
+                       (if refs
+                           (mapconcat (lambda (r) (format "#%d %s%s" (plist-get r :id) (plist-get r :tool)
+                                                          (if (plist-get r :target) (format " %s" (plist-get r :target)) "")))
+                                      refs ", ")
+                         "none of this turn")
+                       (if (> dropped 0) (format "; %d dropped" dropped) ""))))))
+
 (defconst efrit-transcript--subscriptions
   '((turn-start . efrit-transcript--on-turn-start)
     (steer . efrit-transcript--on-steer)
@@ -205,6 +219,7 @@ transports publish deltas, the non-streaming one as a single delta)."
     (text-end . efrit-transcript--on-text-end)
     (turn-complete . efrit-transcript--on-turn-complete)
     (question . efrit-transcript--on-question)
+    (sources . efrit-transcript--on-sources)
     (error . efrit-transcript--on-error))
   "What the transcript listens to: (EVENT . HANDLER).")
 

@@ -57,6 +57,10 @@
 (defvar efrit-review--last-vouch)
 (require 'efrit-events)
 (require 'efrit-result-struct)
+(require 'efrit-guard)
+(require 'efrit-provenance)
+(require 'efrit-lookback)
+(require 'efrit-deferred)
 
 (declare-function efrit-api-stream-request "efrit-api-stream")
 (defvar efrit-api-streaming)
@@ -185,6 +189,23 @@ the next API request."
            session adapter "session-timeout"
            (format "Session timed out after %.0fs (limit: %ds, see efrit-session-timeout)"
                    elapsed timeout)))
+         ;; At the cap and nobody raised it: one request more, with no
+         ;; tools, for a look-back (efrit-lookback, 0.33.0); the
+         ;; response handler reads its status.  The turn's last request
+         ;; of all is not followed by another.
+         ((and (> max-iterations 0) (>= iteration-count max-iterations)
+               (efrit-lookback-wanted-p session-id))
+          (efrit-log 'warn "%s %s hit iteration limit (%d); asking for a look-back"
+                     name session-id max-iterations)
+          (efrit-lookback-begin session-id
+                                (efrit-lookback-task-text (funcall (efrit-loop-adapter-messages-fn adapter) session)))
+          (puthash session-id
+                   (append (list session (nth 1 loop-state) (1+ iteration-count))
+                           (nthcdr 3 loop-state))
+                   (efrit-loop-adapter-state-hash adapter))
+          (efrit-publish 'api-request `((:session-id . ,session-id)
+                                        (:iteration . ,(1+ iteration-count))))
+          (efrit-loop--send-request session adapter))
          ((and (> max-iterations 0) (>= iteration-count max-iterations))
           (efrit-log 'warn "%s %s hit iteration limit (%d)"
                      name session-id max-iterations)
@@ -226,15 +247,41 @@ the next API request."
                     (funcall (efrit-loop-adapter-id-fn adapter) session) msg)
          (efrit-loop--finish session adapter "elisp-error" msg))))))
 
+(defconst efrit-loop-empty-response-error
+  "empty response: the model returned no content (no text, no tool call); connection ended"
+  "The error text an empty response is turned into.
+Worded so `efrit-reconnect-transient-p' matches it: a gateway that
+dropped the stream mid-way answers this way, and the request is worth
+sending again (superchat's `empty' failure kind, 0.33.0).")
+
+(defun efrit-loop--empty-response-p (response)
+  "Non-nil when RESPONSE is well-formed but carries nothing at all.
+A cancelled or partial stream is not empty: what arrived is kept."
+  (and (hash-table-p response)
+       (not (efrit-response-partial-p response))
+       (let ((content (efrit-response-content response)))
+         (or (null content) (zerop (length content))
+             (cl-every (lambda (item)
+                         (and (hash-table-p item)
+                              (equal (gethash "type" item) "text")
+                              (string-empty-p (string-trim (or (gethash "text" item) "")))))
+                       (append content nil))))))
+
 (defun efrit-loop--call-api (session adapter messages)
   "Call ADAPTER's api-call function for SESSION with MESSAGES.
 A failure in transit is handed to efrit-reconnect, which retries the
 same request after a pause and asks the user when its budget is spent;
-the turn's work stays in the session.  Other errors end the turn."
+the turn's work stays in the session.  Other errors end the turn.  An
+empty response counts as a failure in transit (0.33.0)."
   (funcall (efrit-loop-adapter-api-call-fn adapter)
      session
      messages
      (lambda (response error)
+       (when (and (not error) (efrit-loop--empty-response-p response))
+         (efrit-log 'warn "%s %s: empty response; treated as a transport failure"
+                    (efrit-loop-adapter-name adapter)
+                    (funcall (efrit-loop-adapter-id-fn adapter) session))
+         (setq error efrit-loop-empty-response-error response nil))
        (if error
            (let ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session)))
              (unless (and (require 'efrit-reconnect nil t)
@@ -332,6 +379,9 @@ engine has no view of which interface owns them."
                   (truncate-string-to-width (format "%s" session-id) 12 nil nil "…")
                   (length messages)))
          (system-prompt (funcall (efrit-loop-adapter-system-prompt-fn adapter) session-id))
+         ;; the look-back request offers no tool: the model must answer
+         ;; in text (efrit-lookback, 0.33.0)
+         (looking (eq (efrit-lookback-phase session-id) 'looking))
          (request-data
           ;; the session's own model when it chose one (the header's
           ;; model button, /model), else the default (0.23.0)
@@ -339,8 +389,9 @@ engine has no view of which interface owns them."
             ("max_tokens" . ,efrit-default-max-tokens)
             ("messages" . ,(efrit-api-cacheable-messages messages))
             ("system" . ,(efrit-api-cacheable-system system-prompt))
-            ("tools" . ,(efrit-api-cacheable-tools
-                         (funcall (efrit-loop-adapter-tools-fn adapter)))))))
+            ,@(unless looking
+                `(("tools" . ,(efrit-api-cacheable-tools
+                               (funcall (efrit-loop-adapter-tools-fn adapter)))))))))
     ;; Call efrit-api-request-async directly rather than via
     ;; efrit-executor--api-request: the executor's error handler ends
     ;; the progress session generically and invokes the success
@@ -476,6 +527,11 @@ response's stop_reason."
                                              (:text . ,(gethash "text" item))))))))
         (efrit-publish 'text-end `((:session-id . ,session-id))))
       (pcase stop-reason
+        ;; the look-back at the round limit came back (efrit-lookback,
+        ;; 0.33.0): its status ends the turn, or a judge decides
+        ;; whether it goes on when nobody is there
+        ((guard (eq (efrit-lookback-phase session-id) 'looking))
+         (efrit-loop--handle-look-back session adapter content))
         ;; no tool call and nothing new said, several rounds running:
         ;; the model is going round in circles; stop and say so
         ((guard (and content (efrit-loop--stalled-p session-id content)))
@@ -535,6 +591,9 @@ response's stop_reason."
            (efrit-loop--finish session adapter "end_turn"))
           (t
            (efrit-log 'info "%s %s: Claude ended turn" name session-id)
+           ;; the answer's Sources line names the results it rests on
+           ;; (efrit-provenance, 0.33.0)
+           (efrit-provenance-note-answer session-id content)
            (when-let* ((fn (efrit-loop-adapter-on-end-turn-fn adapter)))
              (funcall fn session content))
            (efrit-loop--finish session adapter "end_turn"))))
@@ -558,6 +617,57 @@ response's stop_reason."
          (efrit-loop--finish session adapter "unknown-stop-reason"
                              (format "API returned unrecognized stop reason: %S"
                                      stop-reason)))))))
+
+;;; The round limit: look-back and judge (efrit-lookback)
+
+(defun efrit-loop--handle-look-back (session adapter content)
+  "SESSION's look-back CONTENT arrived: end the turn by its status, or ask the judge.
+`finished' and `blocked' end the turn with the look-back as the answer
+\(end_turn; blocked also asks the user through the adapter's question
+seam when it has one).  `continue' or no status: with somebody there,
+the turn ends and the user decides; with prompts answered by policy,
+the judge decides, and CONTINUE lets the turn go on with the cap raised
+by one step."
+  (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
+         (text (efrit-lookback-content-text content))
+         (status (efrit-lookback-note-answer session-id text)))
+    ;; the look-back is the answer: it goes into the history as the
+    ;; model's message either way
+    (when-let* ((fn (efrit-loop-adapter-on-end-turn-fn adapter)))
+      (funcall fn session content))
+    (cond
+     ((memq status '(finished blocked))
+      (efrit-loop--finish session adapter "end_turn"))
+     ((efrit-lookback-judge-wanted-p session-id)
+      (when (efrit-loop-adapter-thinking-p adapter)
+        (efrit-publish 'thinking-start `((:session-id . ,session-id) (:label . "judging..."))))
+      (efrit-lookback-ask-judge
+       session-id
+       (lambda (verdict why)
+         (efrit-loop--run-as-session
+          session adapter
+          (lambda ()
+            (when (efrit-loop-adapter-thinking-p adapter)
+              (efrit-publish 'thinking-stop `((:session-id . ,session-id))))
+            (when (efrit-loop--session-active-p session adapter)
+              (efrit-lookback-note-verdict session-id verdict why)
+              (if (eq verdict 'continue)
+                  (let ((note (efrit-lookback-go-on session-id))
+                        ;; the look-back itself used an iteration past
+                        ;; the cap: the step counts from what was used,
+                        ;; or the raised cap is reached at once
+                        (used (or (nth 2 (gethash session-id (efrit-loop-adapter-state-hash adapter))) 0)))
+                    ;; one step more, this turn only; the next cap asks
+                    ;; (or judges) again
+                    (efrit-limits-set 'max-iterations (+ used efrit-limits-continue-step) 'once
+                                      (efrit-limits-project-root))
+                    (funcall (efrit-loop-adapter-add-tool-results-fn adapter) session
+                             (list `((type . "text") (text . ,note))))
+                    (funcall (efrit-loop-adapter-continue-fn adapter) session))
+                (efrit-loop--finish session adapter "end_turn"))))))))
+     (t
+      ;; somebody is there: the look-back says what is left, they decide
+      (efrit-loop--finish session adapter "end_turn")))))
 
 ;;; Review before execution
 
@@ -696,6 +806,110 @@ so the agent buffer shows the menu and the next input is the answer."
                                        (:reason . ,reason) (:batch . ,batch)))
     (efrit-loop--finish session adapter "waiting-for-user")))
 
+;;; A permission nobody could grant (efrit-deferred)
+;;
+;; The sandbox, with prompts answered by policy, kept a request for
+;; the user instead of denying it.  The batch's results are recorded
+;; (the deferred call says it waits, the calls after it say they were
+;; not run), the turn pauses as it does on the model's question, and
+;; the user's answer runs the batch again: allow once, or deny and let
+;; the model go on, or stop.
+
+(defvar efrit-loop--replaying (make-hash-table :test 'equal)
+  "Session ids whose tool batch is being run again after a deferred permission.
+The assistant message is already in the history, and the results of
+the first run are replaced.")
+
+(defun efrit-loop--replaying-p (session-id)
+  (gethash session-id efrit-loop--replaying))
+
+(defun efrit-loop--set-replaying (session-id value)
+  (if value (puthash session-id t efrit-loop--replaying)
+    (remhash session-id efrit-loop--replaying)))
+
+(defvar efrit-loop--drop-last-tool-results-function nil
+  "Function (SESSION) that removes the last tool-results message from SESSION's history.
+Set by the REPL adapter; a replay needs it.")
+
+(defun efrit-loop--drop-last-tool-results (session adapter)
+  "Remove SESSION's last tool-results message, so the replay's results take its place."
+  (if efrit-loop--drop-last-tool-results-function
+      (funcall efrit-loop--drop-last-tool-results-function session)
+    (efrit-log 'warn "%s: no way to drop the last tool results; the replay appends"
+               (efrit-loop-adapter-name adapter))))
+
+(defun efrit-loop--pause-on-deferred (session adapter deferred)
+  "Pause SESSION's turn on DEFERRED, an `efrit-deferred': a question for the user.
+The question is kept on the session with the batch (it survives a
+restart with the session file), published for the agent buffer and
+any watcher, and the turn ends waiting-for-user."
+  (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
+         (question (efrit-deferred-question deferred))
+         (options efrit-deferred-options))
+    (efrit-log 'info "%s %s: pausing on a deferred permission (%s %s)"
+               (efrit-loop-adapter-name adapter) session-id
+               (efrit-deferred-cap deferred) (efrit-deferred-target deferred))
+    (when-let* ((fn (efrit-loop-adapter-set-pending-question-fn adapter)))
+      (funcall fn session question options (efrit-deferred-meta deferred)))
+    (efrit-publish 'question `((:session-id . ,session-id) (:question . ,question)
+                               (:options . ,options) (:kind . permission)))
+    (efrit-publish 'permission-deferred `((:session-id . ,session-id)
+                                          (:cap . ,(symbol-name (efrit-deferred-cap deferred)))
+                                          (:target . ,(format "%s" (efrit-deferred-target deferred)))
+                                          (:tool . ,(efrit-deferred-tool deferred))))
+    (efrit-loop--finish session adapter "waiting-for-user")))
+
+(defun efrit-loop-answer-deferred (session adapter deferred answer)
+  "Act on the user's ANSWER to DEFERRED for SESSION: run the batch again, or not.
+`allow': a one-time grant for the request, then the batch runs again
+through the adapter's execute function (the loop entry must exist).
+`deny': the batch's results stand (the deferred call reads as denied
+by the user); the loop goes on to the next request so the model reads
+them.  `stop': nothing runs; the caller ends the turn.  Returns the
+kind of the answer."
+  (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
+         (kind (efrit-deferred-answer-kind answer)))
+    (efrit-log 'info "%s %s: deferred permission answered %s" (efrit-loop-adapter-name adapter) session-id kind)
+    (efrit-publish 'permission-answered `((:session-id . ,session-id) (:answer . ,(symbol-name kind))
+                                          (:tool . ,(efrit-deferred-tool deferred))))
+    (pcase kind
+      ('allow
+       (efrit-loop--run-as-session
+        session adapter
+        (lambda ()
+          (efrit-sandbox-grant (efrit-deferred-cap deferred) (efrit-deferred-target deferred) 'once)
+          (when (fboundp 'efrit-grant-history-record)
+            (ignore-errors (efrit-grant-history-record (efrit-deferred-cap deferred)
+                                                       (efrit-deferred-target deferred) 'once)))
+          (efrit-loop--set-replaying session-id t)
+          (funcall (efrit-loop-adapter-execute-tools-fn adapter) session
+                   (efrit-deferred-content deferred)))))
+      ('deny
+       (efrit-loop--run-as-session
+        session adapter
+        (lambda ()
+          (efrit-loop--rewrite-deferred-result session adapter deferred)
+          (funcall (efrit-loop-adapter-continue-fn adapter) session))))
+      (_ nil))
+    kind))
+
+(defvar efrit-loop--rewrite-tool-result-function nil
+  "Function (SESSION TOOL-ID TEXT) replacing the text of TOOL-ID's result in SESSION's history.
+Set by the REPL adapter.")
+
+(defun efrit-loop--rewrite-deferred-result (session _adapter deferred)
+  "In SESSION's history, make DEFERRED's call read as denied by the user."
+  (when efrit-loop--rewrite-tool-result-function
+    (funcall efrit-loop--rewrite-tool-result-function session (efrit-deferred-tool-id deferred)
+             (concat efrit-sandbox-denied-prefix
+                     (efrit-sandbox-denied-tool-result
+                      (efrit-sandbox-request-create
+                       :cap (efrit-deferred-cap deferred) :target (efrit-deferred-target deferred)
+                       :tool (efrit-deferred-tool deferred) :detail (efrit-deferred-detail deferred)
+                       :asked t))))))
+
+(declare-function efrit-grant-history-record "efrit-grant-history")
+
 ;;; Tool Execution
 
 (defconst efrit-loop--interrupt-result
@@ -716,23 +930,37 @@ continues the loop."
          (session-complete-requested nil)
          (completion-message nil)
          (waiting-for-user nil)
-         (user-interrupted nil))
+         (user-interrupted nil)
+         (deferred nil))
     ;; CRITICAL: Store Claude's full response BEFORE executing tools
-    ;; This maintains proper message order for API continuation
-    (funcall (efrit-loop-adapter-add-assistant-fn adapter) session content)
+    ;; This maintains proper message order for API continuation.  A
+    ;; batch run again after a deferred permission (efrit-deferred) is
+    ;; already in the history: the adapter's replay flag says so
+    (unless (efrit-loop--replaying-p session-id)
+      (funcall (efrit-loop-adapter-add-assistant-fn adapter) session content))
+    (efrit-deferred-take session-id)
     (dotimes (i (length content))
       (let* ((item (aref content i))
              (tool-use-info (efrit-content-item-as-tool-use item)))
         ;; Execute tool_use blocks only (returns nil if not a tool_use)
         (when tool-use-info
-          (if user-interrupted
-              ;; A C-g already aborted this turn: don't run further
-              ;; tools, but still emit a tool_result for every
-              ;; remaining tool_use so the conversation stays valid.
-              (push (efrit-api-build-tool-result
-                     (nth 0 tool-use-info)
-                     "Error skipped: the turn was ended by the user (C-g)" t)
-                    results)
+          (cond
+           (user-interrupted
+            ;; A C-g already aborted this turn: don't run further
+            ;; tools, but still emit a tool_result for every
+            ;; remaining tool_use so the conversation stays valid.
+            (push (efrit-api-build-tool-result
+                   (nth 0 tool-use-info)
+                   "Error skipped: the turn was ended by the user (C-g)" t)
+                  results))
+           ;; an earlier call of this batch waits for the user: the
+           ;; rest is not run now; the whole batch runs again when
+           ;; they answer (efrit-deferred, 0.33.0)
+           (deferred
+            (push (efrit-api-build-tool-result
+                   (nth 0 tool-use-info) efrit-deferred-skipped-result t)
+                  results))
+           (t
             (let* ((tool-id (nth 0 tool-use-info))
                  (tool-name (nth 1 tool-use-info))
                  (input (nth 2 tool-use-info)))
@@ -765,6 +993,9 @@ continues the loop."
                                               (:result . ,tool-result)
                                               (:success . ,(not is-error))
                                               (:elapsed . ,elapsed-secs)))
+                ;; the guard counts every call: failures by signature,
+                ;; edits by file (efrit-guard, 0.33.0)
+                (efrit-guard-note-call session-id tool-name input tool-result is-error)
                 ;; Successful dispatches are already work-logged with
                 ;; their full input by efrit-do--execute-tool; logging
                 ;; here too double-counted every step (ef-c1h).  Only
@@ -772,8 +1003,14 @@ continues the loop."
                 (when is-error
                   (when-let* ((fn (efrit-loop-adapter-on-tool-error-fn adapter)))
                     (funcall fn session tool-result tool-name)))
-                ;; Collect result for API call with error flag
-                (push (efrit-api-build-tool-result tool-id tool-result is-error)
+                ;; Collect result for API call with error flag.  The
+                ;; text the model reads carries its id (#12 …), so the
+                ;; answer's Sources line can name it (efrit-provenance,
+                ;; 0.33.0); the buffer row above shows the plain text
+                (push (efrit-api-build-tool-result
+                       tool-id
+                       (efrit-provenance-stamp session-id tool-id tool-name input tool-result (not is-error))
+                       is-error)
                       results)
                 ;; session_complete keeps Claude's final message for
                 ;; the user (ef-ter); the dispatcher extracted it
@@ -787,12 +1024,29 @@ continues the loop."
                 (when (efrit-tool-result-interrupted-p result)
                   (setq user-interrupted t))
                 (when is-waiting
-                  (setq waiting-for-user t)))))))))
+                  (setq waiting-for-user t))
+                ;; the sandbox kept a question for the user instead of
+                ;; saying no: this batch pauses here
+                (when-let* ((d (efrit-deferred-take session-id)))
+                  (setf (efrit-deferred-tool-id d) tool-id)
+                  (setq deferred (efrit-deferred-record d content)))))))))))
     (efrit-log 'info "%s %s: executed %d tools" name session-id (length results))
-    ;; Send results back to Claude if any tools were executed
+    ;; Send results back to Claude if any tools were executed.  A
+    ;; replayed batch replaces the results its first run recorded
+    ;; (the deferred and skipped ones), so one tool_use has one result
     (when results
+      (when (efrit-loop--replaying-p session-id)
+        (efrit-loop--drop-last-tool-results session adapter))
       (funcall (efrit-loop-adapter-add-tool-results-fn adapter)
                session (nreverse results)))
+    (efrit-loop--set-replaying session-id nil)
+    ;; A turn going round is told once, in the system prompt of its
+    ;; next request (efrit-guard, 0.33.0); the check runs here, where
+    ;; the counts are complete for this round.  The resume note of a
+    ;; continued turn was delivered with this round's request.
+    (unless (or user-interrupted session-complete-requested)
+      (efrit-guard-check session-id)
+      (efrit-lookback-after-tools session-id))
     ;; Steering: what the user said while the tools ran goes out with
     ;; their results, so the model reads it before its next step.
     (when-let* ((fn (efrit-loop-adapter-before-request-fn adapter)))
@@ -805,9 +1059,15 @@ continues the loop."
       (efrit-log 'info "%s %s: turn interrupted by user during tool execution"
                  name session-id)
       (efrit-loop--finish session adapter "interrupted"))
+     ;; A permission nobody could grant: the turn pauses as on a
+     ;; question; the answer runs this batch again (efrit-deferred)
+     ((and deferred (efrit-loop-adapter-handles-waiting-p adapter))
+      (efrit-loop--pause-on-deferred session adapter deferred))
      (session-complete-requested
       (efrit-log 'info "%s %s: session_complete signal detected, stopping loop"
                  name session-id)
+      ;; the completion message is the answer: its Sources line counts
+      (efrit-provenance-note-answer session-id nil completion-message)
       (efrit-loop--finish session adapter "session-complete"
                           nil completion-message))
      ;; request_user_input pauses the turn; the user's answer arrives

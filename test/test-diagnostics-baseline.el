@@ -47,5 +47,29 @@ new against it, not what was already wrong; a new turn starts over."
       (when-let* ((b (find-buffer-visiting file))) (kill-buffer b))
       (delete-file file))))
 
+(ert-deftest test-diagnostics-baseline-names-odd-characters ()
+  "A written file holding a control, private-use or replacement character
+gets a note naming the lines; tab, newline and form feed are fine;
+the option turns it off (0.33.0)."
+  (let* ((file (make-temp-file "efrit-odd-" nil ".txt" "clean\n\tindented\n\fpage\n"))
+         (input (make-hash-table :test 'equal))
+         (efrit-diagnostics-baseline-enabled nil))
+    (puthash "path" file input)
+    (unwind-protect
+        (cl-letf (((symbol-function 'efrit-resolve-path-simple) (lambda (p &rest _) p)))
+          (should (null (efrit-diagnostics-baseline-odd-characters file)))
+          (should (equal "ok" (efrit-diagnostics-baseline-after-tool "edit_file" input "ok")))
+          (with-temp-buffer
+            (insert "clean\n" "bad\x01 one\n" "fine\n" "glyph  here\n" "lost �\n")
+            (write-region (point-min) (point-max) file nil 'quiet))
+          (when-let* ((b (find-buffer-visiting file))) (kill-buffer b))
+          (should (equal '((2 . 1) (4 . #xE000) (5 . #xFFFD)) (efrit-diagnostics-baseline-odd-characters file)))
+          (let ((r (efrit-diagnostics-baseline-after-tool "edit_file" input "ok")))
+            (should (string-match-p "odd characters in efrit-odd-.*line 2 U\\+0001, line 4 U\\+E000, line 5 U\\+FFFD" r)))
+          (let ((efrit-diagnostics-baseline-odd-characters nil))
+            (should (equal "ok" (efrit-diagnostics-baseline-after-tool "edit_file" input "ok")))))
+      (when-let* ((b (find-buffer-visiting file))) (kill-buffer b))
+      (delete-file file))))
+
 (provide 'test-diagnostics-baseline)
 ;;; test-diagnostics-baseline.el ends here

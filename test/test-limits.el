@@ -117,8 +117,11 @@
        (unwind-protect (progn ,@body) (clrhash efrit-repl-loop--active)))))
 
 (ert-deftest test-limits-loop-stops-at-cap-when-declined ()
+  "Declined at the cap, with the look-back off, the turn stops as before.
+With it on (the default) the cap asks for a look-back first: test-lookback."
   (test-limits--in-project
     (let ((efrit-repl-loop-max-iterations 2) (efrit-limits-ask nil)
+          (efrit-lookback-enabled nil)
           (session (efrit-repl-session-create)) (reason nil))
       (test-limits--with-loop
           (list (test-limits--response (vector (test-limits--tool-use "a")) "tool_use")

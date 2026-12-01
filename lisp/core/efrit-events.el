@@ -267,9 +267,18 @@ session answers prompts by policy even with `efrit-unattended-mode' off.
 efrit-approval installs one (the YOLO level); the policy itself is
 `efrit-unattended-answer', loaded on demand.")
 
+(defvar efrit-prompt-turn-unattended nil
+  "Non-nil while the current turn runs with nobody watching, whatever the level.
+A timer's turn (efrit-timers) sets it: the user is away by
+definition.  Session-local, so one session's timer turn does not
+answer another's prompts by policy.")
+
+(efrit-session-local 'efrit-prompt-turn-unattended)
+
 (defun efrit-prompt-unattended-p ()
-  "Whether prompts are answered by policy here: the global mode, or the session's level."
+  "Whether prompts are answered by policy here: the global mode, the session's level, or a timer's turn."
   (or (bound-and-true-p efrit-unattended-mode)
+      efrit-prompt-turn-unattended
       (and efrit-prompt-session-policy-function
            (ignore-errors (funcall efrit-prompt-session-policy-function)))))
 
@@ -277,10 +286,12 @@ efrit-approval installs one (the YOLO level); the policy itself is
   "The policy function to consult for a prompt now, or nil.
 `efrit-prompt-policy-function' when set (the global mode installs
 `efrit-unattended-answer'); else, for a session whose level is
-unattended, that same answer function, loaded for the purpose."
+unattended or whose turn a timer started, that same answer function,
+loaded for the purpose."
   (or efrit-prompt-policy-function
-      (and efrit-prompt-session-policy-function
-           (ignore-errors (funcall efrit-prompt-session-policy-function))
+      (and (or efrit-prompt-turn-unattended
+               (and efrit-prompt-session-policy-function
+                    (ignore-errors (funcall efrit-prompt-session-policy-function))))
            (require 'efrit-unattended nil t)
            (fboundp 'efrit-unattended-answer)
            #'efrit-unattended-answer)))

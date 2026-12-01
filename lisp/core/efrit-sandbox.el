@@ -60,6 +60,7 @@
 (require 'efrit-settings)
 (require 'efrit-events)
 (require 'efrit-approval)
+(require 'efrit-deferred)
 (require 'vc)
 (require 'url-parse)
 
@@ -411,7 +412,11 @@ the default is noise in the user's repository (tzz, 2026-10-07)."
   feedback
   ;; non-nil when the user saw a prompt (or a standing N answered it):
   ;; a refusal without it is efrit's rule, and the denial says so
-  asked)
+  asked
+  ;; non-nil when nobody was there to ask and the question was kept
+  ;; for later instead of answered no: the turn pauses on it and the
+  ;; call is run again when the user answers (0.33.0)
+  deferred)
 
 ;;; Per-turn state, per session
 ;;
@@ -1653,6 +1658,26 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
                        :detail (concat (or detail "")
                                        (if detail "; " "")
                                        "the user refused this earlier in this turn and was not asked again")))))
+       ;; nobody is there (prompts answered by policy) and the policy
+       ;; would say no: keep the question for the user instead.  The
+       ;; call fails now with a result that says it waits; the loop
+       ;; pauses the turn on it and runs the batch again when the user
+       ;; answers (efrit-deferred, 0.33.0).  A standing N this turn
+       ;; still denies: the user already answered.
+       ((and (efrit-prompt-unattended-p)
+             (efrit-deferred-wanted-p)
+             (not (eq (efrit-sandbox-turn-answer) 'deny-all))
+             (efrit-sandbox--request-function))
+        (let ((req (efrit-sandbox-request-create
+                    :cap cap :target (efrit-sandbox--suggest-target cap ctarget root)
+                    :tool tool :detail detail :deferred t)))
+          (efrit-log 'info "sandbox: %s %s not covered and nobody is here; deferred (%s)" cap
+                     (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget) tool)
+          (efrit-deferred-note (bound-and-true-p efrit-current-session-id)
+                               cap (efrit-sandbox-request-target req) tool detail)
+          (when (fboundp 'efrit-publish)
+            (efrit-publish 'sandbox-deferred `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
+          (signal 'efrit-sandbox-denied (list req))))
        (t
         (efrit-log 'debug "sandbox: %s %s not covered for %s; asking (%s)" cap
                    (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget)
@@ -1857,6 +1882,10 @@ go on without that access, not to retry it or route around it.  When
 the user refused with words (the prompt's `w'), those words are the
 instruction: the model follows them instead of giving up."
   (let ((feedback (efrit-sandbox-request-feedback req)))
+    (if (efrit-sandbox-request-deferred req)
+        ;; nobody could answer: the call waits, the turn pauses on it
+        ;; (efrit-deferred, 0.33.0)
+        (format efrit-deferred-tool-result (efrit-sandbox-describe-request req))
     (format "%s%s. %s%s"
             (efrit-sandbox-describe-request req)
             (if (efrit-sandbox-request-detail req)
@@ -1866,7 +1895,7 @@ instruction: the model follows them instead of giving up."
             (if (and (stringp feedback) (not (string-empty-p feedback)))
                 (format " and said: \"%s\". Follow that: do what they say instead, with the tools and Emacs facilities you have; do not retry this request as it was."
                         feedback)
-              ". Do not retry this or work around it (no other tool, no other path). Continue the task without it if you can; otherwise say what access you need and why, and stop."))))
+              ". Do not retry this or work around it (no other tool, no other path). Continue the task without it if you can; otherwise say what access you need and why, and stop.")))))
 
 (provide 'efrit-sandbox)
 

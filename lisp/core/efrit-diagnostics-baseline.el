@@ -143,20 +143,65 @@ A file with no baseline (created this turn) compares against nothing."
 (declare-function flymake-start "flymake")
 (declare-function flycheck-buffer "flycheck")
 
+;;; Characters rarely meant in a source file
+;;
+;; A model that pastes from a rendered page, or escapes badly, leaves
+;; a control character, a private-use glyph or U+FFFD in the file.
+;; No checker reports them and they survive until something odd
+;; breaks.  After a write the file is scanned once; the lines are
+;; named in the same result (after superchat's lint, 0.33.0).
+
+(defcustom efrit-diagnostics-baseline-odd-characters t
+  "Non-nil names the lines a written file has with control, private-use or replacement characters."
+  :type 'boolean
+  :group 'efrit-diagnostics-baseline)
+
+(defconst efrit-diagnostics-baseline--odd-characters-regexp
+  (rx (any (0 . 8) 11 (14 . 31) 127 (#xE000 . #xF8FF) #xFFFD))
+  "A character rarely meant in a file: control (tab, newline and form feed excepted),
+DEL, private use, or the replacement character.")
+
+(defun efrit-diagnostics-baseline-odd-characters (file &optional max)
+  "Lines of FILE (a path or buffer) with a character rarely meant, at most MAX (3).
+Each is (LINE . CODE).  nil when none or FILE is unreadable."
+  (let ((buf (cond ((bufferp file) file)
+                   ((stringp file) (or (find-buffer-visiting file)
+                                       (and (file-readable-p file) (find-file-noselect file))))))
+        (found nil) (max (or max 3)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (save-excursion
+          (save-restriction
+            (widen)
+            (goto-char (point-min))
+            (while (and (< (length found) max)
+                        (re-search-forward efrit-diagnostics-baseline--odd-characters-regexp nil t))
+              (push (cons (line-number-at-pos) (char-before)) found))))))
+    (nreverse found)))
+
+(defun efrit-diagnostics-baseline-odd-characters-note (file)
+  "The note for FILE's odd characters, or nil."
+  (when-let* ((hits (and efrit-diagnostics-baseline-odd-characters
+                         (efrit-diagnostics-baseline-odd-characters file))))
+    (format "\n[odd characters in %s: %s; a control, private-use or replacement character is rarely meant in a file. Check them.]"
+            (file-name-nondirectory (if (bufferp file) (buffer-name file) file))
+            (mapconcat (lambda (h) (format "line %d U+%04X" (car h) (cdr h))) hits ", "))))
+
 (defun efrit-diagnostics-baseline-after-tool (tool input result)
   "RESULT of TOOL on INPUT, with the new-diagnostics note when there is one.
 Called by the dispatcher for every tool; only the write tools do
 anything.  The baseline was taken by `efrit-diagnostics-baseline-before-tool'
-before the file's first write this turn."
-  (if (and efrit-diagnostics-baseline-enabled
-           (member tool efrit-diagnostics-baseline-write-tools)
+before the file's first write this turn.  The odd-characters note
+\(`efrit-diagnostics-baseline-odd-characters-note') follows it."
+  (if (and (member tool efrit-diagnostics-baseline-write-tools)
            (stringp result)
            (not (string-match-p "\\`\\(?:\n\\)?\\[?Error" result)))
       (condition-case err
-          (let ((file (efrit-diagnostics-baseline--file-of tool input)))
-            (if-let* ((note (and file (efrit-diagnostics-baseline-note file))))
-                (concat result note)
-              result))
+          (let* ((file (efrit-diagnostics-baseline--file-of tool input))
+                 (diagnostics (and file efrit-diagnostics-baseline-enabled
+                                   (efrit-diagnostics-baseline-note file)))
+                 (odd (and file (efrit-diagnostics-baseline-odd-characters-note file))))
+            (concat result (or diagnostics "") (or odd "")))
         (error (when (fboundp 'efrit-log)
                  (efrit-log 'warn "diagnostics baseline: %s" (error-message-string err)))
                result))

@@ -919,17 +919,33 @@ API-INPUT, when given, is what the model receives in place of INPUT
          ;; by the caller, so no :response here (the subscriber would
          ;; draw it twice).
          (efrit-publish 'question-answered `((:session-id . ,(efrit-repl-session-id session))))
-         (if (eq (plist-get meta :kind) 'reconnect)
-             ;; the connectivity question: the paused turn resumes
-             ;; (or ends); the answer is not a message to the model
-             (let ((outcome (efrit-repl-loop-resume-after-reconnect-answer session input)))
-               (efrit-agent--add-user-message input)
-               (message "Efrit: %s" (if (eq outcome 'aborted) "turn aborted" "resuming the turn"))
-               t)
+         (cond
+          ((eq (plist-get meta :kind) 'reconnect)
+           ;; the connectivity question: the paused turn resumes
+           ;; (or ends); the answer is not a message to the model
+           (let ((outcome (efrit-repl-loop-resume-after-reconnect-answer session input)))
+             (efrit-agent--add-user-message input)
+             (message "Efrit: %s" (if (eq outcome 'aborted) "turn aborted" "resuming the turn"))
+             t))
+          ;; a permission nobody could grant while the user was away
+          ;; (efrit-deferred, 0.33.0): allow runs the batch again,
+          ;; deny lets the model read the no, stop ends the turn
+          ((eq (plist-get meta :kind) 'permission)
+           (require 'efrit-deferred)
+           (let* ((deferred (efrit-deferred-from-meta meta))
+                  (kind (efrit-repl-loop-resume-after-deferred-answer
+                         session deferred input #'efrit-agent--on-turn-complete)))
+             (efrit-agent--add-user-message input)
+             (message "Efrit: %s" (pcase kind
+                                    ('allow "allowed once; running the call again")
+                                    ('deny "denied; the model goes on without it")
+                                    (_ "turn ended")))
+             t))
+          (t
            (efrit-repl-continue session input
                                 #'efrit-agent--on-turn-complete api-input)
            (message "Efrit: response sent")
-           t)))
+           t))))
 
       ;; Unknown state
       (_
@@ -989,6 +1005,60 @@ shown -- the caller decides whether to wait (`efrit-subscribe' to
                        (efrit-agent--repl-send shown api-input))))
         (efrit-agent-display buffer nil)
         started))))
+
+;;;; Timers deliver a turn (efrit-timers, 0.33.0)
+
+(declare-function efrit-resume-session "efrit-agent" (session-id))
+(declare-function efrit-session-persist-load "efrit-session-persist" (session-id))
+(defvar efrit-prompt-turn-unattended)
+(defvar efrit-timers-start-turn-function)
+(defvar efrit-resume-directory)
+
+(defun efrit-agent--buffer-of-session-id (session-id)
+  "The live agent buffer whose REPL session is SESSION-ID, or nil."
+  (cl-loop for buf in (buffer-list)
+           when (and (buffer-live-p buf)
+                     (with-current-buffer buf
+                       (and (derived-mode-p 'efrit-agent-mode)
+                            efrit-agent--repl-session
+                            (equal (efrit-repl-session-id efrit-agent--repl-session) session-id))))
+           return buf))
+
+(defun efrit-agent-start-timer-turn (session-id text)
+  "Start a turn of SESSION-ID with TEXT, as a timer does: nobody is watching.
+An open session gets the turn at once, or queued when it is busy; a
+saved one is resumed into a new buffer first.  The turn runs with
+prompts answered by policy (`efrit-prompt-turn-unattended'), cleared
+when it ends.  Returns non-nil when the turn started or was queued,
+nil when the session is nowhere."
+  (let ((buffer (or (efrit-agent--buffer-of-session-id session-id)
+                    (and (require 'efrit-session-persist nil t)
+                         (efrit-session-persist-load session-id)
+                         (let ((efrit-resume-directory 'saved))
+                           (ignore-errors (efrit-resume-session session-id))
+                           (efrit-agent--buffer-of-session-id session-id))))))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (efrit-with-session session-id
+          (setq efrit-prompt-turn-unattended t))
+        (efrit-publish 'note `((:session-id . ,session-id) (:kind . timer) (:face . warning)
+                               (:text . "⏲ a timer starts this turn; prompts are answered by policy until it ends")))
+        (if (efrit-agent--session-busy-p)
+            (progn (efrit-agent-busy-submit-queue text) t)
+          (efrit-agent--add-user-message text)
+          (efrit-agent--repl-send text))))))
+
+(defun efrit-agent--timer-turn-ends (event)
+  "At the end of a turn, the timer's unattended flag goes with it."
+  (when-let* ((id (alist-get :session-id event)))
+    (efrit-with-session id
+      (when efrit-prompt-turn-unattended
+        (setq efrit-prompt-turn-unattended nil)))))
+
+(efrit-subscribe 'turn-complete #'efrit-agent--timer-turn-ends)
+
+(with-eval-after-load 'efrit-timers
+  (setq efrit-timers-start-turn-function #'efrit-agent-start-timer-turn))
 
 (defun efrit-agent--on-turn-complete (session stop-reason)
   "Callback when a REPL turn completes.

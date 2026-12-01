@@ -240,5 +240,30 @@ the ids.  A complete history is left alone."
             (list `((role . "assistant") (content . ,(vector (use "z"))))))
       (should (= 2 (length (efrit-repl-session-get-api-messages s)))))))
 
+(ert-deftest test-repl-session-orphan-result-says-it-may-have-had-effects ()
+  "The result written for a call that never finished says the call may
+have had effects (not \"treat it as not run\"), and a note names the
+tools so the user knows what to check (0.33.0)."
+  (let ((s (efrit-repl-session-create)) (notes nil))
+    (cl-flet ((use (id name) (let ((h (make-hash-table :test 'equal)))
+                               (puthash "type" "tool_use" h) (puthash "id" id h)
+                               (puthash "name" name h) (puthash "input" (make-hash-table) h) h)))
+      (setf (efrit-repl-session-api-messages s)
+            (list '((role . "user") (content . "go"))
+                  `((role . "assistant") (content . ,(vector (use "a" "edit_file") (use "b" "shell_exec"))))))
+      (let ((listener (lambda (e) (push (alist-get :text e) notes))))
+        (efrit-subscribe 'note listener)
+        (unwind-protect
+            (should (= 1 (efrit-repl-session-repair-tool-results s)))
+          (efrit-unsubscribe 'note listener)))
+      (let* ((msgs (efrit-repl-session-api-messages s))
+             (block (aref (alist-get 'content (nth 2 msgs)) 0))
+             (text (alist-get 'content block)))
+        (should (string-match-p "may have had effects" text))
+        (should-not (string-match-p "not run" text))
+        (should (eq t (alist-get 'is_error block))))
+      (should (= 1 (length notes)))
+      (should (string-match-p "2 tool calls never got a result (edit_file, shell_exec)" (car notes))))))
+
 (provide 'test-repl-session)
 ;;; test-repl-session.el ends here

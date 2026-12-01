@@ -151,11 +151,13 @@ follow-up response is delivered."
       (should (eq (efrit-repl-session-status session) 'idle))
       (let ((messages (efrit-repl-session-api-messages session)))
         (should (= (length messages) 4))
-        ;; the denial went back as an is_error tool_result
+        ;; the denial went back as an is_error tool_result (behind its
+        ;; result id, efrit-provenance 0.33.0)
         (let* ((tr (nth 2 messages))
                (block (aref (alist-get 'content tr) 0)))
           (should (eq (alist-get 'is_error block) t))
-          (should (string-prefix-p efrit-sandbox-denied-prefix (alist-get 'content block))))))))
+          (should (string-prefix-p efrit-sandbox-denied-prefix
+                                   (efrit-provenance-strip (alist-get 'content block)))))))))
 
 (ert-deftest test-repl-loop-steer-delivered-with-tool-results ()
   "A `steer' event during a turn puts its text into the user message
@@ -273,6 +275,16 @@ it is busy; a held (pretend-busy) session is left alone."
               (should (efrit-repl-loop-recover-stale session))
               (should (eq 'idle (efrit-repl-session-status session)))
               (should (equal '("interrupted") seen))
+              ;; a call the dead turn left open is answered at once, as
+              ;; one that may have had effects (0.33.0)
+              (setf (efrit-repl-session-api-messages session)
+                    (list '((role . "user") (content . "go"))
+                          `((role . "assistant") (content . ,(vector (test-repl-loop--make-tool-use "t1" "shell_exec" nil))))))
+              (efrit-repl-session-set-status session 'working)
+              (should (efrit-repl-loop-recover-stale session))
+              (should (= 3 (length (efrit-repl-session-api-messages session))))
+              (should (string-match-p "may have had effects"
+                                      (alist-get 'content (aref (alist-get 'content (nth 2 (efrit-repl-session-api-messages session))) 0))))
               ;; held: not stale
               (efrit-repl-loop-hold session)
               (should-not (efrit-repl-loop-recover-stale session))
@@ -315,6 +327,30 @@ or with a stream in flight, is not touched."
                 (should-not (efrit-repl-loop--entry-dead-p session))))
           (remhash id efrit-repl-loop--active)
           (efrit-unsubscribe 'turn-complete listener))))))
+
+(ert-deftest test-repl-loop-empty-response-is-a-transport-failure ()
+  "A response with no content (or only blank text) goes to efrit-reconnect
+as a failure in transit: the same request is sent again and the turn
+goes on with the real answer (0.33.0)."
+  (require 'efrit-reconnect)
+  (should (efrit-reconnect-transient-p efrit-loop-empty-response-error))
+  (let ((session (efrit-repl-session-create)) (reason nil) (retries nil))
+    (cl-letf (((symbol-function 'efrit-reconnect-handle-failure)
+               (lambda (_id error retry _ask)
+                 (push error retries)
+                 ;; retry at once, as the probe would after its pause
+                 (funcall retry)
+                 t)))
+      (test-repl-loop--with-mocks
+          (list (test-repl-loop--make-response (vector) "end_turn")
+                (test-repl-loop--make-response (vector (test-repl-loop--make-text "   ")) "end_turn")
+                (test-repl-loop--make-response (vector (test-repl-loop--make-text "real answer")) "end_turn"))
+          "ok"
+        (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+        (should (equal reason "end_turn"))
+        (should (= 2 (length retries)))
+        (should (cl-every (lambda (e) (string-prefix-p "empty response" e)) retries))
+        (should (equal "real answer" (efrit-repl-session-last-answer session)))))))
 
 (ert-deftest test-repl-loop-api-error-fails-turn ()
   "An API error ends the turn with the api-error reason."

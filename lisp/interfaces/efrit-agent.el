@@ -62,6 +62,13 @@
 (require 'efrit-agent-consult)
 (require 'efrit-tool-media)
 (require 'efrit-tool-decisions)
+(require 'efrit-timers)
+(efrit-timers-ensure-tools)
+;; timers saved by an earlier Emacs fire at the next look
+(efrit-timers-ensure-poll)
+(require 'efrit-notes)
+(efrit-notes-ensure-tools)
+(require 'efrit-handoff)   ; /handoff, /fork
 (require 'efrit-magit)
 ;; the recorder costs nothing until an error happens; on by default so
 ;; "why did that fail?" has an answer
@@ -791,10 +798,21 @@ per `efrit-resume-directory'; when they differ and the option is
             (efrit-resume--render-entry (plist-get entry :role)
                                         (plist-get entry :content)))
           (efrit-agent--stream-end-message)
-          ;; Set status to idle (ready for more input)
-          (setq efrit-agent--status 'idle)
-          (when (fboundp 'efrit-agent-set-status)
-            (efrit-agent-set-status 'idle))
+          ;; Set status to idle (ready for more input), unless a
+          ;; permission waited for the user when Emacs stopped
+          ;; (efrit-deferred, 0.33.0): then the question is asked again
+          ;; and the next input answers it
+          (let ((pending (efrit-repl-session-pending-question session)))
+            (if (and pending (eq (plist-get (nth 3 pending) :kind) 'permission))
+                (progn
+                  (efrit-repl-session-set-status session 'waiting)
+                  (setq efrit-agent--status 'waiting)
+                  (efrit-agent-show-question (nth 0 pending) (nth 1 pending) buffer)
+                  (efrit-publish 'question `((:session-id . ,session-id) (:question . ,(nth 0 pending))
+                                             (:options . ,(nth 1 pending)) (:kind . permission))))
+              (setq efrit-agent--status 'idle)
+              (when (fboundp 'efrit-agent-set-status)
+                (efrit-agent-set-status 'idle))))
           ;; Update header
           (setq efrit-agent--session-id session-id)
           (force-mode-line-update))

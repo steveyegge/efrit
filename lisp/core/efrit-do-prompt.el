@@ -27,6 +27,9 @@
 (declare-function efrit-context-item-result "efrit-context")
 
 ;; External variables
+(require 'efrit-provenance)   ; efrit-provenance-prompt-rule
+(require 'efrit-notes)        ; efrit-notes-prompt-section
+
 (defvar efrit-do--last-result nil
   "Result of the last executed command.
 Defined here, where the prompt reads it, and reused by efrit-do:
@@ -633,6 +636,8 @@ If SESSION-ID is provided, include session continuation protocol with WORK-LOG."
           "- The completion message is often the ONLY thing the user reads; make it\n"
           "  self-sufficient\n\n"
 
+          efrit-provenance-prompt-rule
+
           "BUFFER AND FILE TARGETING:\n"
           "- When the user names a file, FIRST look for a live buffer already visiting it:\n"
           "  (cl-find-if (lambda (b) (let ((f (buffer-file-name b)))\n"
@@ -666,8 +671,26 @@ If SESSION-ID is provided, include session continuation protocol with WORK-LOG."
           ;; Layered AGENTS.md/CLAUDE.md: user, ancestors, project, local
           (efrit-instructions-for-prompt)
 
+          ;; what earlier sessions concluded about this project
+          ;; (efrit-notes, 0.33.0)
+          (or (and (fboundp 'efrit-notes-prompt-section)
+                   (condition-case err (efrit-notes-prompt-section)
+                     (error (efrit-log 'warn "notes: prompt section failed: %s" (error-message-string err)) "")))
+              "")
+
           ;; User/site extension point
           (efrit-do--run-system-prompt-functions session-id)
+
+          ;; a turn going round reads its one redirect here, from the
+          ;; tool round that counted it to the next (efrit-guard, 0.33.0)
+          (or (and session-id (fboundp 'efrit-guard-prompt-section)
+                   (efrit-guard-prompt-section session-id))
+              "")
+          ;; at the round limit: the look-back request, or the note
+          ;; after the judge let the turn go on (efrit-lookback, 0.33.0)
+          (or (and session-id (fboundp 'efrit-lookback-prompt-section)
+                   (efrit-lookback-prompt-section session-id))
+              "")
 
           "Remember: Generate safe, valid Elisp and execute immediately."
           (or context-info "")
