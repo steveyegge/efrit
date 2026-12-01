@@ -28,6 +28,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.33.1] - 2026-12-01
+
+After a review of the 0.33.0 sync changes.
+
+### Fixed
+
+- Reconnect: `Connection refused` from a socket whose listener is gone (the host restarting, the usual case) was matched as a final refusal by the unanchored reason pattern and the link closed for good after one try; the final reasons are now whole strings.  A link that never connected is still told, not retried
+- Reconnect: a close answered the pending replies while the link's state still read `ready` over a dead process; a reply handler that asked again (a replica subscribing, a buffer shared to the host resharing) left a request nothing would send and, for the owned buffer, detached it from its share.  The state changes first now, and the replica's and the owner's handlers ignore the link's own `denied` (of `link`): the next `ready` asks again
+- Reconnect: each ssh attempt left its process output buffer behind; the socket poll of a forwarded link was an untracked timer chain that could run into the next attempt.  Both are the link's now and go with it
+- Shared buffers: a buffer shared to the host (`efrit-sync-share-to-host`) lost its `shared→HOST` label on any state change, and the snapshot after a reconnect changed its major mode and cleared its modified flag; the label stays, the mode and the flag are the user's
+- Shared buffers: the host hands the owner's site back by device id even when the owner's old connection is still on the host (a half-open socket), dropping the old one; before, the owner came back as a plain subscriber and the relay ended "owner did not come back" while the owner typed
+- Shared buffers: `efrit-unshare-buffer` in a replica tested site 1 for ownership, which the first ordinary subscriber also holds, and could turn that replica into a dead buffer; it tests ownership now and tells a subscriber what to do instead
+- Shared buffers: a batch of a peer's edits that failed on the host part way left the applied part on the host only; the applied prefix now reaches the other peers, the sender gets the reject and the snapshot as before
+- Shared buffers: edits kept across a drop were replayed under whatever site the new snapshot gave; a changed site (the host restarted) drops them with a message instead of replaying ids of another site
+- Shared buffers: a flush whose socket had died before its sentinel ran lost the edits; `efrit-sync-peer--send` says whether it wrote and the outbox keeps them
+- Shared buffers: `efrit-sync-share-authors-mode` lost its edit hook after any snapshot (the mode change ran `kill-all-local-variables`) and stayed on, overlays and all, after `efrit-unshare-buffer` and `buf.unshared`; a replica told `buf.unshared` stayed in the table and was subscribed again at every reconnect
+- `test-sync-live.el`: the first test waited on a `session.list` reply that has no ref (it asks `buffer.list` now); the check test's message stub ended before the reply arrived
+- The host's `bye` on a peer whose socket had closed under it was a SIGPIPE in a batch Emacs (the test suite); the host lets the pending close through first
+
+### Changed
+
+- `efrit-sync-link` lost the never-used `on-ready` slot and gained `socket-timer`
+
 ## [0.33.0] - 2026-12-01
 
 After two reviews of other agents' code: superchat (an Emacs agent in the terminal) and ethermacs (an Etherpad client).  Mechanisms were reimplemented, never copied.

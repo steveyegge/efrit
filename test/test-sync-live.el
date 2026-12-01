@@ -68,12 +68,16 @@ the session list comes back (maybe empty)."
   (let ((link (test-live--connect)))
     (should (member "session:read" (efrit-sync-link-scopes link)))
     (should (stringp (efrit-sync-link-host-id link)))
-    ;; the list is asked for at welcome; an answer (any) proves the round trip
+    ;; `session.list' is answered by a `sessions' frame without a ref
+    ;; (it fills the link's slot); a `buffer.list' reply proves the
+    ;; request/reply round trip
     (let ((got nil))
-      (efrit-sync-link-request link (efrit-sync-wire-frame "session.list") (lambda (r) (setq got r)))
+      (efrit-sync-link-request link (efrit-sync-wire-frame "buffer.list") (lambda (r) (setq got r)))
       (should (test-live--pump (lambda () got)))
       (should (member (efrit-sync-wire-type got) '("ok" "denied")))
-      (message "live: %s offers %d session(s)" (test-live--host) (length (efrit-sync-link-sessions link))))))
+      (message "live: %s offers %d session(s), %d shared buffer(s)" (test-live--host)
+               (length (efrit-sync-link-sessions link))
+               (if (equal (efrit-sync-wire-type got) "ok") (length (efrit-sync-wire-get got "buffers")) 0)))))
 
 (ert-deftest test-sync-live-opens-the-shared-buffer-and-checks-it ()
   "The host's shared buffer opens as a replica with the host's text; the
@@ -91,9 +95,11 @@ reaches the host and comes back in the digest."
           (with-current-buffer replica
             (should efrit-sync-share-mode)
             (should (string-search (efrit-sync-link-name link) mode-line-process))
+            ;; the "agrees with" message comes from the reply callback,
+            ;; during the pump: the stub must cover the pump too
             (cl-letf (((symbol-function 'message) (lambda (fmt &rest args) (push (apply #'format-message fmt args) msgs) nil)))
-              (efrit-sync-share-check))
-            (should (test-live--pump (lambda () (cl-some (lambda (m) (string-search "agrees with" m)) msgs))))
+              (efrit-sync-share-check)
+              (should (test-live--pump (lambda () (cl-some (lambda (m) (string-search "agrees with" m)) msgs)))))
             (when (member "buffer:write" (efrit-sync-link-scopes link))
               (let ((line (format "live test from %s at %s\n" (system-name) (format-time-string "%FT%T"))))
                 (goto-char (point-max))
@@ -103,8 +109,8 @@ reaches the host and comes back in the digest."
                 (should (test-live--pump (lambda () (null efrit-sync-share--outbox))))
                 (accept-process-output nil 1)
                 (cl-letf (((symbol-function 'message) (lambda (fmt &rest args) (push (apply #'format-message fmt args) msgs) nil)))
-                  (efrit-sync-share-check))
-                (should (test-live--pump (lambda () (cl-some (lambda (m) (string-search "agrees with" m)) msgs))))))))
+                  (efrit-sync-share-check)
+                  (should (test-live--pump (lambda () (cl-some (lambda (m) (string-search "agrees with" m)) msgs)))))))))
       (kill-buffer replica))))
 
 (ert-deftest test-sync-live-survives-a-forced-drop ()

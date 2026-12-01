@@ -509,6 +509,14 @@ while down arrive.  After the grace with no owner the relay ends."
               (should (equal "A down\nfrom A\nB meanwhile\n" (test-share--text relay)))
               (should (= 1 (buffer-local-value 'efrit-sync-share--site mine)))
               (should (buffer-local-value 'efrit-sync-share--owned mine))
+              ;; the owner's buffer kept its own mode and label through the snapshot
+              (should (eq 'fundamental-mode (buffer-local-value 'major-mode mine)))
+              (should (string-search "shared→local" (buffer-local-value 'mode-line-process mine)))
+              (should-not (buffer-local-value 'buffer-read-only mine))
+              ;; B's replica is site 2, not an owner: unshare there is refused, the replica stays
+              (should (= 2 (buffer-local-value 'efrit-sync-share--site b)))
+              (should-error (with-current-buffer b (efrit-unshare-buffer)) :type 'user-error)
+              (should (with-current-buffer b (efrit-crdt-attached-p)))
               ;; A unshares: the relay ends as before
               (with-current-buffer mine (efrit-unshare-buffer))
               (should (test-sh--pump (lambda () (not (gethash name efrit-sync-share--shares)))))

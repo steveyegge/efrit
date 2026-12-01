@@ -141,8 +141,16 @@ a peer re-renders the whole message each time."
   (efrit-publish 'sync-peer-left `((:label . ,(efrit-sync-host--peer-name peer)) (:reason . ,reason))))
 
 (defun efrit-sync-host--bye (peer reason)
-  "Tell PEER why and close."
-  (efrit-sync-host--send peer (efrit-sync-wire-frame "bye" "reason" reason))
+  "Tell PEER why and close.
+A peer whose socket already went but whose sentinel has not run yet
+is dropped without the write: in a batch Emacs (CI, the test suite)
+SIGPIPE is not ignored, and a write to such a socket ends the process."
+  (let ((proc (efrit-sync-peer-process peer)))
+    (when (process-live-p proc)
+      ;; give a pending close its sentinel before writing
+      (accept-process-output proc 0))
+    (when (process-live-p proc)
+      (efrit-sync-host--send peer (efrit-sync-wire-frame "bye" "reason" reason))))
   (efrit-sync-host--drop peer reason))
 
 ;;;; Accepting and reading

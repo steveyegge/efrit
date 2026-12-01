@@ -271,6 +271,51 @@ a refusal (revoked) never reconnects."
               (should-not (memq link2 efrit-sync-peer--links))))
         (kill-buffer host-buf)))))
 
+(ert-deftest test-sync-host-connection-refused-is-retried-and-pending-replies-fail-cleanly ()
+  "The host's listener goes away for a while: the peer's reconnect gets
+`Connection refused' and keeps trying (that is the restart case, not a
+final refusal); when the host is back the link is ready again.  A
+request pending at the drop gets the link's own `denied' (of `link'),
+delivered after the state left `ready'.  A link that never connected
+\(wrong socket) is closed, not retried."
+  (test-sh--with-host-and-peer
+    (efrit-sync-host-mode 1)
+    (let* ((efrit-sync-reconnect-seconds 0.2)
+           (efrit-sync-reconnect-max-seconds 0.4)
+           (link (efrit-sync-connect "local" (efrit-sync-pairing-new '("session:read" "buffer:read"))))
+           (reply nil) (state-at-reply nil))
+      (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'ready))))
+      ;; a request in flight when the host stops
+      (efrit-sync-link-request link (efrit-sync-wire-frame "buffer.list")
+                               (lambda (r) (setq reply r state-at-reply (efrit-sync-link-state link))))
+      (efrit-sync-host-mode -1)
+      (should (test-sh--pump (lambda () reply)))
+      (should (equal "denied" (efrit-sync-wire-type reply)))
+      (should (equal "link" (efrit-sync-wire-get reply "of")))
+      (should (eq state-at-reply 'reconnecting))
+      ;; the socket file is gone: each attempt is refused and retried
+      (should (test-sh--pump (lambda () (>= (efrit-sync-link-attempts link) 2)) 3))
+      (should (eq (efrit-sync-link-state link) 'reconnecting))
+      ;; the host comes back
+      (efrit-sync-host-mode 1)
+      (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'ready)) 3))
+      (should (= 0 (efrit-sync-link-attempts link)))
+      (efrit-sync-peer-close link "test")
+      ;; let the host's sentinel drop the peer: a `bye' written to the
+      ;; dead socket before that is a SIGPIPE, fatal in a batch Emacs
+      (should (test-sh--pump (lambda () (null (efrit-sync-host-peers))))))
+    ;; never connected: told, not retried
+    (let ((efrit-sync-reconnect-seconds 0.1)
+          (link (efrit-sync-link--make :name "nowhere" :local-path "/nonexistent/dir/host.sock"
+                                       :inbox (generate-new-buffer " *efrit-sync link*" t)
+                                       :handshake (efrit-sync-auth-client-handshake)
+                                       :spec (list :local t))))
+      (push link efrit-sync-peer--links)
+      (efrit-sync-peer--open link)
+      (should (eq (efrit-sync-link-state link) 'closed))
+      (should-not (efrit-sync-link-reconnect-timer link))
+      (should-not (memq link efrit-sync-peer--links)))))
+
 (ert-deftest test-sync-host-handshake-stall-closes-the-link ()
   "A host that accepts the socket and never answers: the peer gives the
 link up after `efrit-sync-handshake-seconds'.  A link that never got a
