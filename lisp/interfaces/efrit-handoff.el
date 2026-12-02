@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.33.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -47,6 +47,8 @@
 (declare-function efrit-repl-loop-active-p "efrit-repl-loop" (session))
 (declare-function efrit-resume--render-entry "efrit-agent" (role content))
 (declare-function efrit-agent--stream-end-message "efrit-agent-render")
+(declare-function efrit-timers-rekey-session "efrit-timers" (old-id new-id))
+(declare-function efrit-session-diff-forget "efrit-session-diff" (&optional session-id))
 (defvar efrit-agent--repl-session)
 (defvar efrit-agent--instance)
 
@@ -106,8 +108,39 @@
 ;;;; Handoff
 
 (defun efrit-handoff--busy-p (session)
+  "Non-nil when SESSION is in a turn, waits on a question, or a handoff is being written."
   (or (memq (efrit-repl-session-status session) '(working waiting))
-      (and (fboundp 'efrit-repl-loop-active-p) (efrit-repl-loop-active-p session))))
+      (and (fboundp 'efrit-repl-loop-active-p) (efrit-repl-loop-active-p session))
+      (efrit-handoff-pending-p session)))
+
+(defun efrit-handoff-pending-p (session)
+  "Non-nil while SESSION's handoff request is out.
+The agent buffer queues what the user types meanwhile instead of
+starting a turn whose history the handoff would then replace."
+  (and session (efrit-repl-session-meta-get session :handoff-pending)))
+
+(defun efrit-handoff-rekey (session old-id new-id)
+  "SESSION's id goes from OLD-ID to NEW-ID: the registry and every table keyed by id follow.
+The session-local variables (the turn's standing answers, counters),
+the timers set on the session, and the per-turn tables of the modules
+move or are dropped for OLD-ID, so a timer still fires here and
+nothing is kept under an id no session has.  Peers watching OLD-ID
+hear `session-renamed' and resubscribe to NEW-ID."
+  (setf (efrit-repl-session-id session) new-id)
+  (remhash old-id efrit-repl-session--registry)
+  (puthash new-id session efrit-repl-session--registry)
+  ;; the session-local store moves: a standing answer given this
+  ;; session still stands
+  (when-let* ((locals (gethash old-id efrit-session--locals)))
+    (puthash new-id locals efrit-session--locals))
+  (when (featurep 'efrit-timers)
+    (efrit-timers-rekey-session old-id new-id))
+  (efrit-publish 'session-renamed `((:session-id . ,old-id) (:new-id . ,new-id)))
+  ;; what the modules kept for the old id has nothing to say to the
+  ;; new history (guard counts, look-back, result ids, rejections)
+  (efrit-session-forget old-id))
+
+(defvar efrit-session--locals)
 
 (defun efrit-handoff-apply (session text old-id)
   "Make TEXT, the handoff from OLD-ID, the whole history of SESSION.
@@ -123,8 +156,6 @@ again with the framed handoff as the user's message."
     (efrit-publish 'handoff `((:session-id . ,(efrit-repl-session-id session)) (:from . ,old-id)
                               (:text . ,text)))
     framed))
-
-(declare-function efrit-session-diff-forget "efrit-session-diff" (&optional session-id))
 
 ;;;###autoload
 (defun efrit-handoff (&optional buffer)
@@ -147,29 +178,37 @@ Between turns only.  BUFFER is the agent buffer (default current)."
              (buf (current-buffer)))
         ;; the old history is kept whole under its id
         (efrit-session-persist-save session)
+        ;; held until the request answers: input typed meanwhile queues
+        (efrit-repl-session-meta-put session :handoff-pending t)
         (efrit-publish 'note `((:session-id . ,old-id) (:kind . handoff) (:face . shadow)
                                (:text . "⇥ writing the handoff…")))
         (efrit-ask-once
          transcript
          (lambda (text err)
-           (when (buffer-live-p buf)
+           (efrit-repl-session-meta-put session :handoff-pending nil)
+           (cond
+            ((not (buffer-live-p buf))
+             (efrit-log 'info "handoff of %s: the buffer is gone; nothing applied" old-id))
+            (err
+             (efrit-log 'warn "handoff: %s" err)
+             (message "efrit: handoff failed: %s" err))
+            ;; a turn started meanwhile (a timer, a queued input sent
+            ;; by hand): the history is live, do not replace it
+            ((with-current-buffer buf (efrit-handoff--busy-p session))
+             (efrit-log 'warn "handoff of %s: a turn started meanwhile; not applied" old-id)
+             (message "efrit: a turn started while the handoff was written; run /handoff again between turns"))
+            (t
              (with-current-buffer buf
-               (if err
-                   (progn
-                     (efrit-log 'warn "handoff: %s" err)
-                     (message "efrit: handoff failed: %s" err))
-                 ;; a new id: the saved file of the old one stays as it was
-                 (setf (efrit-repl-session-id session) (efrit-repl-session--generate-id))
-                 (remhash old-id efrit-repl-session--registry)
-                 (puthash (efrit-repl-session-id session) session efrit-repl-session--registry)
-                 (efrit-handoff-apply session text old-id)
-                 (efrit-agent--append-to-conversation
-                  (concat (propertize (format "\n  ⇥ handoff: the history now starts here; the earlier one is saved as %s\n\n" old-id)
-                                      'face 'shadow)
-                          (propertize text 'face 'efrit-agent-question) "\n\n")
-                  (list 'efrit-type 'handoff))
-                 (efrit-session-persist-save session)
-                 (message "efrit: handed over; this conversation now starts from the summary (old history: %s)" old-id)))))
+               ;; a new id: the saved file of the old one stays as it was
+               (efrit-handoff-rekey session old-id (efrit-repl-session--generate-id))
+               (efrit-handoff-apply session text old-id)
+               (efrit-agent--append-to-conversation
+                (concat (propertize (format "\n  ⇥ handoff: the history now starts here; the earlier one is saved as %s\n\n" old-id)
+                                    'face 'shadow)
+                        (propertize text 'face 'efrit-agent-question) "\n\n")
+                (list 'efrit-type 'handoff))
+               (efrit-session-persist-save session)
+               (message "efrit: handed over; this conversation now starts from the summary (old history: %s)" old-id)))))
          :system efrit-handoff-system
          :purpose (format "writing the handoff of session %s" old-id)
          :key (concat "handoff-" old-id))))))
@@ -208,6 +247,10 @@ BUFFER is the agent buffer to fork (default current).  Returns the new buffer."
            (propertize (format "\n  ⑂ forked from %s; both go on from here\n\n" (efrit-repl-session-id session))
                        'face 'shadow)
            (list 'efrit-type 'fork)))
+        ;; the fork has a file of its own from the start: a resume
+        ;; after a crash finds it
+        (require 'efrit-session-persist)
+        (efrit-session-persist-save copy)
         (efrit-publish 'fork `((:session-id . ,(efrit-repl-session-id session))
                                (:fork . ,(efrit-repl-session-id copy))))
         (efrit-agent-display new t)

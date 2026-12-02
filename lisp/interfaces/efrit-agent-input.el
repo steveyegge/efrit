@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -714,10 +714,13 @@ See `efrit-agent-busy-submit-default-function'."
 (defun efrit-agent--session-busy-p ()
   "Non-nil when the buffer's REPL session is in the middle of a turn.
 A session marked working that no loop drives (after a reload) is
-recovered first, so it does not read as busy forever."
+recovered first, so it does not read as busy forever.  A session
+whose handoff is being written (efrit-handoff) is busy too: a turn
+started now would have its history replaced under it."
   (and efrit-agent--repl-session
        (progn (efrit-repl-loop-recover-stale efrit-agent--repl-session)
-              (eq (efrit-repl-session-status efrit-agent--repl-session) 'working))))
+              (or (eq (efrit-repl-session-status efrit-agent--repl-session) 'working)
+                  (efrit-repl-session-meta-get efrit-agent--repl-session :handoff-pending)))))
 
 (defun efrit-agent-busy-submit-queue (input)
   "Queue INPUT: it starts a turn of its own when the running one ends.
@@ -728,7 +731,18 @@ removed when it is sent."
     (efrit-agent--add-user-message input 'queued)
     (efrit-publish 'queued `((:session-id . ,(efrit-repl-session-id session))
                              (:text . ,input) (:count . ,count)))
-    (message "Efrit: queued for after this turn (%d waiting); C-c C-q shows the queue" count)))
+    (message "Efrit: queued for after this %s (%d waiting); C-c C-q shows the queue"
+             (if (efrit-repl-session-meta-get session :handoff-pending) "handoff" "turn")
+             count)))
+
+(defun efrit-agent--after-handoff (event)
+  "The handoff of EVENT's session was applied: what queued meanwhile goes now."
+  (when-let* ((session (efrit-repl-session-get (alist-get :session-id event))))
+    (when (and (efrit-repl-session-queue session)
+               (buffer-live-p (efrit-repl-session-buffer session)))
+      (run-at-time 0.1 nil #'efrit-agent--send-queued session))))
+
+(efrit-subscribe 'handoff #'efrit-agent--after-handoff)
 
 (defun efrit-agent-busy-submit-steer (input)
   "Steer the running turn with INPUT: the model reads it with its next tool results.
@@ -765,11 +779,15 @@ its clarifying questions before acting (`efrit-grill-me')."
       (efrit-agent--reset-history-navigation)
       (if (efrit-agent--session-busy-p)
           ;; The busy function renders the line itself, so a signal
-          ;; from it (nothing queued) leaves the draft in place
+          ;; from it (nothing queued) leaves the draft in place.  While
+          ;; a handoff is written there is no turn to steer: the input
+          ;; queues and goes when the handoff is applied (0.33.2)
           (progn
-            (funcall (if override
-                         efrit-agent-busy-submit-override-function
-                       efrit-agent-busy-submit-default-function)
+            (funcall (cond
+                      ((efrit-repl-session-meta-get efrit-agent--repl-session :handoff-pending)
+                       #'efrit-agent-busy-submit-queue)
+                      (override efrit-agent-busy-submit-override-function)
+                      (t efrit-agent-busy-submit-default-function))
                      input)
             (efrit-agent--clear-input))
         (efrit-agent--add-user-message input)
@@ -834,7 +852,11 @@ are dropped.  Returns non-nil when a turn started."
         (let ((draft (efrit-agent--get-input)))
           (dolist (part (cdr taken))
             (efrit-agent--unmark-queued-message part))
-          (prog1 (efrit-agent--repl-send input)
+          (prog1 (if (efrit-agent--timer-text-p input)
+                     ;; a timer's text, queued while a turn ran: its turn
+                     ;; is the unattended one, not the one that just ended
+                     (efrit-agent--start-unattended-turn (efrit-repl-session-id session) input t)
+                   (efrit-agent--repl-send input))
             ;; The turn start does not touch the input, but keep the
             ;; contract explicit: what the user was typing stays.
             (when (and draft (not (equal draft (efrit-agent--get-input))))
@@ -1024,41 +1046,87 @@ shown -- the caller decides whether to wait (`efrit-subscribe' to
                             (equal (efrit-repl-session-id efrit-agent--repl-session) session-id))))
            return buf))
 
+(defun efrit-agent--timer-text-p (text)
+  "Non-nil when TEXT is a timer's input (`efrit-agent-start-timer-turn' marked it)."
+  (and (stringp text) (get-text-property 0 'efrit-timer text)))
+
+(defvar efrit-timers-current-chain)
+(declare-function efrit-timers-get "efrit-timers" (id))
+
+(defun efrit-agent--timer-chain-of (text)
+  "The chain depth the timer behind TEXT carries (0 for a timer the user set)."
+  (or (and (string-match "\\`\\[timer #\\([0-9]+\\)," text)
+           (let ((timer (efrit-timers-get (string-to-number (match-string 1 text)))))
+             (and timer (plist-get timer :chain))))
+      0))
+
+(defun efrit-agent--start-unattended-turn (session-id text &optional shown)
+  "Start TEXT as a turn of SESSION-ID with prompts answered by policy, in the current agent buffer.
+SHOWN non-nil means the line is already in the conversation (it was
+queued).  The flag is set only when the turn starts and cleared at
+once when the start fails, so no other turn of the session runs under
+it.  Returns non-nil when the turn started."
+  (efrit-with-session session-id
+    (setq efrit-prompt-turn-unattended t
+          efrit-timers-current-chain (efrit-agent--timer-chain-of text)))
+  (let ((started nil))
+    (unwind-protect
+        (progn
+          (efrit-publish 'note `((:session-id . ,session-id) (:kind . timer) (:face . warning)
+                                 (:text . "⏲ a timer starts this turn; prompts are answered by policy until it ends")))
+          (unless shown (efrit-agent--add-user-message text))
+          (setq started (efrit-agent--repl-send text)))
+      (unless started
+        (efrit-with-session session-id
+          (setq efrit-prompt-turn-unattended nil
+                efrit-timers-current-chain nil))))
+    started))
+
 (defun efrit-agent-start-timer-turn (session-id text)
   "Start a turn of SESSION-ID with TEXT, as a timer does: nobody is watching.
-An open session gets the turn at once, or queued when it is busy; a
-saved one is resumed into a new buffer first.  The turn runs with
-prompts answered by policy (`efrit-prompt-turn-unattended'), cleared
-when it ends.  Returns non-nil when the turn started or was queued,
-nil when the session is nowhere."
+An idle session gets the turn at once; a busy or waiting one gets it
+queued, to start when the running turn ends or the pending question
+is answered (a timer's text never answers a question, and never runs
+under a turn the user is attending).  A saved session is resumed into
+a new buffer first.  The timer's turn, and only that turn, runs with
+prompts answered by policy (`efrit-prompt-turn-unattended').  Returns
+non-nil when the turn started or was queued, nil when the session is
+nowhere."
   (let ((buffer (or (efrit-agent--buffer-of-session-id session-id)
                     (and (require 'efrit-session-persist nil t)
                          (efrit-session-persist-load session-id)
                          (let ((efrit-resume-directory 'saved))
                            (ignore-errors (efrit-resume-session session-id))
-                           (efrit-agent--buffer-of-session-id session-id))))))
+                           (efrit-agent--buffer-of-session-id session-id)))))
+        (text (propertize text 'efrit-timer t)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (efrit-with-session session-id
-          (setq efrit-prompt-turn-unattended t))
-        (efrit-publish 'note `((:session-id . ,session-id) (:kind . timer) (:face . warning)
-                               (:text . "⏲ a timer starts this turn; prompts are answered by policy until it ends")))
-        (if (efrit-agent--session-busy-p)
+        (if (or (efrit-agent--session-busy-p)
+                (eq (efrit-repl-session-status efrit-agent--repl-session) 'waiting))
             (progn (efrit-agent-busy-submit-queue text) t)
-          (efrit-agent--add-user-message text)
-          (efrit-agent--repl-send text))))))
+          (efrit-agent--start-unattended-turn session-id text))))))
 
 (defun efrit-agent--timer-turn-ends (event)
-  "At the end of a turn, the timer's unattended flag goes with it."
+  "At the end of a turn, the timer's unattended flag and chain depth go with it."
   (when-let* ((id (alist-get :session-id event)))
     (efrit-with-session id
       (when efrit-prompt-turn-unattended
-        (setq efrit-prompt-turn-unattended nil)))))
+        (setq efrit-prompt-turn-unattended nil))
+      (setq efrit-timers-current-chain nil))))
 
 (efrit-subscribe 'turn-complete #'efrit-agent--timer-turn-ends)
 
+(defun efrit-agent--timer-text-queued-p (session-id text)
+  "Non-nil when TEXT already waits in SESSION-ID's queue (a repeating timer due again)."
+  (when-let* ((buffer (efrit-agent--buffer-of-session-id session-id))
+              (session (buffer-local-value 'efrit-agent--repl-session buffer)))
+    (cl-some (lambda (q) (equal (substring-no-properties q) (substring-no-properties text)))
+             (efrit-repl-session-queue session))))
+
+(defvar efrit-timers-queued-p-function)
 (with-eval-after-load 'efrit-timers
-  (setq efrit-timers-start-turn-function #'efrit-agent-start-timer-turn))
+  (setq efrit-timers-start-turn-function #'efrit-agent-start-timer-turn
+        efrit-timers-queued-p-function #'efrit-agent--timer-text-queued-p))
 
 (defun efrit-agent--on-turn-complete (session stop-reason)
   "Callback when a REPL turn completes.

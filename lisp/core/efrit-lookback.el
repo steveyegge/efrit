@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.33.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -87,8 +87,10 @@ guard) skip a message that starts with this.")
            efrit-lookback--state))
 
 (defun efrit-lookback-reset (session-id)
-  "Forget SESSION-ID's look-back state: a turn begins or ends."
+  "Forget SESSION-ID's look-back state: a turn begins or ends, or the session is gone."
   (remhash session-id efrit-lookback--state))
+
+(add-hook 'efrit-session-forget-functions #'efrit-lookback-reset)
 
 (defun efrit-lookback-phase (session-id)
   "SESSION-ID's phase: nil, `looking' or `resumed'."
@@ -160,10 +162,13 @@ look-back and the judge's verdict."
 (defun efrit-lookback-parse-status (text)
   "The status a look-back TEXT begins with, and the rest: (STATUS . REST).
 STATUS is `finished', `blocked' or `continue', nil when the first line
-names none.  A model may set the line in Markdown: **Status: finished**."
+names none.  A model may set the line in Markdown (**Status:
+finished**) or go on after the word on the same line (\"Status:
+blocked — I need the file name\"): the word decides, the rest of the
+line stays in REST."
   (let ((case-fold-search t))
     (if (and (stringp text)
-             (string-match "\\`[ \t\n*`#]*Status:?[ \t*`]*\\(finished\\|blocked\\|continue\\)[ \t.*`]*\\(?:\n\\|\\'\\)"
+             (string-match "\\`[ \t\n*`#]*Status:?[ \t*`]*\\(finished\\|blocked\\|continue\\)\\b[ \t.*`]*"
                            text))
         (cons (intern (downcase (match-string 1 text)))
               (string-trim (substring text (match-end 0))))
@@ -198,12 +203,14 @@ Publishes the `look-back' event and a note."
 ;;;; The judge
 
 (defun efrit-lookback-parse-verdict (text)
-  "The verdict the judge's TEXT begins with: `done', `blocked', or `continue' (also when it names none)."
+  "The verdict the judge's TEXT begins with: `done', `blocked' or `continue'; `unclear' when it names none.
+Only an explicit CONTINUE lets a turn go on unattended: a judge that
+did not answer in the agreed shape has not said so."
   (let ((case-fold-search t))
     (if (and (stringp text)
              (string-match "\\`[ \t\n*`#]*\\(done\\|blocked\\|continue\\)\\b" text))
         (intern (downcase (match-string 1 text)))
-      'continue)))
+      'unclear)))
 
 (defun efrit-lookback-judge-wanted-p (session-id)
   "Non-nil when a judge decides whether SESSION-ID's turn goes on: nobody is there.
@@ -213,17 +220,20 @@ Prompts answered by policy (`efrit-prompt-unattended-p'), and continues left."
 
 (defun efrit-lookback-ask-judge (session-id callback)
   "Ask the judge about SESSION-ID's turn; CALLBACK gets (VERDICT WHY).
-VERDICT is `done', `continue' or `blocked'; a failed request is
-`continue' with the failure as WHY, as superchat does.  The request is
-a side request (`efrit-ask-once'): no tools, no session, the session's
-model."
+VERDICT is `done', `continue', `blocked', `unclear' (an answer in no
+agreed shape) or `failed' (the request failed, with the failure as
+WHY).  Only `continue' lets an unattended turn go on: a judge that did
+not answer, or answered in no shape, has not said so (0.33.2; until
+then a failure read as CONTINUE).  The request is a side request
+\(`efrit-ask-once'): no tools, no session, the session's model;
+`efrit-api-async-timeout' bounds it."
   (let ((prompt (format "Task:\n%s\n\nFacts of the turn, counted from the record of tool calls:\n%s\n\nThe agent's look-back:\n%s"
                         (or (efrit-lookback--get session-id :task) "(not available)")
                         (efrit-guard-digest session-id)
                         (or (efrit-lookback--get session-id :look-back) "(none)"))))
     (efrit-ask-once prompt
                     (lambda (text err)
-                      (let* ((verdict (if err 'continue (efrit-lookback-parse-verdict text)))
+                      (let* ((verdict (if err 'failed (efrit-lookback-parse-verdict text)))
                              (why (if err (format "the judge's request failed: %s" err)
                                     (string-trim (or text "")))))
                         (funcall callback verdict why)))
@@ -241,8 +251,12 @@ model."
              (truncate-string-to-width why 120 nil nil "…"))
   (efrit-publish 'look-back-verdict `((:session-id . ,session-id) (:verdict . ,verdict) (:why . ,why)))
   (efrit-publish 'note `((:session-id . ,session-id) (:kind . limits) (:face . warning)
-                         (:text . ,(format "⚖ the judge says %s: %s" (upcase (symbol-name verdict))
-                                           (truncate-string-to-width (car (split-string why "\n" t)) 160 nil nil "…"))))))
+                         (:text . ,(pcase verdict
+                                     ('failed (format "⚖ no verdict, the turn ends here: %s" why))
+                                     ('unclear (format "⚖ the judge gave no DONE/CONTINUE/BLOCKED, the turn ends here: %s"
+                                                       (truncate-string-to-width (car (split-string why "\n" t)) 160 nil nil "…")))
+                                     (_ (format "⚖ the judge says %s: %s" (upcase (symbol-name verdict))
+                                                (truncate-string-to-width (car (split-string why "\n" t)) 160 nil nil "…"))))))))
 
 (defun efrit-lookback-go-on (session-id)
   "SESSION-ID goes on past the cap: count the continue, enter the resumed phase.

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.33.1
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -715,6 +715,20 @@ host's prompts and questions with `session:approve'."
     (when (numberp seq) (puthash id seq (efrit-sync-link-cursors link)))
     (when (buffer-live-p buf)
       (pcase (efrit-sync-wire-get frame "ev")
+        ;; the host's session has a new id after a handoff: the buffer
+        ;; follows it, so later events and this buffer's commands
+        ;; (which name `efrit-agent--session-id') still meet
+        ("session-renamed"
+         (let ((new-id (efrit-sync-wire-get frame "new-id")))
+           (when (stringp new-id)
+             (remhash id (efrit-sync-link-subscriptions link))
+             (puthash new-id buf (efrit-sync-link-subscriptions link))
+             (when-let* ((seq (gethash id (efrit-sync-link-cursors link))))
+               (puthash new-id seq (efrit-sync-link-cursors link)))
+             (remhash id (efrit-sync-link-cursors link))
+             (with-current-buffer buf
+               (setq efrit-agent--session-id new-id)
+               (efrit-sync-peer--note (format "the host handed the session over; it is now %s" new-id))))))
         ("message.updated"
          (with-current-buffer buf
            (efrit-sync-peer--render-message (efrit-sync-wire-get frame "message-id")

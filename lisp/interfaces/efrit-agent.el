@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -482,9 +482,12 @@ Status is shown in the header-line at top of window.
   ;; Remember which windows follow the output before each insert, so
   ;; streaming only scrolls those (efrit-agent--scroll-to-bottom)
   (add-hook 'before-change-functions #'efrit-agent--note-followers nil t)
-  ;; Save session and clean up timer when buffer is killed
+  ;; Save session and clean up timer when buffer is killed; then drop
+  ;; the session's in-memory tables (appended, so it runs after the
+  ;; save whatever else joins the hook)
   (add-hook 'kill-buffer-hook #'efrit-agent--save-session-on-kill nil t)
   (add-hook 'kill-buffer-hook #'efrit-agent--cleanup-timer nil t)
+  (add-hook 'kill-buffer-hook #'efrit-agent--forget-session-on-kill t t)
   ;; A running turn or queued inputs die with the buffer: ask first
   (add-hook 'kill-buffer-query-functions #'efrit-agent--kill-buffer-query nil t)
   ;; M-. on a rendered file reference visits it, M-, comes back

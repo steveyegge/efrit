@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -302,6 +302,16 @@ prepended (see `efrit-context-wrap-user-input')."
                  (efrit-repl-session-id session)
                  (length content)))))
 
+(defun efrit-repl-session-last-user-text (session)
+  "The API text of SESSION's latest user message that is not a tool-results message, or nil.
+What the sandbox reads for the paths and hosts the user named, when a
+turn is taken up again without a new message (efrit-deferred)."
+  (cl-loop for m in (reverse (efrit-repl-session-api-messages session))
+           when (and (equal (efrit-repl-session--block-get m "role") "user")
+                     (not (efrit-repl-session-tool-result-message-p m)))
+           return (let ((content (efrit-repl-session--block-get m "content")))
+                    (if (stringp content) content (efrit-repl-session--content-text content)))))
+
 (defun efrit-repl-session-add-assistant-message (session content)
   "Add an assistant message to SESSION's conversation.
 CONTENT can be a string or a list of content blocks."
@@ -440,20 +450,13 @@ had effects; a `note' names the tools so the user knows what to check
   `((type . "tool_result") (tool_use_id . ,id)
     (content . ,efrit-repl-session-orphan-tool-result) (is_error . t)))
 
-(defun efrit-repl-session-drop-last-tool-results (session)
-  "Remove SESSION's last API message when it is a tool-results message.
-A tool batch run again after a deferred permission (efrit-deferred,
-0.33.0) records fresh results in place of its first run's.  Returns
-non-nil when a message was removed."
-  (let ((messages (efrit-repl-session-api-messages session)))
-    (when (and messages (efrit-repl-session-tool-result-message-p (car (last messages))))
-      (setf (efrit-repl-session-api-messages session) (butlast messages))
-      t)))
-
-(defun efrit-repl-session-rewrite-tool-result (session tool-use-id text)
-  "Replace the text of TOOL-USE-ID's tool_result in SESSION's history with TEXT.
-Returns non-nil when it was found.  The user denied a deferred
-permission: the call's result, which said it waits, now says no."
+(defun efrit-repl-session-rewrite-tool-result (session tool-use-id text &optional error-p)
+  "Replace TOOL-USE-ID's tool_result in SESSION's history with TEXT, an error when ERROR-P.
+Returns non-nil when it was found.  After a deferred permission
+\(efrit-deferred) the call's result, which said it waits, becomes
+what the call did when run again, or the user's denial.  The result
+id the old text carried (`#12 ') is kept in front of TEXT when TEXT
+has none, so ids stay unique in the history."
   (let ((found nil))
     (setf (efrit-repl-session-api-messages session)
           (mapcar
@@ -465,13 +468,16 @@ permission: the call's result, which said it waits, now says no."
                                (lambda (b)
                                  (if (and (equal (efrit-repl-session--block-get b "type") "tool_result")
                                           (equal (efrit-repl-session--block-get b "tool_use_id") tool-use-id))
-                                     (progn
+                                     (let* ((old (efrit-repl-session--block-get b "content"))
+                                            (new (efrit-repl-session--keep-result-id old text)))
                                        (setq found t)
                                        (if (hash-table-p b)
                                            (let ((copy (copy-hash-table b)))
-                                             (puthash "content" text copy) (puthash "is_error" t copy) copy)
+                                             (puthash "content" new copy)
+                                             (if error-p (puthash "is_error" t copy) (remhash "is_error" copy))
+                                             copy)
                                          `((type . "tool_result") (tool_use_id . ,tool-use-id)
-                                           (content . ,text) (is_error . t))))
+                                           (content . ,new) ,@(when error-p '((is_error . t))))))
                                    b))
                                (append content nil))))
                  (if (vectorp content)
@@ -481,6 +487,14 @@ permission: the call's result, which said it waits, now says no."
                    m))))
            (efrit-repl-session-api-messages session)))
     found))
+
+(defun efrit-repl-session--keep-result-id (old new)
+  "NEW with OLD's leading result id (`#12 ') in front, when OLD has one and NEW does not."
+  (if (and (stringp old) (stringp new)
+           (string-match "\\`#[0-9]+ " old)
+           (not (string-match-p "\\`#[0-9]+ " new)))
+      (concat (match-string 0 old) new)
+    new))
 
 (defun efrit-repl-session-get-api-messages (session)
   "Get API messages from SESSION for sending to Claude.

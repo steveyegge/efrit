@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -109,8 +109,13 @@ CALLBACK and does the remhash)."
   execute-tools-fn    ; Symbol: (session content) execute requested tools.
   on-api-error-fn     ; Symbol: (session error) terminal API-error path.
   finish-fn           ; (session reason error-message completion-message) terminal.
-  set-pending-question-fn) ; (session question options meta) record a question the
-                           ; loop itself asks (review escalation), or nil.
+  set-pending-question-fn ; (session question options meta) record a question the
+                          ; loop itself asks (review escalation), or nil.
+  rewrite-tool-result-fn) ; (session tool-id text &optional error-p) replace one
+                          ; tool_result's text in the history, or nil.  A deferred
+                          ; permission needs it (efrit-deferred): the replayed
+                          ; calls' results and the user's denial go in place of
+                          ; the results that said the calls waited.
 
 ;;; Helpers
 
@@ -461,8 +466,10 @@ continue as if it had finished."
   "Session id -> (ROUNDS-WITHOUT-PROGRESS . SEEN-TEXTS) for the current turn.")
 
 (defun efrit-loop-stall-reset (session-id)
-  "Forget SESSION-ID's stall record (a turn begins or ends)."
+  "Forget SESSION-ID's stall record (a turn begins or ends, or the session is gone)."
   (remhash session-id efrit-loop--stall))
+
+(add-hook 'efrit-session-forget-functions #'efrit-loop-stall-reset)
 
 (defun efrit-loop--note-progress (session-id content)
   "Record what CONTENT brought for SESSION-ID; return rounds without progress."
@@ -817,8 +824,11 @@ so the agent buffer shows the menu and the next input is the answer."
 
 (defvar efrit-loop--replaying (make-hash-table :test 'equal)
   "Session ids whose tool batch is being run again after a deferred permission.
-The assistant message is already in the history, and the results of
-the first run are replaced.")
+The assistant message is already in the history; the results of the
+calls run again replace the ones their first run recorded (which said
+they waited), the results of the calls before the deferred one stay.
+Set for the one `efrit-loop-execute-tools' of the replay and cleared
+by it, whatever happens inside.")
 
 (defun efrit-loop--replaying-p (session-id)
   (gethash session-id efrit-loop--replaying))
@@ -827,15 +837,16 @@ the first run are replaced.")
   (if value (puthash session-id t efrit-loop--replaying)
     (remhash session-id efrit-loop--replaying)))
 
-(defvar efrit-loop--drop-last-tool-results-function nil
-  "Function (SESSION) that removes the last tool-results message from SESSION's history.
-Set by the REPL adapter; a replay needs it.")
+(add-hook 'efrit-session-forget-functions (lambda (session-id) (efrit-loop--set-replaying session-id nil)))
 
-(defun efrit-loop--drop-last-tool-results (session adapter)
-  "Remove SESSION's last tool-results message, so the replay's results take its place."
-  (if efrit-loop--drop-last-tool-results-function
-      (funcall efrit-loop--drop-last-tool-results-function session)
-    (efrit-log 'warn "%s: no way to drop the last tool results; the replay appends"
+(defun efrit-loop--rewrite-tool-result (session adapter tool-id text error-p)
+  "Replace TOOL-ID's result in SESSION's history with TEXT (ERROR-P as the flag).
+Through ADAPTER's `rewrite-tool-result-fn'; an adapter without one
+cannot pause on a deferred permission (`handles-waiting-p' nil), so
+this is reached only by a bug, logged."
+  (if-let* ((fn (efrit-loop-adapter-rewrite-tool-result-fn adapter)))
+      (funcall fn session tool-id text error-p)
+    (efrit-log 'warn "%s: no way to rewrite a tool result; the history keeps the old one"
                (efrit-loop-adapter-name adapter))))
 
 (defun efrit-loop--pause-on-deferred (session adapter deferred)
@@ -860,13 +871,15 @@ any watcher, and the turn ends waiting-for-user."
     (efrit-loop--finish session adapter "waiting-for-user")))
 
 (defun efrit-loop-answer-deferred (session adapter deferred answer)
-  "Act on the user's ANSWER to DEFERRED for SESSION: run the batch again, or not.
-`allow': a one-time grant for the request, then the batch runs again
-through the adapter's execute function (the loop entry must exist).
-`deny': the batch's results stand (the deferred call reads as denied
-by the user); the loop goes on to the next request so the model reads
-them.  `stop': nothing runs; the caller ends the turn.  Returns the
-kind of the answer."
+  "Act on the user's ANSWER to DEFERRED for SESSION: run the rest of the batch again, or not.
+`allow': a one-time grant for the exact request, then the deferred
+call and the ones after it run again through the adapter's execute
+function (the loop entry must exist); the calls before it ran already
+and keep their results.  `deny': the deferred call's result now reads
+as denied by the user and the skipped ones as not run; the loop goes
+on to the next request so the model reads them.  `stop': nothing runs
+and the results read as under `deny'; the caller ends the turn.
+Returns the kind of the answer."
   (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
          (kind (efrit-deferred-answer-kind answer)))
     (efrit-log 'info "%s %s: deferred permission answered %s" (efrit-loop-adapter-name adapter) session-id kind)
@@ -888,25 +901,30 @@ kind of the answer."
        (efrit-loop--run-as-session
         session adapter
         (lambda ()
-          (efrit-loop--rewrite-deferred-result session adapter deferred)
+          (efrit-loop--rewrite-deferred-results session adapter deferred)
           (funcall (efrit-loop-adapter-continue-fn adapter) session))))
-      (_ nil))
+      (_
+       (efrit-loop--run-as-session
+        session adapter
+        (lambda () (efrit-loop--rewrite-deferred-results session adapter deferred)))))
     kind))
 
-(defvar efrit-loop--rewrite-tool-result-function nil
-  "Function (SESSION TOOL-ID TEXT) replacing the text of TOOL-ID's result in SESSION's history.
-Set by the REPL adapter.")
-
-(defun efrit-loop--rewrite-deferred-result (session _adapter deferred)
-  "In SESSION's history, make DEFERRED's call read as denied by the user."
-  (when efrit-loop--rewrite-tool-result-function
-    (funcall efrit-loop--rewrite-tool-result-function session (efrit-deferred-tool-id deferred)
-             (concat efrit-sandbox-denied-prefix
-                     (efrit-sandbox-denied-tool-result
-                      (efrit-sandbox-request-create
-                       :cap (efrit-deferred-cap deferred) :target (efrit-deferred-target deferred)
-                       :tool (efrit-deferred-tool deferred) :detail (efrit-deferred-detail deferred)
-                       :asked t))))))
+(defun efrit-loop--rewrite-deferred-results (session adapter deferred)
+  "In SESSION's history, make DEFERRED's call read as denied by the user and the skipped ones as not run.
+The rewrite keeps the `#N ' stamp each result carried, so the ids
+stay unique and the next turn continues after them."
+  (let ((denied (concat efrit-sandbox-denied-prefix
+                        (efrit-sandbox-denied-tool-result
+                         (efrit-sandbox-request-create
+                          :cap (efrit-deferred-cap deferred) :target (efrit-deferred-target deferred)
+                          :tool (efrit-deferred-tool deferred) :detail (efrit-deferred-detail deferred)
+                          :asked t)))))
+    (dolist (use (efrit-deferred-uses-from deferred))
+      (let ((id (car use)))
+        (efrit-loop--rewrite-tool-result
+         session adapter id
+         (if (equal id (efrit-deferred-tool-id deferred)) denied efrit-deferred-skipped-after-deny)
+         t)))))
 
 (declare-function efrit-grant-history-record "efrit-grant-history")
 
@@ -931,12 +949,20 @@ continues the loop."
          (completion-message nil)
          (waiting-for-user nil)
          (user-interrupted nil)
-         (deferred nil))
+         (deferred nil)
+         ;; a replay of part of a batch after a deferred permission
+         ;; (efrit-deferred): the assistant message is in the history
+         ;; and the calls run here have results there to replace.  The
+         ;; flag is for this one call of the function, whatever happens
+         (replaying (prog1 (efrit-loop--replaying-p session-id)
+                      (efrit-loop--set-replaying session-id nil)))
+         ;; the sandbox defers a request only under a loop that can
+         ;; pause its turn on a question; efrit-do's one-shot loop
+         ;; cannot, and denies as before
+         (efrit-deferred-supported (efrit-loop-adapter-handles-waiting-p adapter)))
     ;; CRITICAL: Store Claude's full response BEFORE executing tools
-    ;; This maintains proper message order for API continuation.  A
-    ;; batch run again after a deferred permission (efrit-deferred) is
-    ;; already in the history: the adapter's replay flag says so
-    (unless (efrit-loop--replaying-p session-id)
+    ;; This maintains proper message order for API continuation.
+    (unless replaying
       (funcall (efrit-loop-adapter-add-assistant-fn adapter) session content))
     (efrit-deferred-take session-id)
     (dotimes (i (length content))
@@ -954,11 +980,14 @@ continues the loop."
                    "Error skipped: the turn was ended by the user (C-g)" t)
                   results))
            ;; an earlier call of this batch waits for the user: the
-           ;; rest is not run now; the whole batch runs again when
-           ;; they answer (efrit-deferred, 0.33.0)
+           ;; rest is not run now; it runs when they allow that call
+           ;; (efrit-deferred, 0.33.0)
            (deferred
             (push (efrit-api-build-tool-result
-                   (nth 0 tool-use-info) efrit-deferred-skipped-result t)
+                   (nth 0 tool-use-info)
+                   (efrit-provenance-stamp session-id (nth 0 tool-use-info) (nth 1 tool-use-info)
+                                           (nth 2 tool-use-info) efrit-deferred-skipped-result nil)
+                   t)
                   results))
            (t
             (let* ((tool-id (nth 0 tool-use-info))
@@ -1031,15 +1060,20 @@ continues the loop."
                   (setf (efrit-deferred-tool-id d) tool-id)
                   (setq deferred (efrit-deferred-record d content)))))))))))
     (efrit-log 'info "%s %s: executed %d tools" name session-id (length results))
-    ;; Send results back to Claude if any tools were executed.  A
-    ;; replayed batch replaces the results its first run recorded
-    ;; (the deferred and skipped ones), so one tool_use has one result
+    ;; Send results back to Claude if any tools were executed.  The
+    ;; replayed part of a batch replaces, call by call, the results
+    ;; its first run recorded (the deferred and skipped ones), so one
+    ;; tool_use has one result and the earlier calls keep theirs
     (when results
-      (when (efrit-loop--replaying-p session-id)
-        (efrit-loop--drop-last-tool-results session adapter))
-      (funcall (efrit-loop-adapter-add-tool-results-fn adapter)
-               session (nreverse results)))
-    (efrit-loop--set-replaying session-id nil)
+      (setq results (nreverse results))
+      (if replaying
+          (dolist (r results)
+            ;; `efrit-api-build-tool-result' blocks: alists with symbol keys
+            (efrit-loop--rewrite-tool-result session adapter
+                                             (alist-get 'tool_use_id r)
+                                             (alist-get 'content r)
+                                             (alist-get 'is_error r)))
+        (funcall (efrit-loop-adapter-add-tool-results-fn adapter) session results)))
     ;; A turn going round is told once, in the system prompt of its
     ;; next request (efrit-guard, 0.33.0); the check runs here, where
     ;; the counts are complete for this round.  The resume note of a

@@ -20,14 +20,41 @@
     (while pairs (puthash (pop pairs) (pop pairs) h))
     h))
 
-(ert-deftest test-guard-signature-forgets-numbers-and-paths ()
-  "Two failures that differ only in a line number or a path share a signature."
+(ert-deftest test-guard-signature-forgets-positions-and-paths ()
+  "Two failures that differ only in a line number or a path share a
+signature; two that differ in another number (an exit status, a
+count) do not."
   (should (equal (efrit-guard-signature "[Error executing (foo): void-variable nme at /tmp/a.el line 12]")
                  (efrit-guard-signature "[Error executing (foo): void-variable nme at /home/x/b.el line 40]")))
+  (should (equal (efrit-guard-signature "a.el:12:3: Error: unbalanced parens")
+                 (efrit-guard-signature "b.el:40:1: Error: unbalanced parens")))
   (should-not (equal (efrit-guard-signature "Error: void-variable nme")
                      (efrit-guard-signature "Error: wrong-type-argument stringp")))
+  ;; other numbers stay: exit codes and counts tell failures apart
+  (should-not (equal (efrit-guard-signature "Error: exit status 2")
+                     (efrit-guard-signature "Error: exit status 127")))
+  (should-not (equal (efrit-guard-signature "FAIL test-x: expected 3, got 4")
+                     (efrit-guard-signature "FAIL test-x: expected 3, got 5")))
   ;; the failure line is found below a success line
   (should (string-match-p "FAIL" (efrit-guard-signature "ran 3 tests\nFAIL test-x: expected 1"))))
+
+(ert-deftest test-guard-file-expands-relative-paths ()
+  "A relative path and its absolute form count as one file; a buffer
+counts by name; a read is not an edit."
+  (let ((root (make-temp-file "efrit-guard-root" t)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'efrit-tool--get-project-root) (lambda () root)))
+          (let ((id "guard-files"))
+            (efrit-guard-reset id)
+            (efrit-guard-note-call id "edit_file" (test-guard--input "path" "a.el") "ok" nil)
+            (efrit-guard-note-call id "edit_file" (test-guard--input "path" (expand-file-name "a.el" root)) "ok" nil)
+            (efrit-guard-note-call id "edit_buffer" (test-guard--input "buffer" "*scratch*") "ok" nil)
+            (efrit-guard-note-call id "read_file" (test-guard--input "path" "a.el") "text" nil)
+            (let ((s (efrit-guard-signals id)))
+              (should (= 2 (plist-get s :churn)))
+              (should (equal (expand-file-name "a.el" root) (plist-get s :file))))
+            (efrit-guard-reset id)))
+      (delete-directory root t))))
 
 (ert-deftest test-guard-signals-count-repeats-and-churn ()
   "Calls, failures, repeated failures and the most-edited file are counted."

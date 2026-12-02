@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.29.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -143,6 +143,10 @@ partial frame stays in INBOX for the next feed.  A length over
     (look-back-start) (look-back :status) (look-back-verdict :verdict :why) (look-back-continued :count)
     (permission-deferred :cap :target :tool) (permission-answered :answer :tool)
     (timer-set :id :text :at :every) (timer-fired :id :text) (timer-cancelled :id)
+    ;; a handoff gave the session a new id: peers move their
+    ;; subscription (0.33.2)
+    (session-renamed :new-id)
+    (handoff :from)
     (api-response :usage :stop-reason)
     ;; added by efrit-sync itself (not on the bus today)
     (message.updated :message-id :text (:streaming . boolean))

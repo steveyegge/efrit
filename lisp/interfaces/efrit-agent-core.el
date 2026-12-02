@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -28,6 +28,8 @@
                   (session))
 (declare-function efrit-transcript-save "efrit-session-transcript" (session))
 (declare-function efrit-log "efrit-log" (level format-string &rest args))
+(declare-function efrit-session-forget "efrit-events" (session-id))
+(declare-function efrit-repl-session-id "efrit-repl-session" (session))
 
 ;; Owned by efrit-agent-render; reset here on session start.
 (defvar efrit-agent--todos-region)
@@ -839,6 +841,20 @@ looked up in the efrit-do table and never found, so nothing was saved."
       (error
        (require 'efrit-log)
        (efrit-log 'warn "Failed to save session on kill: %s" (error-message-string err))))))
+
+(defun efrit-agent--forget-session-on-kill ()
+  "Drop what the modules keep in memory for this buffer's session.
+The session file (saved above) is what a resume reads; the per-session
+tables (session-local variables, guard, look-back, provenance, review
+rejections, stall rounds, session diff) have nothing to say to a
+resumed session and grew with every buffer opened and closed
+\(0.33.2).  Runs after `efrit-agent--save-session-on-kill' on
+`kill-buffer-hook'."
+  (when-let* ((session-id (or (and (bound-and-true-p efrit-agent--repl-session)
+                                   (fboundp 'efrit-repl-session-id)
+                                   (efrit-repl-session-id efrit-agent--repl-session))
+                              efrit-agent--session-id)))
+    (efrit-session-forget session-id)))
 
 (defun efrit-agent--update-elapsed (buffer)
   "Update the elapsed time display in BUFFER.

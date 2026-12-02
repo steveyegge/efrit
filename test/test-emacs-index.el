@@ -108,9 +108,13 @@ package's network use; a function resolves to its library."
       (should (member "~/.mailcap" (plist-get mailcap :paths)))
       (should (member "/etc/mime.types" (plist-get mailcap :paths))))
     (should (member "mutool" (plist-get (efrit-emacs-index-entry 'doc-view) :programs)))
-    (should (equal "savehist" (plist-get (car (efrit-emacs-index-libraries-touching
-                                               (expand-file-name "history" user-emacs-directory)))
-                                         :name)))
+    ;; the index renders `user-emacs-directory' as ~/.emacs.d/; the
+    ;; test runner gives each suite a throwaway one, so the lookup
+    ;; names the conventional directory itself
+    (let ((user-emacs-directory "~/.emacs.d/"))
+      (should (equal "savehist" (plist-get (car (efrit-emacs-index-libraries-touching
+                                                 (expand-file-name "history" user-emacs-directory)))
+                                           :name))))
     (should (equal "mailcap" (plist-get (efrit-emacs-index-entry-for-function 'mailcap-parse-mailcaps) :name)))
     (should (equal "tramp-cache" (plist-get (efrit-emacs-index-entry-for-function 'tramp-cache-read-persistent-data) :name)))
     (should (memq 'url-retrieve (plist-get (efrit-emacs-index-entry 'package) :network)))))

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.33.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -60,7 +60,7 @@
   :group 'efrit-guard)
 
 (defconst efrit-guard-edit-tools
-  '("edit_file" "edit_buffer" "create_file" "write_file" "format_file")
+  '("edit_file" "edit_buffer" "create_file" "format_file")
   "Tools whose target counts as a file changed.")
 
 (defconst efrit-guard--target-keys '("path" "file" "buffer" "command" "url" "expr" "pattern" "symbol")
@@ -85,8 +85,10 @@
   "Session id -> `efrit-guard-record' for the current turn.")
 
 (defun efrit-guard-reset (session-id)
-  "Forget SESSION-ID's record: a turn begins."
+  "Forget SESSION-ID's record: a turn begins, or the session is gone."
   (remhash session-id efrit-guard--records))
+
+(add-hook 'efrit-session-forget-functions #'efrit-guard-reset)
 
 (defun efrit-guard-record (session-id)
   "SESSION-ID's record for this turn, created."
@@ -108,18 +110,38 @@
                        (car (split-string (format "%s" v) "\n")) 80 nil nil "…"))))
            efrit-guard--target-keys))
 
+(declare-function efrit-tool--get-project-root "efrit-tool-utils")
+
 (defun efrit-guard--file (tool input)
-  "The file (or buffer) TOOL with INPUT changes, or nil when TOOL is not an edit."
+  "The file (or buffer) TOOL with INPUT changes, or nil when TOOL is not an edit.
+A path is expanded against the project root, as the tools expand it,
+so \"a.el\" and \"/project/a.el\" count as one file."
   (when (member tool efrit-guard-edit-tools)
-    (let ((v (or (efrit-guard--input-get input "path")
-                 (efrit-guard--input-get input "file")
-                 (efrit-guard--input-get input "buffer"))))
-      (and v (format "%s" v)))))
+    (let ((path (or (efrit-guard--input-get input "path")
+                    (efrit-guard--input-get input "file")))
+          (buffer (efrit-guard--input-get input "buffer")))
+      (cond
+       (path (expand-file-name (format "%s" path)
+                               (and (fboundp 'efrit-tool--get-project-root)
+                                    (ignore-errors (efrit-tool--get-project-root)))))
+       (buffer (format "%s" buffer))))))
+
+(defconst efrit-guard--signature-noise
+  (concat "0x[0-9a-fA-F]+"                                 ; hex
+          "\\|[^ \t\"'(:]+\\.[A-Za-z0-9_]+:[0-9]+\\(?::[0-9]+\\)?"   ; FILE.ext:LINE[:COL]
+          "\\|\\(?:line\\|column\\|col\\|at\\|:\\)[ \t]*[0-9]+\\(?::[0-9]+\\)?"  ; positions: line 12, :40, at 7:3
+          "\\|[^ \t\"'(]*/[^ \t\"')]*")                    ; path tokens
+  "What `efrit-guard-signature' takes out of a failure line.
+Positions and paths differ between two attempts at the same fix;
+other numbers are kept, so \"expected 3, got 4\" and \"expected 3,
+got 5\" stay two failures (0.33.2; until then every digit went, and
+one exit code read as any other).")
 
 (defun efrit-guard-signature (text)
   "The first line of TEXT that names a failure, else its first line, with
-numbers, hex and paths taken out, so that two calls failing the same
-way match even when a line number or a file name differs."
+line and column positions, hex and paths taken out, so that two calls
+failing the same way match even when a line number or a file name
+differs; other numbers (an exit status, a count) stay."
   (let* ((lines (split-string (or text "") "\n" t "[ \t]+"))
          (line (or (seq-find (lambda (l) (string-match-p "[Ee]rror\\|FAIL\\|[Ff]ailed\\|exit status\\|[Dd]enied\\|void-\\|wrong-type" l))
                              lines)
@@ -127,7 +149,7 @@ way match even when a line number or a file name differs."
     (string-trim
      (replace-regexp-in-string
       "[ \t]+" " "
-      (replace-regexp-in-string "0x[0-9a-f]+\\|[0-9]+\\|[^ \t]*/[^ \t]*" "" line)))))
+      (replace-regexp-in-string efrit-guard--signature-noise "" line)))))
 
 (defun efrit-guard-note-call (session-id tool input text failed)
   "Count one call of TOOL with INPUT for SESSION-ID; TEXT is its result, FAILED whether it failed.

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.33.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, convenience
 
@@ -12,7 +12,9 @@
 ;; `efrit-complete-mode': when typing pauses for
 ;; `efrit-complete-delay', one side request asks the model for the
 ;; text to insert at point; the answer shows dimmed after the cursor.
-;; TAB inserts it, typing through it keeps it, anything else drops it.
+;; TAB inserts it, typing through it keeps it, any other command drops
+;; it (C-g included: it is a command like the others, no binding of
+;; its own, so quit keeps its meaning everywhere).
 ;; No session, nothing recorded, no tools: the request is the code
 ;; around point and nothing else, and the sandbox is not involved
 ;; because nothing runs.  A model that answers for text that is no
@@ -69,14 +71,15 @@
 (defvar-local efrit-complete--timer nil)
 (defvar-local efrit-complete--tick nil
   "The buffer's modification tick after the last command.")
+(defvar efrit-complete-mode)   ; the minor mode, defined below
 
 (defvar efrit-complete--map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "TAB") #'efrit-complete-accept)
     (define-key map (kbd "<tab>") #'efrit-complete-accept)
-    (define-key map (kbd "C-g") #'efrit-complete-dismiss)
     map)
-  "Keys while a suggestion is shown.")
+  "Keys while a suggestion is shown.  TAB only: every other command
+drops the suggestion from `post-command-hook', C-g among them.")
 
 ;; An empty overlay's `keymap' never applies at point, so the keys are
 ;; an emulation map, above the minor modes whose TAB (company, corfu,
@@ -131,19 +134,24 @@ far goes; leading blanks go when the line already ends in one."
 ;;;; Showing
 
 (defun efrit-complete-dismiss ()
-  "Hide the suggestion and drop the request in flight."
+  "Hide the suggestion and drop the request in flight.
+Outside `efrit-complete-mode' (a one-off `efrit-complete'), the
+post-command hook goes with the suggestion."
   (interactive)
   (when efrit-complete--overlay (delete-overlay efrit-complete--overlay))
   (setq efrit-complete--overlay nil efrit-complete--text nil)
   (when efrit-complete--ask
     (efrit-ask-cancel efrit-complete--ask)
-    (setq efrit-complete--ask nil)))
+    (setq efrit-complete--ask nil))
+  (unless efrit-complete-mode
+    (remove-hook 'post-command-hook #'efrit-complete--post-command t)))
 
 (defun efrit-complete-accept ()
   "Insert the suggestion shown."
   (interactive)
   (when-let* ((text efrit-complete--text))
     (efrit-complete-dismiss)
+    (barf-if-buffer-read-only)
     (insert text)))
 
 (defun efrit-complete--show (text)
@@ -158,9 +166,17 @@ far goes; leading blanks go when the line already ends in one."
 
 ;;;###autoload
 (defun efrit-complete ()
-  "Ask for a completion at point and show it as ghost text."
+  "Ask for a completion at point and show it as ghost text.
+Outside `efrit-complete-mode' the suggestion is still dropped by the
+next command: the hook that does that is put on for this one
+suggestion and taken off with it."
   (interactive)
+  (when buffer-read-only
+    (user-error "efrit-complete: the buffer is read-only; nothing could be inserted"))
   (efrit-complete-dismiss)
+  (unless efrit-complete-mode
+    (setq efrit-complete--tick (buffer-chars-modified-tick))
+    (add-hook 'post-command-hook #'efrit-complete--post-command nil t))
   (let ((buffer (current-buffer))
         (tick (buffer-chars-modified-tick))
         (point (point))
@@ -214,7 +230,9 @@ character of the suggestion; the suggestion is then shown without it."
       (efrit-complete))))
 
 (defun efrit-complete--post-command ()
-  "After a command: keep, drop or ask for a suggestion."
+  "After a command: keep, drop or ask for a suggestion.
+Asks again only under `efrit-complete-mode'; a one-off `efrit-complete'
+shows one suggestion and the next command ends it."
   (let ((changed (not (eql efrit-complete--tick (buffer-chars-modified-tick)))))
     (setq efrit-complete--tick (buffer-chars-modified-tick))
     (unless (or (memq this-command '(nil efrit-complete-accept efrit-complete))
@@ -222,15 +240,16 @@ character of the suggestion; the suggestion is then shown without it."
       (efrit-complete-dismiss)
       (when efrit-complete--timer (cancel-timer efrit-complete--timer))
       (setq efrit-complete--timer
-            (and changed (efrit-complete--worth-asking-p)
+            (and efrit-complete-mode changed (efrit-complete--worth-asking-p)
                  (run-with-idle-timer efrit-complete-delay nil
                                       #'efrit-complete--ask-later (current-buffer)))))))
 
 ;;;###autoload
 (define-minor-mode efrit-complete-mode
   "Ask the model for a completion when typing pauses; show it as ghost text.
-\\<efrit-complete--map>\\[efrit-complete-accept] inserts it, \
-\\[efrit-complete-dismiss] hides it, and typing goes on past it."
+\\<efrit-complete--map>\\[efrit-complete-accept] inserts it; any other
+command (typing included) goes on past it, and typing the suggestion's
+next character keeps the rest."
   :lighter " ✦"
   :group 'efrit-complete
   (if efrit-complete-mode

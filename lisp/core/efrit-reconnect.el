@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -165,10 +165,12 @@ Tests and the drive replace it.")
            efrit-reconnect--state))
 
 (defun efrit-reconnect-reset (session-id)
-  "Forget SESSION-ID's retry state: a request got through, or the turn ended."
+  "Forget SESSION-ID's retry state: a request got through, the turn ended, or the session is gone."
   (when-let* ((timer (efrit-reconnect--get session-id :timer)))
     (when (timerp timer) (cancel-timer timer)))
   (remhash session-id efrit-reconnect--state))
+
+(add-hook 'efrit-session-forget-functions #'efrit-reconnect-reset)
 
 (defun efrit-reconnect-attempts (session-id)
   (or (efrit-reconnect--get session-id :attempts) 0))

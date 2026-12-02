@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, maint
 
@@ -28,6 +28,11 @@
 ;; Environment: EFRIT_TEST_EMACS names the Emacs to run the suites
 ;; with (default: the one running this script); EFRIT_TEST_JOBS is
 ;; how many run at once (default 4).
+;;
+;; Each suite runs with a throwaway `user-emacs-directory' (0.33.2):
+;; a suite that drives a real turn records grants, transcripts and
+;; sessions under efrit's data directory, and those landed in the
+;; developer's ~/.emacs.d (3391 fake grant-history entries).
 
 ;;; Code:
 
@@ -62,11 +67,16 @@
                         (directory-files (expand-file-name "test" efrit-run-tests--repo)
                                          t "\\`test-.*\\.el\\'"))))
 
-(defun efrit-run-tests--command (file)
-  "The command line that runs FILE's suite in a fresh Emacs."
+(defun efrit-run-tests--command (file emacs-directory)
+  "The command line that runs FILE's suite in a fresh Emacs.
+EMACS-DIRECTORY is its `user-emacs-directory': a throwaway, so the
+grants, transcripts, sessions and timers a suite records never land
+in the user's own `~/.emacs.d' (`efrit-data-directory' and the
+session store are derived from it when efrit loads)."
   (append (list (or (getenv "EFRIT_TEST_EMACS")
                     (expand-file-name invocation-name invocation-directory))
-                "-Q" "--batch")
+                "-Q" "--batch"
+                "--eval" (format "(setq user-emacs-directory %S)" (file-name-as-directory emacs-directory)))
           (cl-mapcan (lambda (d) (list "-L" (expand-file-name d efrit-run-tests--repo)))
                      efrit-run-tests--load-path)
           (list "-l" "ert" "-l" file "-f" "ert-run-tests-batch-and-exit")))
@@ -84,9 +94,12 @@
     (nreverse names)))
 
 (defun efrit-run-tests--start (file done)
-  "Run FILE's suite; call DONE with (FILE EXIT-STATUS OUTPUT) when it ends."
+  "Run FILE's suite in its own throwaway `user-emacs-directory'.
+DONE is called with (FILE EXIT-STATUS OUTPUT) when it ends; the
+directory is deleted then."
   (let* ((buf (generate-new-buffer (format " *efrit-test %s*" (file-name-nondirectory file))))
-         (command (efrit-run-tests--command file))
+         (emacs-directory (make-temp-file "efrit-test-emacs-" t))
+         (command (efrit-run-tests--command file emacs-directory))
          (default-directory efrit-run-tests--repo))
     (make-process
      :name (file-name-nondirectory file)
@@ -97,6 +110,7 @@
                  (unless (process-live-p proc)
                    (let ((output (with-current-buffer buf (buffer-string))))
                      (kill-buffer buf)
+                     (ignore-errors (delete-directory emacs-directory t))
                      (funcall done file (process-exit-status proc) output)))))))
 
 (defun efrit-run-tests-main ()

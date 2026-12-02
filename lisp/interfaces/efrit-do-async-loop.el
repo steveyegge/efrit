@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -204,6 +204,13 @@ from the session_complete tool, rendered in the agent buffer (ef-ter)."
 
     ;; Complete session (this clears active session state)
     (efrit-session-complete session stop-reason)
+    ;; the per-turn tables keyed by this id (efrit-loop's stall rounds,
+    ;; the guard, the look-back, the provenance entries) go with the
+    ;; session: an efrit-do session is one turn
+    (efrit-loop-stall-reset session-id)
+    (efrit-guard-reset session-id)
+    (efrit-lookback-reset session-id)
+    (efrit-provenance-forget session-id)
 
     ;; Fire appropriate event based on stop reason
     (let ((elapsed (float-time

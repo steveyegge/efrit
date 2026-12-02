@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -109,6 +109,26 @@ session starts with."
 (defun efrit-session-local-forget (session-id)
   "Drop SESSION-ID's stored session-local values."
   (remhash session-id efrit-session--locals))
+
+(defvar efrit-session-forget-functions nil
+  "Functions called with a session id when that session is gone for good.
+Its agent buffer was killed, or a handoff moved its state to a new
+id.  Each module that keeps a table keyed by session id adds its
+`forget' function here (`efrit-session-local-forget' is called by
+`efrit-session-forget' itself), so the tables do not grow with every
+session opened and closed in one Emacs (0.33.2).")
+
+(defun efrit-session-forget (session-id)
+  "Drop everything kept in memory for SESSION-ID.
+Runs `efrit-session-forget-functions'; one that fails is logged and
+the rest still run.  Nothing on disk is touched."
+  (when session-id
+    (efrit-session-local-forget session-id)
+    (dolist (fn efrit-session-forget-functions)
+      (condition-case err
+          (funcall fn session-id)
+        (error (efrit-log 'warn "session %s: %s failed to forget it: %s"
+                          session-id fn (error-message-string err)))))))
 
 (defun efrit-session--locals-enter (session-id)
   "Set every session-local variable from SESSION-ID's store.

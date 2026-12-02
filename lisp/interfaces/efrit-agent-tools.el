@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -62,12 +62,19 @@ Follows precedence: explicit summary > annotations > truncated result."
   (and (stringp result)
        (string-prefix-p efrit-review-rejected-prefix result)))
 
+(defun efrit-agent--deferred-result-p (result)
+  "Non-nil if RESULT is a call that waits for the user's permission (efrit-deferred)."
+  (and (stringp result)
+       (string-prefix-p efrit-deferred-prefix result)))
+
 (defun efrit-agent--denied-result-p (result)
   "Non-nil if RESULT is a denial or rejection, not a tool failure.
-Covers sandbox and permission denials by the user and reviewer
-rejections: all are rows the tool never ran, rendered muted."
+Covers sandbox and permission denials by the user, calls that wait
+for the user's permission, and reviewer rejections: all are rows the
+tool never ran, rendered muted."
   (and (stringp result)
        (or (string-prefix-p efrit-sandbox-denied-prefix result)
+           (efrit-agent--deferred-result-p result)
            (string-prefix-p "Error permission denied" result)
            (efrit-agent--rejected-result-p result))))
 
@@ -86,6 +93,8 @@ SUCCESS-P indicates if the tool succeeded."
      ;; A reviewer rejection: the reason is the summary
      ((efrit-agent--rejected-result-p result)
       (concat "rejected · " (efrit-agent--error-gist result-str)))
+     ;; A call that waits for the user's permission (efrit-deferred)
+     ((efrit-agent--deferred-result-p result) "waiting for you")
      ;; A denial: say so, plus what was refused unless the row's
      ;; target (the command) already says it
      ((efrit-agent--denied-result-p result)
@@ -736,9 +745,12 @@ Diffs are syntax-highlighted if `efrit-agent-show-diff' is non-nil."
         ;; result text is instructions for the model, not for here.
         ((efrit-agent--denied-result-p result)
          (concat indent "  "
-                 (propertize (if (string-search efrit-sandbox-refused-by-rule result)
-                                 "Refused by efrit's rules, without asking you; the model was told to continue without it."
-                               "You declined; the model was told to continue without it.")
+                 (propertize (cond
+                              ((efrit-agent--deferred-result-p result)
+                               "Waiting for you: nobody was here to allow it; the turn paused on this call.")
+                              ((string-search efrit-sandbox-refused-by-rule result)
+                               "Refused by efrit's rules, without asking you; the model was told to continue without it.")
+                              (t "You declined; the model was told to continue without it."))
                              'face 'efrit-agent-timestamp)
                  "\n"))
         (success-p

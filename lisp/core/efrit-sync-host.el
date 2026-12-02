@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.32.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai, comm
 
@@ -715,6 +715,22 @@ snapshot from the start)."
 (defvar efrit-sync-host--streams (make-hash-table :test 'equal)
   "Session id -> (TEXT TIMER MESSAGE-ID) of the message streaming right now.")
 
+(defun efrit-sync-host--rename (old-id new-id)
+  "The session OLD-ID is now NEW-ID: its log, stream and the peers' subscriptions follow.
+The `session-renamed' event itself is logged and fanned out under
+OLD-ID before the move, so a peer that was away (and replays the
+log) still hears it."
+  (when-let* ((cell (gethash old-id efrit-sync-host--logs)))
+    (puthash new-id cell efrit-sync-host--logs)
+    (remhash old-id efrit-sync-host--logs))
+  (when-let* ((st (gethash old-id efrit-sync-host--streams)))
+    (puthash new-id st efrit-sync-host--streams)
+    (remhash old-id efrit-sync-host--streams))
+  (dolist (peer (efrit-sync-host-peers))
+    (when (member old-id (efrit-sync-peer-subscriptions peer))
+      (setf (efrit-sync-peer-subscriptions peer)
+            (cons new-id (remove old-id (efrit-sync-peer-subscriptions peer)))))))
+
 (defun efrit-sync-host--on-event (event)
   "Subscriber on `t': log and fan out EVENT when it is a session's and not remote."
   (when (and efrit-sync-host--server
@@ -723,6 +739,12 @@ snapshot from the start)."
     (let ((type (alist-get :type event))
           (id (alist-get :session-id event)))
       (pcase type
+        ('session-renamed
+         (efrit-sync-host--stream-end id)
+         (when-let* ((frame (efrit-sync-event-json event)))
+           (efrit-sync-host--fan-out id (efrit-sync-host--log id frame) frame))
+         (efrit-sync-host--rename id (alist-get :new-id event))
+         (efrit-sync-host--emit-meta (alist-get :new-id event)))
         ;; streaming text: accumulate, send whole-message updates on a timer
         ('text-delta (efrit-sync-host--stream-delta id (alist-get :text event)))
         ('text-end (efrit-sync-host--stream-end id))

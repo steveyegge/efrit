@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.33.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -24,13 +24,19 @@
 ;; the live set but stay in the file.  Nothing is ever deleted by the
 ;; model; `efrit-notes-forget' is the user's.
 ;;
-;; Consolidation (`efrit-notes-consolidate', also a daily timer when
-;; `efrit-notes-consolidate-daily' is set) asks the model, in a side
-;; request, to merge duplicates and mark stale notes; it writes
-;; replacement notes through the same path, so the result is one
-;; more generation, never a lost one.  The model writes notes with the
-;; `note' tool and reads them with `notes'; the user with
-;; `efrit-notes-add' and `efrit-notes-show'.
+;; Consolidation (`efrit-notes-consolidate', also once a day for every
+;; project in the file when `efrit-notes-consolidate-daily' is set)
+;; asks the model, in a side request, to merge duplicates and mark
+;; stale notes; it writes replacement notes through the same path, so
+;; the result is one more generation, never a lost one.  The model
+;; writes notes with the `note' tool and reads them with `notes'; the
+;; user with `efrit-notes-add' and `efrit-notes-show'.
+;;
+;; Several Emacsen may share one `notes.json' (one data directory over
+;; a synced home): the file is read again before every write and
+;; merged per project by id, so one Emacs's note does not drop the
+;; other's.  A file that does not parse is moved aside, never
+;; overwritten with an empty set.
 
 ;;; Code:
 
@@ -58,9 +64,22 @@
   :group 'efrit-notes)
 
 (defcustom efrit-notes-consolidate-daily nil
-  "When a string \"HH:MM\", a timer consolidates each project's notes daily at that time.
-Needs efrit-timers.  nil: only by hand (`efrit-notes-consolidate')."
+  "When a string \"HH:MM\", every project's notes are consolidated daily at that time.
+A plain Emacs timer (`efrit-notes-ensure-daily-consolidation'), no
+session needed; the request is a side request.  nil: only by hand
+\(`efrit-notes-consolidate')."
   :type '(choice (const nil) string)
+  :group 'efrit-notes)
+
+(defcustom efrit-notes-max-chars 2000
+  "Longest text one note may hold; a longer one is refused at `efrit-notes-add'.
+The prompt section would otherwise be one note long."
+  :type 'integer
+  :group 'efrit-notes)
+
+(defcustom efrit-notes-max-refs 20
+  "Most earlier notes one note may replace."
+  :type 'integer
   :group 'efrit-notes)
 
 (defconst efrit-notes-file-name "notes.json")
@@ -69,6 +88,10 @@ Needs efrit-timers.  nil: only by hand (`efrit-notes-consolidate')."
 (defvar efrit-notes--store nil
   "Project root -> list of notes (plists, oldest first), as loaded.")
 (defvar efrit-notes--loaded nil)
+(defvar efrit-notes--file-mtime nil "The file's modification time at the last read or write.")
+(defvar efrit-notes--removed nil
+  "Alist ROOT -> ids this Emacs forgot since the last save; a merge must not bring them back.")
+(defvar efrit-notes--daily nil "The daily consolidation timer, or nil.")
 
 ;;;; Storage
 
@@ -82,12 +105,10 @@ Needs efrit-timers.  nil: only by hand (`efrit-notes-consolidate')."
     (expand-file-name (or root (ignore-errors (efrit-tool--get-project-root)) default-directory)))))
 
 (defun efrit-notes--from-json (obj)
+  "A note plist from the hash table OBJ (arrays were parsed as lists)."
   (let (out)
     (maphash (lambda (k v)
-               (setq out (plist-put out (intern (concat ":" k))
-                                    (cond ((eq v :null) nil)
-                                          ((and (equal k "refs") (listp v)) v)
-                                          (t v)))))
+               (setq out (plist-put out (intern (concat ":" k)) (if (eq v :null) nil v))))
              obj)
     out))
 
@@ -101,38 +122,88 @@ Needs efrit-timers.  nil: only by hand (`efrit-notes-consolidate')."
                 out))))
     (nreverse out)))
 
+(defun efrit-notes--read-file ()
+  "The store in the file, or nil; the file's mtime is remembered.
+A file that does not parse is moved aside (`notes.json.broken'), so
+the next save does not overwrite the user's notes with an empty set."
+  (let ((file (efrit-notes-file)))
+    (when (file-readable-p file)
+      (condition-case err
+          (let ((obj (with-temp-buffer
+                       (insert-file-contents file)
+                       (json-parse-buffer :object-type 'hash-table :array-type 'list
+                                          :null-object :null)))
+                (out nil))
+            (maphash (lambda (root notes)
+                       (push (cons root (mapcar #'efrit-notes--from-json notes)) out))
+                     (gethash "projects" obj (make-hash-table)))
+            (setq efrit-notes--file-mtime (file-attribute-modification-time (file-attributes file)))
+            out)
+        (error
+         (efrit-log 'warn "notes: %s unreadable (%s); moved to %s.broken" file (error-message-string err) file)
+         (ignore-errors (rename-file file (concat file ".broken") t))
+         nil)))))
+
+(defun efrit-notes--file-changed-p ()
+  "Whether another process wrote the file since this Emacs read or wrote it."
+  (let ((file (efrit-notes-file)))
+    (and (file-readable-p file)
+         (not (equal efrit-notes--file-mtime
+                     (file-attribute-modification-time (file-attributes file)))))))
+
+(defun efrit-notes--merge (ours theirs removed)
+  "OURS and THEIRS (stores: alists ROOT -> notes) merged per project by id.
+A note in both is one note; one only in THEIRS (another Emacs wrote
+it) is kept unless REMOVED (ROOT -> ids) says this Emacs forgot it;
+one only in OURS is kept (it is new here).  Notes come out oldest
+first by id."
+  (let ((roots (delete-dups (append (mapcar #'car ours) (mapcar #'car theirs))))
+        (out nil))
+    (dolist (root roots)
+      (let* ((mine (cdr (assoc root ours)))
+             (gone (cdr (assoc root removed)))
+             (notes (copy-sequence mine)))
+        (dolist (tm (cdr (assoc root theirs)))
+          (let ((id (plist-get tm :id)))
+            (unless (or (memql id gone)
+                        (cl-find id notes :key (lambda (n) (plist-get n :id))))
+              (push tm notes))))
+        (when notes
+          (push (cons root (sort notes (lambda (a b) (< (or (plist-get a :id) 0) (or (plist-get b :id) 0)))))
+                out))))
+    (nreverse out)))
+
 (defun efrit-notes-load (&optional force)
-  "Read the notes file once (again with FORCE).  Never signals."
-  (when (or force (not efrit-notes--loaded))
+  "Read the notes file once (again with FORCE, or when the file changed).  Never signals.
+A file another Emacs changed is merged with what this one holds."
+  (cond
+   ((or force (not efrit-notes--loaded))
     (setq efrit-notes--loaded t
-          efrit-notes--store
-          (let ((file (efrit-notes-file)))
-            (and (file-readable-p file)
-                 (condition-case err
-                     (let ((obj (with-temp-buffer
-                                  (insert-file-contents file)
-                                  (json-parse-buffer :object-type 'hash-table :array-type 'list
-                                                     :null-object :null)))
-                           (out nil))
-                       (maphash (lambda (root notes)
-                                  (push (cons root (mapcar #'efrit-notes--from-json notes)) out))
-                                (gethash "projects" obj (make-hash-table)))
-                       out)
-                   (error (efrit-log 'warn "notes: %s unreadable (%s)" file (error-message-string err))
-                          nil))))))
+          efrit-notes--store (efrit-notes--read-file)))
+   ((efrit-notes--file-changed-p)
+    (setq efrit-notes--store (efrit-notes--merge efrit-notes--store (efrit-notes--read-file)
+                                                 efrit-notes--removed))))
   efrit-notes--store)
 
 (defun efrit-notes-save ()
+  "Write the store to the file, merged with what another Emacs wrote meanwhile."
   (condition-case err
-      (efrit-settings-write-json
-       (efrit-notes-file)
-       (list (cons 'version 1)
-             (cons 'projects
-                   (or (mapcar (lambda (cell)
-                                 (cons (intern (car cell))
-                                       (vconcat (mapcar #'efrit-notes--to-json (cdr cell)))))
-                               efrit-notes--store)
-                       (make-hash-table)))))
+      (progn
+        (when (efrit-notes--file-changed-p)
+          (setq efrit-notes--store (efrit-notes--merge efrit-notes--store (efrit-notes--read-file)
+                                                       efrit-notes--removed)))
+        (setq efrit-notes--removed nil)
+        (efrit-settings-write-json
+         (efrit-notes-file)
+         (list (cons 'version 1)
+               (cons 'projects
+                     (or (mapcar (lambda (cell)
+                                   (cons (intern (car cell))
+                                         (vconcat (mapcar #'efrit-notes--to-json (cdr cell)))))
+                                 efrit-notes--store)
+                         (make-hash-table)))))
+        (setq efrit-notes--file-mtime
+              (file-attribute-modification-time (file-attributes (efrit-notes-file)))))
     (error (efrit-log 'warn "notes: cannot write %s: %s" (efrit-notes-file) (error-message-string err)))))
 
 ;;;; Queries
@@ -180,12 +251,18 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
       (error "A note needs a title"))
     (unless (and (stringp text) (not (string-empty-p (string-trim text))))
       (error "A note needs text"))
+    (when (> (length text) efrit-notes-max-chars)
+      (error "A note's text is at most %d characters (this one has %d); keep the conclusion, not the transcript"
+             efrit-notes-max-chars (length text)))
+    (setq refs (delete-dups (copy-sequence refs)))
+    (when (> (length refs) efrit-notes-max-refs)
+      (error "A note may replace at most %d earlier notes" efrit-notes-max-refs))
     (dolist (r refs)
       (unless (efrit-notes-get r root)
         (error "No note #%s to cite" r)))
     (let ((note (list :id (efrit-notes--next-id root) :kind kind
                       :title (string-trim title) :text (string-trim text)
-                      :refs (delete-dups (copy-sequence refs))
+                      :refs refs
                       :at (format-time-string "%Y-%m-%dT%H:%M:%S%z") :by by)))
       (let ((cell (assoc root efrit-notes--store)))
         (if cell
@@ -211,12 +288,21 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
                                  notes)))
            (unless choices (user-error "No notes for this project"))
            (cdr (assoc (completing-read "Forget note: " choices nil t) choices)))))
+  (efrit-notes-load)
   (let* ((root (efrit-notes-root root))
          (cell (assoc root efrit-notes--store)))
-    (when cell
-      (setcdr cell (cl-remove id (cdr cell) :key (lambda (n) (plist-get n :id))))
-      (efrit-notes-save)
-      (message "efrit: note #%d forgotten" id))))
+    (unless (and cell (efrit-notes-get id root))
+      (user-error "No note #%s in %s" id root))
+    ;; the note goes, and so does every citation of it: a later note
+    ;; that only merged it with others still replaces the others
+    (setcdr cell (mapcar (lambda (n)
+                           (if (memql id (plist-get n :refs))
+                               (plist-put (copy-sequence n) :refs (remove id (plist-get n :refs)))
+                             n))
+                         (cl-remove id (cdr cell) :key (lambda (n) (plist-get n :id)))))
+    (push id (alist-get root efrit-notes--removed nil nil #'equal))
+    (efrit-notes-save)
+    (message "efrit: note #%d forgotten" id)))
 
 ;;;; Rendering
 
@@ -232,18 +318,26 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
       (concat head ": " (truncate-string-to-width
                          (replace-regexp-in-string "\n" " " (plist-get note :text)) 160 nil nil "…")))))
 
+(defconst efrit-notes--prompt-header
+  "\n\nPROJECT NOTES (what earlier sessions concluded; kinds: fact, decision, rejected = tried or considered and dropped, do not propose it again without new reasons; the newest first; correct a wrong one with the note tool, citing its id):\n"
+  "What opens the notes section of the system prompt; counted in the budget.")
+
 (defun efrit-notes-prompt-section (&optional root)
   "The live notes of ROOT's project for the system prompt, newest first under the budget, or \"\"."
   (if (not efrit-notes-enabled) ""
     (let* ((live (reverse (efrit-notes-live root)))
-           (lines nil) (size 0) (left 0))
-      (dolist (n live)
-        (let ((line (efrit-notes-format n t)))
+           (lines nil)
+           (size (length efrit-notes--prompt-header))
+           (left 0))
+      ;; newest first until one does not fit; the rest are "older",
+      ;; so the model never sees a gap in the middle of the list
+      (while live
+        (let ((line (efrit-notes-format (car live) t)))
           (if (<= (+ size (length line) 1) efrit-notes-prompt-max-chars)
-              (progn (push line lines) (cl-incf size (1+ (length line))))
-            (cl-incf left))))
+              (progn (push line lines) (cl-incf size (1+ (length line))) (pop live))
+            (setq left (length live) live nil))))
       (if (null lines) ""
-        (concat "\n\nPROJECT NOTES (what earlier sessions concluded; kinds: fact, decision, rejected = tried or considered and dropped, do not propose it again without new reasons; the newest first; correct a wrong one with the note tool, citing its id):\n"
+        (concat efrit-notes--prompt-header
                 (string-join (nreverse lines) "\n")
                 (if (> left 0) (format "\n[%d older note%s not shown; the notes tool lists them]" left (if (= left 1) "" "s")) "")
                 "\n")))))
@@ -293,6 +387,7 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
   "Register the note and notes tools.  Idempotent."
   (interactive)
   (require 'efrit-tool-registry)
+  (efrit-notes-ensure-daily-consolidation)
   (when efrit-notes-enabled
     (efrit-register-tool "note"
                          :description "Keep a conclusion for this project across sessions: a fact about how it is, a decision and why, or something rejected (tried or considered and dropped, with the reason) so nobody proposes it again. Short title, the conclusion in text. To correct or merge earlier notes, name their ids in replaces: they drop out of the live set. Not for progress of the current task."
@@ -351,18 +446,25 @@ on failure and the message)."
                     (when callback (funcall callback nil err)))
            (let ((written 0) (used nil))
              (dolist (item (efrit-notes--parse-consolidation text))
-               (let ((refs (efrit-notes--ids (alist-get 'replaces item))))
-                 ;; each note replaced once, each existing and live
-                 (setq refs (cl-remove-if (lambda (r) (or (memql r used) (not (cl-find r live :key (lambda (n) (plist-get n :id))))))
-                                          refs))
-                 (when (and refs (stringp (alist-get 'title item)) (stringp (alist-get 'text item)))
-                   (condition-case e
-                       (progn
-                         (efrit-notes-add (alist-get 'title item) (alist-get 'text item)
-                                          (or (alist-get 'kind item) "fact") refs "consolidation" root)
-                         (setq used (append used refs))
-                         (cl-incf written))
-                     (error (efrit-log 'warn "notes: consolidation note refused: %s" (error-message-string e)))))))
+               (condition-case e
+                   (let* ((refs (efrit-notes--ids (alist-get 'replaces item)))
+                          ;; each note replaced once, each existing and live
+                          (refs (cl-remove-if (lambda (r) (or (memql r used)
+                                                              (not (cl-find r live :key (lambda (n) (plist-get n :id))))))
+                                              refs))
+                          (kinds (delete-dups (mapcar (lambda (r) (plist-get (efrit-notes-get r root) :kind)) refs)))
+                          (kind (or (alist-get 'kind item) (car kinds))))
+                     ;; a replacement keeps the kind of what it replaces:
+                     ;; a merged "rejected" must not come back as a "fact"
+                     ;; and be proposed again
+                     (when (and refs (> (length refs) 0)
+                                (stringp (alist-get 'title item)) (stringp (alist-get 'text item)))
+                       (unless (member kind kinds)
+                         (error "replacement of %s notes cannot be a %s" (mapconcat #'identity kinds "/") kind))
+                       (efrit-notes-add (alist-get 'title item) (alist-get 'text item) kind refs "consolidation" root)
+                       (setq used (append used refs))
+                       (cl-incf written)))
+                 (error (efrit-log 'warn "notes: consolidation note refused: %s" (error-message-string e)))))
              (efrit-log 'info "notes: consolidation of %s wrote %d note(s)" root written)
              (efrit-publish 'note `((:kind . notes) (:face . shadow)
                                     (:text . ,(format "✎ notes consolidated: %d replacement%s" written (if (= written 1) "" "s")))))
@@ -371,20 +473,38 @@ on failure and the message)."
        :purpose (format "consolidating the notes of %s" root)
        :key (concat "notes-consolidate-" root)))))
 
-(declare-function efrit-timers-set "efrit-timers")
-(declare-function efrit-timers-list "efrit-timers")
+(defun efrit-notes-consolidate-all ()
+  "Consolidate the notes of every project in the file, one side request each."
+  (interactive)
+  (efrit-notes-load)
+  (dolist (cell efrit-notes--store)
+    (efrit-notes-consolidate (car cell))))
 
-(defun efrit-notes-ensure-daily-consolidation (&optional root)
-  "When `efrit-notes-consolidate-daily' is set, make sure ROOT's project has the timer.
-The timer's turn tells the model to run the consolidation; it is set
-by \"efrit\", so it never lapses."
-  (when (and efrit-notes-consolidate-daily (require 'efrit-timers nil t))
-    (let* ((root (efrit-notes-root root))
-           (text (format "Consolidate this project's notes: call (efrit-notes-consolidate) through eval_sexp, then end the turn. Project: %s" root))
-           (session (bound-and-true-p efrit-current-session-id)))
-      (when (and session
-                 (not (cl-some (lambda (tm) (equal (plist-get tm :text) text)) (efrit-timers-list session))))
-        (efrit-timers-set session text (list :daily efrit-notes-consolidate-daily) "efrit")))))
+(defun efrit-notes--daily-first-time (hhmm)
+  "The next time of day HHMM, as a time value, for `run-at-time'."
+  (let* ((hm (mapcar #'string-to-number (split-string hhmm ":")))
+         (d (decode-time))
+         (today (encode-time (list 0 (cadr hm) (car hm) (decoded-time-day d)
+                                   (decoded-time-month d) (decoded-time-year d) nil -1 nil))))
+    (if (time-less-p (current-time) today) today (time-add today (* 24 3600)))))
+
+(defun efrit-notes-ensure-daily-consolidation ()
+  "Start (or stop) the daily consolidation timer per `efrit-notes-consolidate-daily'.
+A plain Emacs timer: it needs no session, and one timer serves every
+project in the file.  Called when the tools are set up; call it again
+after changing the option."
+  (when (timerp efrit-notes--daily) (cancel-timer efrit-notes--daily))
+  (setq efrit-notes--daily nil)
+  (when (and efrit-notes-enabled (stringp efrit-notes-consolidate-daily))
+    (if (not (string-match-p "\\`\\([01]?[0-9]\\|2[0-3]\\):[0-5][0-9]\\'" efrit-notes-consolidate-daily))
+        (efrit-log 'warn "notes: efrit-notes-consolidate-daily is %S, not \"HH:MM\"; no daily consolidation"
+                   efrit-notes-consolidate-daily)
+      (setq efrit-notes--daily
+            (run-at-time (efrit-notes--daily-first-time efrit-notes-consolidate-daily) (* 24 3600)
+                         (lambda ()
+                           (condition-case err (efrit-notes-consolidate-all)
+                             (error (efrit-log 'warn "notes: daily consolidation failed: %s"
+                                               (error-message-string err))))))))))
 
 ;;;; The user's view
 

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.20.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -37,6 +37,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'efrit-log)
+(require 'efrit-events)   ; efrit-session-forget-functions
 (require 'efrit-vcs)
 
 (defgroup efrit-session-diff nil
@@ -116,8 +117,10 @@ later writes only move the file to the front."
                          efrit-session-diff--files)))
 
 (defun efrit-session-diff-forget (&optional session-id)
-  "Drop SESSION-ID's tracked files: a new conversation starts clean."
+  "Drop SESSION-ID's tracked files: a new conversation starts clean, or the session is gone."
   (remhash (or session-id (bound-and-true-p efrit-current-session-id)) efrit-session-diff--files))
+
+(add-hook 'efrit-session-forget-functions #'efrit-session-diff-forget)
 
 ;;;; The diff
 

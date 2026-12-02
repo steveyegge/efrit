@@ -42,6 +42,10 @@ next turn; the feature off leaves the text alone."
   (should (equal '(12 15) (efrit-provenance-parse-sources "The answer.\n\n**Sources:** #12, #15\n")))
   (should (equal '(3) (efrit-provenance-parse-sources "Sources #3.")))
   (should (equal '(4 5) (efrit-provenance-parse-sources "x\nSources: 4 5 4")))
+  ;; words around the ids (0.33.2): the #N tokens count, bare numbers do not
+  (should (equal '(12 15) (efrit-provenance-parse-sources "x\nSources: #12 (the file, line 40), #15 (the grep)")))
+  (should (equal '(7) (efrit-provenance-parse-sources "x\n- **Sources**: #7 read_file a.el.")))
+  (should-not (efrit-provenance-parse-sources "x\nSources: none of this turn"))
   (should-not (efrit-provenance-parse-sources "Sources: #12 are listed above.\nMore text."))
   (should-not (efrit-provenance-parse-sources "No line here"))
   (should-not (efrit-provenance-parse-sources nil)))
@@ -64,7 +68,6 @@ and a note say what was kept."
                        (efrit-provenance-note-answer id nil "Found it.\nSources: #3 #1 #2 #9")))
             (should (equal '(3 1) (mapcar #'efrit-provenance-entry-id refs)))
             (should (= 2 dropped))
-            (should (equal refs (efrit-provenance-last-refs id)))
             (should (= 1 (length events)))
             (should (= 2 (alist-get :dropped (car events))))
             (should (equal '(3 1) (mapcar (lambda (r) (plist-get r :id)) (alist-get :refs (car events)))))

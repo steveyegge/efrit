@@ -746,7 +746,7 @@ directions, flat fields kept for a single op; author colours by CRDT
 site, who-here, a check command (`buffer.digest`), a wire debug switch;
 `test-sync-live.el` runs the peer side against a real host when
 `EFRIT_TEST_SYNC_HOST` names it.  Tests: `test-sync-share.el` (18),
-`test-sync-host.el` (10), `test-sync-live.el` (3, env-gated),
+`test-sync-host.el` (11), `test-sync-live.el` (3, env-gated),
 `test-testdrive.el` section 13 (+1 step).
 
 1. **0.26 sync-core (L0 + L1 read)**: key, pairing, ssh transport over a

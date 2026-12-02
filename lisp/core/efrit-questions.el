@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.13.1
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -118,13 +118,26 @@ left the turn with no question and no answer."
                                  (append (if (stringp content) nil content) nil))
                     (setq asked t)))
                  ((equal role "user")
-                  (when (or (stringp content)
-                            (cl-some (lambda (b) (equal (efrit-questions--get b "type") "text"))
-                                     (append content nil)))
+                  (when (efrit-questions--user-typed-p content)
                     ;; the user's text: it answers a question only if one was asked before it
                     (setq answers asked
                           asked nil)))))
     answers))
+
+(defun efrit-questions--user-typed-p (content)
+  "Non-nil when a user message's CONTENT holds text the user typed.
+Tool results are not the user's words, and neither is the note efrit
+adds to carry a turn past the round limit (efrit-lookback): that note
+must not read as an answer to the model's question, nor as a new
+message that allows one more refusal."
+  (let ((texts (cond ((stringp content) (list content))
+                     ((or (vectorp content) (listp content))
+                      (cl-loop for b across (vconcat content)
+                               when (equal (efrit-questions--get b "type") "text")
+                               collect (efrit-questions--get b "text"))))))
+    (cl-some (lambda (text) (not (and (fboundp 'efrit-lookback-frame-p)
+                                      (efrit-lookback-frame-p text))))
+             texts)))
 
 (defun efrit-questions--already-refused-p (messages)
   "Non-nil when a refusal was already returned since the user's last text.
@@ -136,21 +149,20 @@ long as the model re-asked: 19 rows on 2026-10-21."
     (cl-loop for m across (vconcat messages)
              when (equal (efrit-questions--get m "role") "user")
              do (let ((content (efrit-questions--get m "content")))
-                  (cond
-                   ((stringp content) (setq refused nil))
-                   ((or (vectorp content) (listp content))
+                  ;; the user's own words start the count again; efrit's
+                  ;; round-limit note does not (efrit-lookback)
+                  (when (efrit-questions--user-typed-p content)
+                    (setq refused nil))
+                  (when (or (vectorp content) (listp content))
                     (cl-loop for block across (vconcat content)
-                             for type = (efrit-questions--get block "type")
-                             do (cond
-                                 ((equal type "text") (setq refused nil))
-                                 ((and (equal type "tool_result")
+                             when (and (equal (efrit-questions--get block "type") "tool_result")
                                        (let ((c (efrit-questions--get block "content")))
                                          ;; behind a result id, when the
                                          ;; refusal was stamped (0.33.0)
                                          (and (stringp c)
                                               (string-prefix-p efrit-questions-answer-first-message
                                                                (efrit-provenance-strip c)))))
-                                  (setq refused t))))))))
+                             do (setq refused t)))))
     refused))
 
 (defun efrit-questions-answer-first-p (messages content)

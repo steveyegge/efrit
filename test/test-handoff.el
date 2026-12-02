@@ -91,8 +91,95 @@ reviewer-facing request text is the handoff."
       (let ((kill-buffer-query-functions nil)) (kill-buffer buf))
       (delete-directory efrit-session-persist-dir t))))
 
+(ert-deftest test-handoff-rekeys-state-and-holds-the-session ()
+  "While the handoff is written the session is busy (input queues, a
+second /handoff is refused); when it is applied the session-local
+values and the timers follow the new id, the old id's tables are
+dropped, peers hear `session-renamed', and the queue goes out."
+  (let* ((efrit-session-persist-dir (make-temp-file "efrit-handoff-persist" t))
+         (efrit-data-directory (make-temp-file "efrit-handoff-data" t))
+         (efrit-timers--list nil) (efrit-timers--loaded nil) (efrit-timers--file-mtime nil)
+         (efrit-timers--base-ids nil) (efrit-timers--removed nil) (efrit-timers--poll nil)
+         (buf (test-handoff--session-with-history))
+         (session (buffer-local-value 'efrit-agent--repl-session buf))
+         (old-id (efrit-repl-session-id session))
+         (callback nil) (renamed nil) (sent nil))
+    (require 'efrit-timers)
+    (require 'efrit-guard)
+    (unwind-protect
+        (cl-letf (((symbol-function 'efrit-ask-once)
+                   (lambda (_prompt cb &rest _) (setq callback cb) nil))
+                  ;; the queued input would start a real turn: record it
+                  ((symbol-function 'efrit-agent--repl-send)
+                   (lambda (input &optional _api) (push input sent) t)))
+          ;; state under the old id
+          (efrit-with-session old-id (setq efrit-prompt-turn-unattended 'kept))
+          (efrit-timers-set old-id "later" (list :at (+ (float-time) 600)))
+          (efrit-guard-note-call old-id "shell_exec" '(("command" . "make")) "Error: x" t)
+          (let ((l (lambda (e) (push e renamed))))
+            (efrit-subscribe 'session-renamed l)
+            (unwind-protect
+                (progn
+                  (with-current-buffer buf (efrit-handoff))
+                  (should callback)
+                  (should (efrit-handoff-pending-p session))
+                  ;; busy meanwhile: a second handoff is refused, input queues
+                  (should-error (with-current-buffer buf (efrit-handoff)) :type 'user-error)
+                  (with-current-buffer buf
+                    (should (efrit-agent--session-busy-p))
+                    (efrit-agent-busy-submit-queue "and then this"))
+                  (should (equal '("and then this") (efrit-repl-session-queue session)))
+                  ;; the handoff arrives
+                  (funcall callback "Task: x
+Next: y" nil)
+                  (should-not (efrit-handoff-pending-p session))
+                  (let ((new-id (efrit-repl-session-id session)))
+                    (should-not (equal old-id new-id))
+                    (should (= 1 (length renamed)))
+                    (should (equal old-id (alist-get :session-id (car renamed))))
+                    (should (equal new-id (alist-get :new-id (car renamed))))
+                    ;; the standing answer and the timer moved
+                    (should (eq 'kept (efrit-with-session new-id efrit-prompt-turn-unattended)))
+                    (should (= 1 (length (efrit-timers-list new-id))))
+                    (should (null (efrit-timers-list old-id)))
+                    ;; the old id's tables are gone
+                    (should (= 0 (plist-get (efrit-guard-signals old-id) :calls)))
+                    (should-not (gethash old-id efrit-session--locals)))
+                  ;; the queued input goes out once the handoff is applied
+                  (let ((deadline (+ (float-time) 2)))
+                    (while (and (null sent) (< (float-time) deadline))
+                      (accept-process-output nil 0.05)))
+                  (should (equal '("and then this") sent)))
+              (efrit-unsubscribe 'session-renamed l))))
+      (efrit-guard-reset old-id)
+      (efrit-timers-stop-poll)
+      (let ((kill-buffer-query-functions nil)) (kill-buffer buf))
+      (delete-directory efrit-session-persist-dir t)
+      (delete-directory efrit-data-directory t))))
+
+(ert-deftest test-handoff-not-applied-when-a-turn-started-meanwhile ()
+  "A turn that started while the handoff was written keeps its history."
+  (let* ((efrit-session-persist-dir (make-temp-file "efrit-handoff-persist" t))
+         (buf (test-handoff--session-with-history))
+         (session (buffer-local-value 'efrit-agent--repl-session buf))
+         (old-id (efrit-repl-session-id session))
+         (callback nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'efrit-ask-once)
+                   (lambda (_prompt cb &rest _) (setq callback cb) nil)))
+          (with-current-buffer buf (efrit-handoff))
+          (efrit-repl-session-set-status session 'working)
+          (funcall callback "Task: x" nil)
+          (should (equal old-id (efrit-repl-session-id session)))
+          (should (= 4 (length (efrit-repl-session-api-messages session))))
+          (should-not (efrit-handoff-pending-p session))
+          (efrit-repl-session-set-status session 'idle))
+      (let ((kill-buffer-query-functions nil)) (kill-buffer buf))
+      (delete-directory efrit-session-persist-dir t))))
+
 (ert-deftest test-handoff-fork-copies-the-history-into-a-new-agent ()
-  (let* ((buf (test-handoff--session-with-history))
+  (let* ((efrit-session-persist-dir (make-temp-file "efrit-handoff-persist" t))
+         (buf (test-handoff--session-with-history))
          (session (buffer-local-value 'efrit-agent--repl-session buf))
          (new nil))
     (unwind-protect
@@ -111,9 +198,31 @@ reviewer-facing request text is the handoff."
             (should (string-match-p "fork of" (efrit-repl-session-title copy))))
           (with-current-buffer new
             (should (string-match-p "forked from" (buffer-string)))
-            (should (string-match-p "fix the bug in a.el" (buffer-string)))))
+            (should (string-match-p "fix the bug in a.el" (buffer-string))))
+          ;; the fork has its own file from the start
+          (should (efrit-session-persist-load (efrit-repl-session-id (buffer-local-value 'efrit-agent--repl-session new)))))
       (when (buffer-live-p new) (kill-buffer new))
-      (kill-buffer buf))))
+      (kill-buffer buf)
+      (delete-directory efrit-session-persist-dir t))))
+
+(ert-deftest test-handoff-kill-buffer-forgets-the-session ()
+  "Killing an agent buffer drops what the modules keep for its session."
+  (require 'efrit-guard)
+  (let* ((efrit-session-persist-dir (make-temp-file "efrit-handoff-persist" t))
+         (buf (test-handoff--session-with-history))
+         (session (buffer-local-value 'efrit-agent--repl-session buf))
+         (id (efrit-repl-session-id session)))
+    (unwind-protect
+        (progn
+          (efrit-with-session id (setq efrit-prompt-turn-unattended 'kept))
+          (efrit-guard-note-call id "shell_exec" '(("command" . "make")) "Error: x" t)
+          (should (gethash id efrit-session--locals))
+          (let ((kill-buffer-query-functions nil)) (kill-buffer buf))
+          (should-not (gethash id efrit-session--locals))
+          (should (= 0 (plist-get (efrit-guard-signals id) :calls))))
+      (efrit-guard-reset id)
+      (when (buffer-live-p buf) (let ((kill-buffer-query-functions nil)) (kill-buffer buf)))
+      (delete-directory efrit-session-persist-dir t))))
 
 (ert-deftest test-complete-clean-and-region ()
   "A fenced answer is unfenced, a repeat of the typed line is cut, the
@@ -158,6 +267,32 @@ next character keeps the rest; an answer for a moved point is dropped."
         (insert "\n")
         (funcall callback "late" nil)
         (should-not efrit-complete--text)))))
+
+(ert-deftest test-complete-one-off-is-dropped-by-the-next-command ()
+  "Outside the mode, `efrit-complete' puts the post-command hook on for
+its one suggestion; the next command drops the ghost text and the hook;
+no new request is asked.  A read-only buffer is refused."
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert "(defun a ")
+    (let ((callback nil) (asks 0))
+      (cl-letf (((symbol-function 'efrit-ask-once)
+                 (lambda (_prompt cb &rest _) (cl-incf asks) (setq callback cb) 'handle)))
+        (should-not efrit-complete-mode)
+        (efrit-complete)
+        (should (memq #'efrit-complete--post-command post-command-hook))
+        (funcall callback "(x) x)" nil)
+        (should (equal "(x) x)" efrit-complete--text))
+        ;; another command: dropped, hook gone, nothing asked again
+        (let ((this-command 'forward-char))
+          (insert "z")
+          (efrit-complete--post-command))
+        (should-not efrit-complete--text)
+        (should-not (memq #'efrit-complete--post-command post-command-hook))
+        (should-not efrit-complete--timer)
+        (should (= 1 asks))
+        (let ((buffer-read-only t))
+          (should-error (efrit-complete) :type 'user-error))))))
 
 (provide 'test-handoff)
 ;;; test-handoff.el ends here

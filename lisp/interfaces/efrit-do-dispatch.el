@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Free Software Foundation, Inc.
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/stevey/efrit
@@ -299,6 +299,8 @@ the prefixes the sandbox and the permission layer stamp."
   (cond
    ((string-prefix-p efrit-sandbox-denied-prefix text)
     (efrit-tool-result-create :status 'denied :text text))
+   ((string-prefix-p efrit-deferred-prefix text)
+    (efrit-tool-result-create :status 'denied :text text))
    ((string-prefix-p efrit-permission-denied-result text)
     (efrit-tool-result-create :status 'denied :text text))
    ((and (equal tool-name "session_complete")
@@ -411,7 +413,12 @@ Applies circuit breaker limits to prevent infinite loops."
                              ;; the turn (like a permission denial)
                              (efrit-sandbox-denied
                               (efrit-log 'info "Sandbox denied %s" tool-name)
-                              (concat efrit-sandbox-denied-prefix
+                              ;; a request kept for the user (efrit-deferred)
+                              ;; has its own prefix: the row says it waits,
+                              ;; not that the user declined
+                              (concat (if (efrit-sandbox-request-deferred (cadr err))
+                                          efrit-deferred-prefix
+                                        efrit-sandbox-denied-prefix)
                                       (efrit-sandbox-denied-tool-result (cadr err))))))))
                  ;; Check result for error loops and inject warnings if needed
                  (loop-check (efrit-do--error-loop-check-result result))

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.33.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -42,10 +42,10 @@
   :type 'boolean
   :group 'efrit-provenance)
 
-(defconst efrit-provenance-sources-regexp
-  "\\(?:\\`\\|\n\\)[ \t]*\\*?\\*?Sources?:?\\*?\\*?[ \t]*\\(#?[0-9][#0-9, \t]*\\)[ \t\n.]*\\'"
-  "The trailing Sources line of an answer; group 1 holds the ids.
-A model may set the word in bold or drop the colon.")
+(defconst efrit-provenance-sources-line-regexp
+  "\\`\\(?:[-*][ \t]+\\)?\\*?\\*?Sources?:?\\*?\\*?[ \t]*\\(.*\\)\\'"
+  "The last line of an answer when it is a Sources line; group 1 holds what follows the word.
+A model may set the word in bold, drop the colon, or make it a list item.")
 
 (defconst efrit-provenance-prompt-rule
   "PROVENANCE:\n- Every tool result begins with an id such as #12. When your final answer rests on tool\n  results (facts you read, searched, ran), end it with one line: Sources: #12 #15\n  naming the results it rests on. Only ids of this turn count; efrit checks the line\n  and shows the user what each id was. No line when the answer rests on nothing.\n\n"
@@ -62,9 +62,6 @@ A model may set the word in bold or drop the colon.")
 
 (defvar efrit-provenance--turn (make-hash-table :test 'equal)
   "Session id -> list of `efrit-provenance-entry' of this turn, newest first.")
-
-(defvar efrit-provenance--refs (make-hash-table :test 'equal)
-  "Session id -> the entries the latest answer named, oldest first.")
 
 ;;;; Ids
 
@@ -93,10 +90,11 @@ resume instead of starting again at 1."
   (puthash session-id (1+ (efrit-provenance-highest-id messages)) efrit-provenance--next))
 
 (defun efrit-provenance-forget (session-id)
-  "Drop everything kept for SESSION-ID."
+  "Drop everything kept for SESSION-ID: the session is gone."
   (remhash session-id efrit-provenance--next)
-  (remhash session-id efrit-provenance--turn)
-  (remhash session-id efrit-provenance--refs))
+  (remhash session-id efrit-provenance--turn))
+
+(add-hook 'efrit-session-forget-functions #'efrit-provenance-forget)
 
 (defun efrit-provenance--target (input)
   "What a call with INPUT acts on, as short text, or nil."
@@ -148,10 +146,27 @@ For readers of the API history that match a result by its prefix
 ;;;; The Sources line
 
 (defun efrit-provenance-parse-sources (text)
-  "The ids a trailing Sources line of TEXT names, in order, without repeats; nil when none."
-  (when (and (stringp text) (string-match efrit-provenance-sources-regexp text))
-    (delete-dups (mapcar #'string-to-number
-                         (split-string (match-string 1 text) "[#, \t]+" t)))))
+  "The ids the trailing Sources line of TEXT names, in order, without repeats; nil when none.
+The last non-blank line must begin with the word.  When what follows
+is ids only (\"#12 #15\", \"4, 5\"), every number counts, with or
+without `#'.  When the model wrote around them (\"#12 (the file),
+#15 (the grep)\", 0.33.2), only the `#N' tokens count: a bare number
+there is a line number or a count, not an id."
+  (when (stringp text)
+    (let* ((lines (split-string text "\n" t "[ \t]+"))
+           (last (car (last lines)))
+           (case-fold-search t))
+      (when (and last (string-match efrit-provenance-sources-line-regexp last))
+        (let ((rest (string-trim (match-string 1 last) nil "[ \t.]+")))
+          (delete-dups
+           (mapcar #'string-to-number
+                   (if (string-match-p "\\`#?[0-9][#0-9, \t]*\\'" rest)
+                       (split-string rest "[#, \t]+" t)
+                     (let ((ids nil) (start 0))
+                       (while (string-match "#\\([0-9]+\\)" rest start)
+                         (push (match-string 1 rest) ids)
+                         (setq start (match-end 0)))
+                       (nreverse ids))))))))))
 
 (defun efrit-provenance-resolve (session-id ids)
   "Split IDS into (REFS . DROPPED): REFS the entries of SESSION-ID's turn that
@@ -176,14 +191,16 @@ of the kind."
 
 (defun efrit-provenance-note-answer (session-id content &optional text)
   "Read the Sources line of SESSION-ID's answer: CONTENT (a content vector) or TEXT.
-Keeps the references, publishes the `sources' event and a note.
-Returns (REFS . DROPPED), or nil when the answer names no sources."
+Publishes the `sources' event (the references and the dropped count,
+for the agent buffer, the transcript and any watcher) and a note.
+Returns (REFS . DROPPED), or nil when the answer names no sources.
+Nothing is kept past the event: the turn's entries go at the next
+`efrit-provenance-begin-turn'."
   (when efrit-provenance-enabled
     (let ((ids (efrit-provenance-parse-sources
                 (or text (efrit-provenance--last-text content)))))
       (when ids
         (pcase-let ((`(,refs . ,dropped) (efrit-provenance-resolve session-id ids)))
-          (puthash session-id refs efrit-provenance--refs)
           (efrit-log 'info "provenance %s: answer names %d id(s), %d kept, %d dropped"
                      session-id (length ids) (length refs) dropped)
           (efrit-publish 'sources
@@ -202,10 +219,6 @@ Returns (REFS . DROPPED), or nil when the answer names no sources."
                                                          dropped (if (= dropped 1) "" "s"))
                                                "")))))
           (cons refs dropped))))))
-
-(defun efrit-provenance-last-refs (session-id)
-  "The entries SESSION-ID's latest answer named, oldest first."
-  (gethash session-id efrit-provenance--refs))
 
 (provide 'efrit-provenance)
 

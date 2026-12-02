@@ -56,11 +56,18 @@ it offered tools are kept in `prompts' and `tooled'."
   (should (equal '(finished . "All done.") (efrit-lookback-parse-status "Status: finished\nAll done.")))
   (should (equal '(continue . "More.") (efrit-lookback-parse-status "**Status: continue**\n\nMore.")))
   (should (equal '(blocked . "") (efrit-lookback-parse-status "status blocked")))
+  ;; text after the word on the same line: the word decides, the rest stays
+  (should (equal '(blocked . "— I need the file name\nDetails.")
+                 (efrit-lookback-parse-status "Status: blocked — I need the file name\nDetails.")))
   (should (equal '(nil . "No status here.") (efrit-lookback-parse-status "No status here.")))
+  ;; "continued" is not "continue"
+  (should (equal '(nil . "Status: continued work on x") (efrit-lookback-parse-status "Status: continued work on x")))
   (should (eq 'done (efrit-lookback-parse-verdict "DONE\nthe tests pass")))
   (should (eq 'blocked (efrit-lookback-parse-verdict "**Blocked** - needs a key")))
-  (should (eq 'continue (efrit-lookback-parse-verdict "it could go on")))
-  (should (eq 'continue (efrit-lookback-parse-verdict nil))))
+  (should (eq 'continue (efrit-lookback-parse-verdict "continue: b.el is broken")))
+  ;; no agreed word: not a CONTINUE
+  (should (eq 'unclear (efrit-lookback-parse-verdict "it could go on")))
+  (should (eq 'unclear (efrit-lookback-parse-verdict nil))))
 
 (ert-deftest test-lookback-task-text-skips-frames-and-context ()
   (let ((msgs (list `((role . "user") (content . ,(concat "<editor-context>x</editor-context>\nfix the bug")))
@@ -159,28 +166,98 @@ judge decides at most `efrit-lookback-max-continues' times."
       ;; a framed message is not the user's request, for the reviewer
       (should (equal "go" (efrit-review-user-intent (efrit-repl-session-api-messages session)))))))
 
-(ert-deftest test-lookback-judge-failure-counts-as-continue-and-blocked-stops ()
-  "A failed judge request is `continue' (the turn goes on once); BLOCKED ends the turn."
+(ert-deftest test-lookback-judge-failure-ends-the-turn ()
+  "A failed judge request ends the turn with the look-back as the
+answer: nobody said CONTINUE, so the turn does not go on by itself."
   (let ((efrit-repl-loop-max-iterations 1) (efrit-limits-continue-step 1)
-        (session (efrit-repl-session-create)) (reason nil) (verdicts nil))
+        (session (efrit-repl-session-create)) (reason nil) (verdicts nil) (notes nil))
     (test-lookback--with-loop
         (list (test-lookback--response (vector (test-lookback--use 1)) "tool_use")
               (test-lookback--response (vector (test-lookback--text "Status: continue\nmore")) "end_turn")
-              (test-lookback--response (vector (test-lookback--use 2)) "tool_use")
-              (test-lookback--response (vector (test-lookback--text "no status, blocked maybe")) "end_turn"))
-        (lambda () (if (= judged 1) nil "BLOCKED\nneeds a password"))
-      (let ((l (lambda (e) (push (cons (alist-get :verdict e) (alist-get :why e)) verdicts))))
+              (test-lookback--response (vector (test-lookback--text "unreached")) "end_turn"))
+        (lambda () nil)
+      (let ((l (lambda (e) (push (cons (alist-get :verdict e) (alist-get :why e)) verdicts)))
+            (n (lambda (e) (push (alist-get :text e) notes))))
         (efrit-subscribe 'look-back-verdict l)
+        (efrit-subscribe 'note n)
         (unwind-protect
             (progn (efrit-unattended-mode 1)
                    (efrit-repl-continue session "go" (lambda (_s r) (setq reason r))))
           (efrit-unattended-mode -1)
-          (efrit-unsubscribe 'look-back-verdict l)))
+          (efrit-unsubscribe 'look-back-verdict l)
+          (efrit-unsubscribe 'note n)))
       (should (equal reason "end_turn"))
-      (should (= 2 judged))
-      (should (eq 'continue (car (nth 1 verdicts))))
-      (should (string-match-p "boom" (cdr (nth 1 verdicts))))
-      (should (eq 'blocked (car (nth 0 verdicts)))))))
+      (should (= 1 judged))
+      (should (= 2 (length prompts)))
+      (should (eq 'failed (car (nth 0 verdicts))))
+      (should (string-match-p "boom" (cdr (nth 0 verdicts))))
+      (should (cl-some (lambda (n) (string-match-p "no verdict, the turn ends here" n)) notes))
+      (should (string-match-p "more" (efrit-repl-session-last-answer session)))
+      ;; the state is clean for the next turn
+      (should-not (efrit-lookback-phase (efrit-repl-session-id session))))))
+
+(ert-deftest test-lookback-judge-unclear-and-blocked-end-the-turn ()
+  "A judge answer in no agreed shape is `unclear' and ends the turn, as BLOCKED does."
+  (dolist (case '(("it could go on, maybe" . unclear) ("BLOCKED\nneeds a password" . blocked)))
+    (let ((efrit-repl-loop-max-iterations 1) (efrit-limits-continue-step 1)
+          (session (efrit-repl-session-create)) (reason nil) (verdicts nil))
+      (test-lookback--with-loop
+          (list (test-lookback--response (vector (test-lookback--use 1)) "tool_use")
+                (test-lookback--response (vector (test-lookback--text "no status, blocked maybe")) "end_turn")
+                (test-lookback--response (vector (test-lookback--text "unreached")) "end_turn"))
+          (lambda () (car case))
+        (let ((l (lambda (e) (push (alist-get :verdict e) verdicts))))
+          (efrit-subscribe 'look-back-verdict l)
+          (unwind-protect
+              (progn (efrit-unattended-mode 1)
+                     (efrit-repl-continue session "go" (lambda (_s r) (setq reason r))))
+            (efrit-unattended-mode -1)
+            (efrit-unsubscribe 'look-back-verdict l)))
+        (should (equal reason "end_turn"))
+        (should (= 1 judged))
+        (should (= 2 (length prompts)))
+        (should (equal (list (cdr case)) verdicts))))))
+
+(ert-deftest test-lookback-request-failure-clears-the-looking-phase ()
+  "The look-back request itself fails (API error): the turn ends and the
+`looking' phase does not survive into the next turn, which gets tools."
+  (let ((efrit-repl-loop-max-iterations 1)
+        (session (efrit-repl-session-create)) (reasons nil))
+    (test-lookback--with-loop
+        (list (test-lookback--response (vector (test-lookback--use 1)) "tool_use")
+              ;; the queue is empty for the look-back: "queue empty" error
+              )
+        (lambda () "DONE")
+      (efrit-repl-continue session "go" (lambda (_s r) (push r reasons)))
+      (should-not (equal '("end_turn") reasons))
+      (should-not (efrit-lookback-phase (efrit-repl-session-id session)))
+      ;; the next turn is an ordinary one, with tools
+      (setq test-responses (list (test-lookback--response (vector (test-lookback--text "hi")) "end_turn")))
+      (efrit-repl-continue session "again" (lambda (_s r) (push r reasons)))
+      (should (equal "end_turn" (car reasons)))
+      (should (car (last tooled 1))))))
+
+(ert-deftest test-lookback-frame-is-not-the-users-answer ()
+  "The note efrit adds to carry a turn past the round limit is not the
+user's text for the answer-first guard: it neither answers the model's
+question nor starts a new refusal count."
+  (require 'efrit-questions)
+  (let* ((ask (lambda () '((role . "assistant")
+                           (content . [((type . "tool_use") (id . "q1") (name . "request_user_input")
+                                        (input . ((prompt . "which?"))))]))))
+         (frame `((role . "user") (content . [((type . "text") (text . ,(concat efrit-lookback-resume-frame "go on")))])))
+         (refusal `((role . "user") (content . [((type . "tool_result") (tool_use_id . "q1")
+                                                 (content . ,(concat "#3 " efrit-questions-answer-first-message " x")))]))))
+    ;; question, then only efrit's frame: no user answer to protect
+    (should-not (efrit-questions--user-text-answers-a-question-p (list '((role . "user") (content . "go")) (funcall ask) frame)))
+    ;; a real reply after the question: protected
+    (should (efrit-questions--user-text-answers-a-question-p
+             (list '((role . "user") (content . "go")) (funcall ask) '((role . "user") (content . "why?")))))
+    ;; a refusal, then efrit's frame: still refused (no new user message)
+    (should (efrit-questions--already-refused-p (list '((role . "user") (content . "why?")) (funcall ask) refusal frame)))
+    ;; a refusal, then the user's own words: the count starts again
+    (should-not (efrit-questions--already-refused-p
+                 (list '((role . "user") (content . "why?")) (funcall ask) refusal '((role . "user") (content . "because")))))))
 
 (ert-deftest test-lookback-disabled-stops-at-the-cap-as-before ()
   (let ((efrit-repl-loop-max-iterations 1) (efrit-lookback-enabled nil)

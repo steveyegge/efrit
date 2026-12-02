@@ -160,12 +160,15 @@ device's point; `M-x efrit-sync-buffers` lists what a host shares.
 `C-c C-a` colours what each other device typed (one colour per
 device, the same one its cursor wears), `C-c C-w` lists who is in the
 buffer, `C-c C-=` checks the replica against the host and re-syncs
-it when they differ.  Keystrokes go out in one frame per pause, not
-one per key.  A link that drops (the ssh forward, the VPN, the host
-restarting) comes back by itself with a growing pause; meanwhile
-your replica stays editable and the mode line counts the edits it
-keeps, which land on the host's text once the link is back, next to
-whatever the others typed.
+it when they differ (`efrit-sync-share-authors-refresh-seconds` is
+the pause before the colours are redrawn after a remote edit).
+Keystrokes go out in one frame per pause, not one per key.  A link
+that drops (the ssh forward, the VPN, the host restarting) comes back
+by itself with a growing pause (`efrit-sync-reconnect`, on by default;
+`efrit-sync-disconnect` and a refusal never reconnect); meanwhile your
+replica stays editable and the mode line counts the edits it keeps
+(`, N edits kept`), which land on the host's text once the link is
+back, next to whatever the others typed.
 
 **A colleague's device** pairs under their name (`C-u M-x
 efrit-sync-pair` asks); what it does is written down as theirs
@@ -272,36 +275,54 @@ menu's toggles with `customize-save-variable`.
   line: the ids that name a real, successful result of this turn are
   the answer's references (shown as a note, listed to the reviewer
   next to the calls); an invented or stale id is counted as dropped.
+  `efrit-provenance-enabled`.
 - A turn going round (the same failure back for the eighth time, one
   file edited four times) gets one PROCESS CHECK in its prompt with
   its own counts and a line to change course.  It is never stopped.
+  `efrit-guard-enabled`, thresholds `efrit-guard-min-calls`,
+  `efrit-guard-errors`, `efrit-guard-churn`.
 - At the iteration cap, instead of a dead `failed`, the model writes a
   look-back with no tools: `Status: finished | blocked | continue`,
   then done, failed and why, left, plan, what to check.  Unattended
   (or at the YOLO level) a `continue` goes to a judge, a second
-  request apart from the turn; its CONTINUE raises the cap one step,
-  at most twice.  The judge never approves a tool call and never
-  grants anything.
+  request apart from the turn; only an explicit CONTINUE raises the
+  cap one step, at most `efrit-lookback-max-continues` (2) times; a
+  judge that fails or answers in no agreed shape ends the turn with
+  the look-back as the answer.  The judge never approves a tool call
+  and never grants anything.  `efrit-lookback-enabled`.
 - Unattended, an unusual sandbox request is deferred, not denied: the
   turn waits on it as on a question (`waiting`), the question survives
   a restart, and your answer, from here, a paired device or the phone,
-  runs the batch again with a one-time grant, or denies it and the
-  model goes on, or stops the turn.
+  runs the rest of the batch again with a one-time grant (the calls
+  before it ran already and keep their results), or denies it and the
+  model goes on, or stops the turn.  Only the three options or one
+  plain word (`yes`, `no`, `stop`) count; a sentence is a no.
+  `efrit-deferred-enabled`.
 - Timers: `follow_up` (once) and `schedule` (every N seconds, daily at
-  HH:MM) tools, or `M-x efrit-timers-show`.  A due timer starts a new
-  turn of its session with the timer's text as the user's line and
-  prompts answered by policy.  Kept in `timers.json`; missed firings
-  collapse to one.
+  HH:MM) tools, or `M-x efrit-timers-show`, `efrit-timers-add`,
+  `efrit-timers-cancel-id`.  A due timer starts a new turn of its
+  session with the timer's text as the user's line and prompts
+  answered by policy, after a running turn ends; it never answers a
+  pending question.  Kept in `timers.json` (shared between Emacsen on
+  one home); missed firings collapse to one; a turn a timer started
+  may chain at most `efrit-timers-chain-max` (3) further `follow_up`s.
+  `efrit-timers-enabled`.
 - Notes: the model keeps facts, decisions (with their why) and
   rejected approaches per project (`note` / `notes` tools,
   `efrit-notes-show`), read into every request under a budget.  A note
-  may supersede earlier ones; nothing is deleted by the model.
-  `efrit-notes-consolidate` merges duplicates and marks stale notes.
+  may supersede earlier ones; nothing is deleted by the model
+  (`efrit-notes-add` and `efrit-notes-forget` are yours).
+  `efrit-notes-consolidate` merges duplicates and marks stale notes;
+  `efrit-notes-consolidate-daily` ("HH:MM") does it for every project
+  once a day.  `efrit-notes-enabled`.
 - `/handoff` replaces a long history with one written handoff (the old
-  history is saved first, under the old session id); `/fork` opens a
-  new agent buffer that starts from a copy of this one's history.
+  history is saved first, under the old session id; what you type
+  while it is written queues); `/fork` opens a new agent buffer that
+  starts from a copy of this one's history.  `efrit-handoff-max-chars`
+  bounds what the handoff request reads.
 - `efrit-complete-mode`: ghost text at point when typing pauses, TAB
-  takes it; no session, no tools, no sandbox.
+  takes it, any other command drops it; no session, no tools, no
+  sandbox.  `efrit-complete-model` picks the model.
 - A call orphaned by a crash is marked as such at resume (the model
   is told it may have run); tool results leave room for the notes
   appended after them; the diagnostics note after an edit also names

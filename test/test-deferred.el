@@ -26,22 +26,37 @@
   (let ((r (make-hash-table :test 'equal)))
     (puthash "content" content r) (puthash "stop_reason" stop r) r))
 
-(defun test-deferred--result-texts (session)
-  "The tool_result texts of SESSION's history, in order, without result ids."
+(defun test-deferred--result-blocks (session)
+  "The tool_result blocks of SESSION's history, in order."
   (cl-loop for m in (efrit-repl-session-api-messages session)
            when (efrit-repl-session-tool-result-message-p m)
-           append (cl-loop for b across (alist-get 'content m)
-                           collect (efrit-provenance-strip (alist-get 'content b)))))
+           append (append (alist-get 'content m) nil)))
+
+(defun test-deferred--result-texts (session)
+  "The tool_result texts of SESSION's history, in order, without result ids."
+  (mapcar (lambda (b) (efrit-provenance-strip (alist-get 'content b)))
+          (test-deferred--result-blocks session)))
+
+(defun test-deferred--result-ids (session)
+  "The leading result ids (\"#N\") of SESSION's tool_result texts, nil where none."
+  (mapcar (lambda (b)
+            (let ((text (alist-get 'content b)))
+              (and (stringp text) (string-match "\\`#[0-9]+" text) (match-string 0 text))))
+          (test-deferred--result-blocks session)))
 
 (ert-deftest test-deferred-sandbox-defers-unattended-instead-of-denying ()
   "With prompts answered by policy, an uncovered request is deferred: the
 denial carries the deferred flag and text, the round's deferred record
-is set, and the result says the call waits.  With the feature off, the
+is set, and the result says the call waits.  With the feature off, or
+under a loop that cannot pause (`efrit-deferred-supported' nil), the
 old denial."
   (let ((efrit-current-session-id "def-1")
         (efrit-sandbox-request-function (lambda (_req) nil))
         (efrit-sandbox-enabled t)
         (efrit-unattended-mode nil)
+        ;; the loop binds this from its adapter; here the sandbox is
+        ;; called directly
+        (efrit-deferred-supported t)
         (notes nil))
     (clrhash efrit-sandbox--turn-state)
     (efrit-deferred-take "def-1")
@@ -71,39 +86,88 @@ old denial."
               (let ((err (should-error (efrit-sandbox-check 'write "/nowhere/outside/y.txt" "edit_file")
                                        :type 'efrit-sandbox-denied)))
                 (should-not (efrit-sandbox-request-deferred (cadr err))))
+              (should-not (efrit-deferred-take "def-1")))
+            ;; a loop that cannot pause on a question (efrit-do): denied
+            (let ((efrit-deferred-supported nil))
+              (let ((err (should-error (efrit-sandbox-check 'write "/nowhere/outside/z.txt" "edit_file")
+                                       :type 'efrit-sandbox-denied)))
+                (should-not (efrit-sandbox-request-deferred (cadr err))))
               (should-not (efrit-deferred-take "def-1"))))
         (efrit-unattended-mode -1)
         (efrit-unsubscribe 'note l)
         (clrhash efrit-sandbox--turn-state)))))
 
 (ert-deftest test-deferred-meta-round-trips ()
+  "The record keeps the whole batch; the content to run again starts at
+the deferred call (the calls before it ran); nested inputs survive the
+session file; the question uses the sandbox's words."
   (let* ((d (efrit-deferred-create :cap 'write :target "/p/a/" :tool "edit_file" :detail "a.el"
                                    :tool-id "t2"))
+         (opts (make-hash-table :test 'equal))
          (content (vector (test-deferred--use "t1" "read_file" "path" "a.el")
-                          (test-deferred--use "t2" "edit_file" "path" "/p/a/x.el" "old_str" "a" "new_str" "b"))))
+                          (test-deferred--use "t2" "edit_file" "path" "/p/a/x.el" "old_str" "a" "new_str" "b"
+                                              "opts" opts)
+                          (test-deferred--use "t3" "read_file" "path" "b.el"))))
+    (puthash "flags" (vector "x" "y") opts)
     (efrit-deferred-record d content)
-    (should (= 2 (length (efrit-deferred-uses d))))
+    (should (= 3 (length (efrit-deferred-uses d))))
+    (should (equal '("t2" "t3") (mapcar #'car (efrit-deferred-uses-from d))))
     (let* ((meta (efrit-deferred-meta d))
            (back (efrit-deferred-from-meta meta))
            (again (efrit-deferred-content back)))
       (should (eq 'permission (plist-get meta :kind)))
       (should (eq 'write (efrit-deferred-cap back)))
+      (should (equal "/p/a/" (efrit-deferred-target back)))
       (should (equal "t2" (efrit-deferred-tool-id back)))
       (should (= 2 (length again)))
-      (should (equal "edit_file" (gethash "name" (aref again 1))))
-      (should (equal "b" (gethash "new_str" (gethash "input" (aref again 1))))))
-    (should (string-match-p "edit_file asked to writing under /p/a/" (efrit-deferred-question d)))
+      (should (equal "edit_file" (gethash "name" (aref again 0))))
+      (should (equal "b" (gethash "new_str" (gethash "input" (aref again 0)))))
+      (should (equal ["x" "y"] (gethash "flags" (gethash "opts" (gethash "input" (aref again 0))))))
+      (should (equal "read_file" (gethash "name" (aref again 1)))))
+    (should (string-match-p "edit_file asked to write under /p/a/ (a.el)" (efrit-deferred-question d)))
+    ;; answers: the three options or one plain word; a sentence that
+    ;; starts with "y" is not a yes
     (should (eq 'allow (efrit-deferred-answer-kind "Allow it once and go on")))
+    (should (eq 'allow (efrit-deferred-answer-kind " yes ")))
     (should (eq 'deny (efrit-deferred-answer-kind "Deny it and go on")))
     (should (eq 'stop (efrit-deferred-answer-kind "Stop here")))
-    (should (eq 'deny (efrit-deferred-answer-kind "no thanks")))))
+    (should (eq 'deny (efrit-deferred-answer-kind "no thanks")))
+    (should (eq 'deny (efrit-deferred-answer-kind "you must not write there")))
+    (should (eq 'deny (efrit-deferred-answer-kind "yes but only x.el")))
+    (should (eq 'deny (efrit-deferred-answer-kind nil)))))
+
+(ert-deftest test-deferred-cons-targets-round-trip ()
+  "The sandbox's cons targets survive the session file as themselves, so
+the one-time grant on `Allow' matches the request the user saw; the
+question describes them in the sandbox's words."
+  (dolist (case `((shell (shell "git" "make") "run git, make")
+                  (shell (command . "git status") "run the command git status")
+                  (net (host . "example.invalid") "access the network")
+                  (buffer (buffer . "*scratch*") "touch ")))
+    (pcase-let ((`(,cap ,target ,words) case))
+      (let* ((d (efrit-deferred-create :cap cap :target target :tool "shell_exec" :tool-id "s1"))
+             (meta (efrit-deferred-meta d))
+             ;; the session file's round trip (efrit-session-persist)
+             (json (let ((json-object-type 'alist) (json-array-type 'list) (json-key-type 'string))
+                     (json-read-from-string (json-encode (list (cons "target" (plist-get meta :target)))))))
+             (back (efrit-deferred-from-meta meta))
+             (from-file (efrit-deferred-target-from-json (cdr (assoc "target" json)))))
+        (should (equal target (efrit-deferred-target back)))
+        (should (equal target from-file))
+        (should (string-match-p (regexp-quote words) (efrit-deferred-question d))))))
+  ;; a target nobody can rebuild falls back to the catch-all
+  (should (eq t (efrit-deferred-target-from-json '(("kind" . "weird"))))))
 
 (defmacro test-deferred--with-loop (responses tool-fn &rest body)
-  "Run BODY with the API stubbed to RESPONSES and the tool dispatcher to TOOL-FN (item → string)."
+  "Run BODY with the API stubbed to RESPONSES and the tool dispatcher to TOOL-FN (item → string).
+The data directory is a throwaway: the grants, denials and transcripts
+these turns record must not land in the user's own files."
   (declare (indent 2))
-  `(let ((test-responses ,responses) (efrit-review-enabled nil) (efrit-limits-ask nil)
-         (efrit-sandbox-enabled t)
-         (efrit-sandbox-request-function (lambda (_req) nil)))
+  `(let* ((test-responses ,responses) (efrit-review-enabled nil) (efrit-limits-ask nil)
+          (efrit-data-directory (make-temp-file "efrit-deferred-" t))
+          (efrit-session-persist-dir (expand-file-name "sessions" efrit-data-directory))
+          (efrit-sandbox-enabled t)
+          (efrit-sandbox-request-function (lambda (_req) nil)))
      (cl-letf (((symbol-function 'efrit-repl-loop--api-call)
                 (lambda (_session _messages callback)
                   (let ((r (pop test-responses)))
@@ -112,14 +176,16 @@ old denial."
                ((symbol-function 'efrit-agent-set-status) #'ignore))
        (unwind-protect (progn ,@body)
          (clrhash efrit-repl-loop--active)
-         (clrhash efrit-sandbox--turn-state)))))
+         (clrhash efrit-sandbox--turn-state)
+         (delete-directory efrit-data-directory t)))))
 
 (ert-deftest test-deferred-loop-pauses-and-allow-replays-the-batch ()
   "Unattended, a batch whose second call defers: the first ran, the
 second says it waits, the third says it was not run; the turn ends
 waiting with a permission question on the session.  `Allow' grants
-once, runs the batch again, and the fresh results replace the old; the
-turn then goes on to the model's answer."
+once and runs the batch again from the deferred call: the first call
+is not run twice, the fresh results replace the old ones in place, and
+the turn then goes on to the model's answer."
   (let* ((session (efrit-repl-session-create))
          (id (efrit-repl-session-id session))
          (ran nil) (reasons nil) (events nil)
@@ -165,25 +231,38 @@ turn then goes on to the model's answer."
                 (should (string-match-p "not run" (nth 2 texts))))
               (should (memq 'permission-deferred events))
               (should (memq 'question events))
-              ;; the user comes back and allows
-              (setq ran nil)
-              (let* ((meta (nth 3 (efrit-repl-session-pending-question session)))
-                     (deferred (efrit-deferred-from-meta meta)))
-                (setf (efrit-repl-session-pending-question session) nil)
-                (should (eq 'allow (efrit-repl-loop-resume-after-deferred-answer
-                                    session deferred "Allow it once and go on" (lambda (_s r) (push r reasons))))))
-              (should (equal '("read_file" "edit_file" "read_file") (reverse ran)))
-              (should (equal '("end_turn" "waiting-for-user") reasons))
-              (should (eq 'idle (efrit-repl-session-status session)))
-              ;; one assistant message with the batch, one results message, replaced
-              (let ((texts (test-deferred--result-texts session))
-                    (assistants (cl-count-if (lambda (m) (equal (alist-get 'role m) "assistant"))
-                                             (efrit-repl-session-api-messages session))))
-                (should (= 3 (length texts)))
-                (should (equal "written" (nth 1 texts)))
-                (should (equal "ok" (nth 2 texts)))
-                ;; the batch message and the final answer
-                (should (= 2 assistants)))
+              ;; the result ids (#N) stamped so far; the replay stamps
+              ;; fresh ones for the calls it runs, so ids stay unique
+              ;; and match the turn's provenance entries
+              (let ((ids-before (test-deferred--result-ids session)))
+                (should (equal '("#1" "#2" "#3") ids-before))
+                ;; the user comes back and allows
+                (setq ran nil)
+                (let* ((meta (nth 3 (efrit-repl-session-pending-question session)))
+                       (deferred (efrit-deferred-from-meta meta)))
+                  (setf (efrit-repl-session-pending-question session) nil)
+                  (should (eq 'allow (efrit-repl-loop-resume-after-deferred-answer
+                                      session deferred "Allow it once and go on" (lambda (_s r) (push r reasons))))))
+                ;; the first call ran before the pause and is not run again
+                (should (equal '("edit_file" "read_file") (reverse ran)))
+                (should (equal '("end_turn" "waiting-for-user") reasons))
+                (should (eq 'idle (efrit-repl-session-status session)))
+                ;; one assistant message with the batch, one results
+                ;; message whose last two results were replaced in place
+                (let ((texts (test-deferred--result-texts session))
+                      (assistants (cl-count-if (lambda (m) (equal (alist-get 'role m) "assistant"))
+                                               (efrit-repl-session-api-messages session))))
+                  (should (= 3 (length texts)))
+                  (should (equal "ok" (nth 0 texts)))
+                  (should (equal "written" (nth 1 texts)))
+                  (should (equal "ok" (nth 2 texts)))
+                  ;; #1 stays; the two replayed calls got the next ids
+                  (should (equal '("#1" "#4" "#5") (test-deferred--result-ids session)))
+                  (should (equal '(4 5) (mapcar #'efrit-provenance-entry-id (efrit-provenance-entries id))))
+                  (should-not (cl-some (lambda (b) (eq (alist-get 'is_error b) t))
+                                       (test-deferred--result-blocks session)))
+                  ;; the batch message and the final answer
+                  (should (= 2 assistants))))
               (should (memq 'permission-answered events)))
           (efrit-unattended-mode -1)
           (efrit-unsubscribe 'question l)

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -1065,9 +1065,11 @@ An approval of anything clears the turn's record.  Without SIGNATURE
 
 (defun efrit-review-forget-session (session-id)
   "Drop SESSION-ID's rejection record and its approved-file cover.
-Called when a turn begins or ends."
+Called when a turn begins or ends, and when the session is gone."
   (remhash session-id efrit-review--rejections)
   (remhash session-id efrit-review--covered))
+
+(add-hook 'efrit-session-forget-functions #'efrit-review-forget-session)
 
 ;;; What the proposer is told
 

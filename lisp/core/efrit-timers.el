@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.33.0
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, ai
 
@@ -25,11 +25,25 @@
 ;; `efrit-timers-min-seconds' from now (the poll is once a minute); a
 ;; session may have at most `efrit-timers-max-per-session' timers
 ;; that can still fire; a repeating timer the model set lapses after
-;; `efrit-timers-lapse-days'.  A timer whose session is gone (not
-;; saved, not open) is dropped at delivery with a log line.
+;; `efrit-timers-lapse-days'; a turn that a timer started may set at
+;; most `efrit-timers-chain-max' one-shots in a row before a user's
+;; own turn (so an unattended model cannot keep itself going with
+;; `follow_up' every minute, 0.33.2).  A timer whose session is gone
+;; (not saved, not open) is dropped at delivery with a log line; a
+;; delivery that failed for another reason (an error starting the
+;; turn) is tried again at the next poll.
 ;;
-;; A due timer never interrupts a running turn: it is queued on the
-;; session and starts when the turn ends, as a queued input does.
+;; A due timer never interrupts a running turn and never answers a
+;; pending question: it is queued on the session and starts when the
+;; turn ends, as a queued input does.  A repeating timer is queued
+;; once, however many intervals pass while the session is busy.
+;;
+;; Several Emacsen may share one `timers.json' (one data directory
+;; over a synced home): the file is read again before every write and
+;; merged by id against what this Emacs last read, so one Emacs's
+;; save does not drop the other's new timers, and a timer the other
+;; fired or cancelled (gone from the file) does not come back from
+;; this one's memory to fire again.
 
 ;;; Code:
 
@@ -70,21 +84,50 @@
   :type '(choice integer (const nil))
   :group 'efrit-timers)
 
+(defcustom efrit-timers-chain-max 3
+  "One-shots a turn started by a timer may set in a row, before a user's own turn.
+The model in an unattended turn could otherwise `follow_up' itself
+every minute, for ever.  nil removes the bound."
+  :type '(choice integer (const nil))
+  :group 'efrit-timers)
+
 (defconst efrit-timers-file-name "timers.json")
 
 (defvar efrit-timers--list nil
   "The timers, plists, oldest first; loaded from the file on first use.
 Each: (:id N :session ID :text T :at SECS | :every SECS :from SECS |
-:daily \"HH:MM\" :set SECS :until SECS :fired SECS :by STRING).")
+:daily \"HH:MM\" :set SECS :until SECS :fired SECS :by STRING
+:chain N).  :chain counts the one-shots set in a row from timer turns.")
 
 (defvar efrit-timers--loaded nil)
+(defvar efrit-timers--file-mtime nil "The file's modification time at the last read.")
 (defvar efrit-timers--poll nil "The repeating poll timer, or nil.")
+
+(defvar efrit-timers--base-ids nil
+  "The ids in the file when this Emacs last read or wrote it.
+What both Emacsen knew: a merge reads a timer missing from one side
+as removed by that side when it is here, as added when it is not.")
+
+(defvar efrit-timers--removed nil
+  "Ids this Emacs removed since the last save; a merge must not bring them back.")
 
 (defvar efrit-timers-start-turn-function nil
   "Function (SESSION-ID TEXT) that starts a turn of SESSION-ID with TEXT as the input.
 Returns non-nil when the turn started or was queued; nil when the
-session is gone.  The agent interface installs it; nil means timers
-are recorded but never delivered (batch tests).")
+session is gone.  It signals when the start failed for another
+reason, and the timer is tried again at the next poll.  The agent
+interface installs it; nil means timers are recorded but never
+delivered (batch tests).")
+
+(defvar efrit-timers-queued-p-function nil
+  "Function (SESSION-ID TEXT) non-nil when TEXT already waits in SESSION-ID's queue.
+A repeating timer due again while its last delivery still waits is
+not queued twice.  nil: never checked.")
+
+(defvar efrit-timers-current-chain nil
+  "In a turn a timer started: that timer's chain depth (0 for a user's turn).
+Session-local; the agent sets it when the timer turn starts.")
+(efrit-session-local 'efrit-timers-current-chain)
 
 ;;;; The file
 
@@ -109,30 +152,89 @@ are recorded but never delivered (batch tests).")
           (push (cons (intern (substring (symbol-name k) 1)) v) out))))
     (nreverse out)))
 
+(defun efrit-timers--read-file ()
+  "The timers in the file, or nil; the file's mtime is remembered.
+A file that does not parse is moved aside (`timers.json.broken'), so
+the next save does not overwrite the user's timers with an empty list."
+  (let ((file (efrit-timers-file)))
+    (when (file-readable-p file)
+      (condition-case err
+          (let* ((obj (with-temp-buffer
+                        (insert-file-contents file)
+                        (json-parse-buffer :object-type 'hash-table :array-type 'list
+                                           :null-object :null)))
+                 (timers (mapcar #'efrit-timers--plist-from-json (gethash "timers" obj))))
+            (setq efrit-timers--file-mtime (file-attribute-modification-time (file-attributes file))
+                  efrit-timers--base-ids (mapcar (lambda (tm) (plist-get tm :id)) timers))
+            timers)
+        (error
+         (efrit-log 'warn "timers: %s unreadable (%s); moved to %s.broken" file (error-message-string err) file)
+         (ignore-errors (rename-file file (concat file ".broken") t))
+         nil)))))
+
 (defun efrit-timers-load (&optional force)
-  "Read the timers from the file once (again with FORCE).  Never signals."
-  (when (or force (not efrit-timers--loaded))
+  "Read the timers from the file once (again with FORCE, or when the file changed).  Never signals.
+A file another Emacs changed is merged with what this one holds, as
+a save does, so a timer set here and not yet saved is not lost."
+  (cond
+   ((or force (not efrit-timers--loaded))
     (setq efrit-timers--loaded t
-          efrit-timers--list
-          (let ((file (efrit-timers-file)))
-            (and (file-readable-p file)
-                 (condition-case err
-                     (let ((obj (with-temp-buffer
-                                  (insert-file-contents file)
-                                  (json-parse-buffer :object-type 'hash-table :array-type 'list
-                                                     :null-object :null))))
-                       (mapcar #'efrit-timers--plist-from-json (gethash "timers" obj)))
-                   (error (efrit-log 'warn "timers: %s unreadable (%s)" file (error-message-string err))
-                          nil))))))
+          efrit-timers--list (efrit-timers--read-file)))
+   ((efrit-timers--file-changed-p)
+    (let ((base efrit-timers--base-ids))
+      (setq efrit-timers--list (efrit-timers--merge efrit-timers--list (efrit-timers--read-file)
+                                                    base efrit-timers--removed)))))
   efrit-timers--list)
 
+(defun efrit-timers--file-changed-p ()
+  "Whether another process wrote the file since this Emacs read it."
+  (let ((file (efrit-timers-file)))
+    (and (file-readable-p file)
+         (not (equal efrit-timers--file-mtime
+                     (file-attribute-modification-time (file-attributes file)))))))
+
+(defun efrit-timers--merge (ours theirs base-ids removed)
+  "OURS and THEIRS (lists of timers) merged by id, three ways against BASE-IDS.
+A timer in both keeps the later `:fired'.  One only in THEIRS was set
+by the other Emacs (kept), unless its id is in REMOVED (cancelled
+here).  One only in OURS is kept when the other Emacs never saw it
+\(not in BASE-IDS) and dropped when it did: the other fired or
+cancelled it, and it must not come back to fire again."
+  (let ((out nil))
+    (dolist (mine ours)
+      (let* ((id (plist-get mine :id))
+             (theirs-too (cl-find id theirs :key (lambda (o) (plist-get o :id)) :test #'eql)))
+        (cond
+         (theirs-too
+          (push (if (> (or (plist-get theirs-too :fired) 0) (or (plist-get mine :fired) 0)) theirs-too mine)
+                out))
+         ((memq id base-ids) nil)
+         (t (push mine out)))))
+    (dolist (tm theirs)
+      (let ((id (plist-get tm :id)))
+        (unless (or (memq id removed)
+                    (cl-find id out :key (lambda (o) (plist-get o :id)) :test #'eql))
+          (push tm out))))
+    (sort (nreverse out) (lambda (a b) (< (or (plist-get a :id) 0) (or (plist-get b :id) 0))))))
+
 (defun efrit-timers-save ()
-  "Write the timers to the file."
+  "Write the timers to the file, merged with what another Emacs wrote meanwhile."
   (condition-case err
-      (efrit-settings-write-json
-       (efrit-timers-file)
-       (list (cons 'version 1)
-             (cons 'timers (vconcat (mapcar #'efrit-timers--json-from-plist efrit-timers--list)))))
+      (progn
+        (when (efrit-timers--file-changed-p)
+          (let ((base efrit-timers--base-ids))
+            (setq efrit-timers--list (efrit-timers--merge efrit-timers--list (efrit-timers--read-file)
+                                                          base efrit-timers--removed))))
+        ;; fired one-shots and lapsed schedules have nothing left to do
+        (setq efrit-timers--list (cl-remove-if-not #'efrit-timers-live-p efrit-timers--list)
+              efrit-timers--removed nil)
+        (efrit-settings-write-json
+         (efrit-timers-file)
+         (list (cons 'version 1)
+               (cons 'timers (vconcat (mapcar #'efrit-timers--json-from-plist efrit-timers--list)))))
+        (setq efrit-timers--file-mtime
+              (file-attribute-modification-time (file-attributes (efrit-timers-file)))
+              efrit-timers--base-ids (mapcar (lambda (tm) (plist-get tm :id)) efrit-timers--list)))
     (error (efrit-log 'warn "timers: cannot write %s: %s" (efrit-timers-file) (error-message-string err)))))
 
 ;;;; Queries
@@ -141,41 +243,56 @@ are recorded but never delivered (batch tests).")
   (1+ (apply #'max 0 (mapcar (lambda (tm) (or (plist-get tm :id) 0)) efrit-timers--list))))
 
 (defun efrit-timers-live-p (timer &optional now)
-  "Non-nil when TIMER may still fire at NOW: not lapsed, and a one-shot not fired."
+  "Non-nil when TIMER may still fire at NOW: not lapsed, and a one-shot not fired.
+nil for no TIMER: a fired one-shot is pruned from the list at the
+next save, so a lookup by id finds nothing."
   (let ((now (or now (float-time))))
-    (and (not (and (plist-get timer :until) (> now (plist-get timer :until))))
+    (and timer
+         (not (and (plist-get timer :until) (> now (plist-get timer :until))))
          (not (and (plist-get timer :at) (plist-get timer :fired))))))
 
-(defun efrit-timers-list (&optional session-id)
-  "The timers that may still fire, of SESSION-ID or of every session, oldest first."
+(defun efrit-timers-list (&optional session-id now)
+  "The timers that may still fire at NOW, of SESSION-ID or of every session, oldest first."
   (efrit-timers-load)
-  (cl-remove-if-not (lambda (tm) (and (efrit-timers-live-p tm)
+  (cl-remove-if-not (lambda (tm) (and (efrit-timers-live-p tm now)
                                       (or (null session-id) (equal (plist-get tm :session) session-id))))
                     efrit-timers--list))
 
 (defun efrit-timers-get (id)
-  (cl-find id (efrit-timers-load) :key (lambda (tm) (plist-get tm :id))))
+  (cl-find id (efrit-timers-load) :key (lambda (tm) (plist-get tm :id)) :test #'eql))
 
 (defun efrit-timers--daily-seconds (hhmm now)
-  "The latest time at or before NOW with wall-clock HHMM, as seconds."
+  "The latest time at or before NOW with wall-clock HHMM, as seconds.
+Yesterday is built with `encode-time' on day-1, which normalizes
+across a month's end and a DST change; 86400 seconds back is not a
+day when the clocks moved."
   (let* ((d (decode-time now))
          (hm (mapcar #'string-to-number (split-string hhmm ":")))
-         (today (float-time (encode-time (list 0 (cadr hm) (car hm) (decoded-time-day d)
-                                               (decoded-time-month d) (decoded-time-year d)
-                                               nil -1 nil)))))
-    (if (<= today now) today (- today 86400))))
+         (at (lambda (day) (float-time (encode-time (list 0 (cadr hm) (car hm) day
+                                                          (decoded-time-month d) (decoded-time-year d)
+                                                          nil -1 nil)))))
+         (today (funcall at (decoded-time-day d))))
+    (if (<= today now) today (funcall at (1- (decoded-time-day d))))))
+
+(defun efrit-timers--valid-p (timer)
+  "Whether TIMER's spec can be evaluated: a malformed one is skipped, not fatal for the poll."
+  (or (numberp (plist-get timer :at))
+      (let ((every (plist-get timer :every))) (and (numberp every) (> every 0)))
+      (let ((daily (plist-get timer :daily)))
+        (and (stringp daily) (string-match-p "\\`\\([01]?[0-9]\\|2[0-3]\\):[0-5][0-9]\\'" daily)))))
 
 (defun efrit-timers-due-at (timer now)
   "The latest time, at or before NOW and not before TIMER was set, at which it is due; or nil.
 Many missed firings are one: the latest."
-  (let* ((set (or (plist-get timer :set) 0))
-         (time (cond ((plist-get timer :at))
-                     ((plist-get timer :every)
-                      (let ((from (or (plist-get timer :from) set)) (every (plist-get timer :every)))
-                        (and (>= now from) (+ from (* every (floor (- now from) every))))))
-                     ((plist-get timer :daily)
-                      (efrit-timers--daily-seconds (plist-get timer :daily) now)))))
-    (and time (<= time now) (>= time set) time)))
+  (when (efrit-timers--valid-p timer)
+    (let* ((set (or (plist-get timer :set) 0))
+           (time (cond ((plist-get timer :at))
+                       ((plist-get timer :every)
+                        (let ((from (or (plist-get timer :from) set)) (every (plist-get timer :every)))
+                          (and (>= now from) (+ from (* every (floor (- now from) every))))))
+                       ((plist-get timer :daily)
+                        (efrit-timers--daily-seconds (plist-get timer :daily) now)))))
+      (and time (<= time now) (>= time set) time))))
 
 (defun efrit-timers-due (now)
   "The timers due at NOW that have not fired for that time."
@@ -183,7 +300,7 @@ Many missed firings are one: the latest."
    (lambda (tm)
      (let ((time (efrit-timers-due-at tm now)))
        (and time (not (and (plist-get tm :fired) (>= (plist-get tm :fired) time))))))
-   (efrit-timers-list)))
+   (efrit-timers-list nil now)))
 
 ;;;; Setting and cancelling
 
@@ -192,18 +309,45 @@ Many missed firings are one: the latest."
     (error "This session has %d timers that may still fire; cancel one first (list_timers, cancel_timer)"
            efrit-timers-max-per-session)))
 
+(defun efrit-timers--check-spec (spec)
+  "Signal when SPEC is not (:at SECS), (:every SECS) or (:daily \"HH:MM\") with sane values."
+  (let ((at (plist-get spec :at)) (every (plist-get spec :every)) (daily (plist-get spec :daily)))
+    (cond
+     ((> (cl-count-if #'identity (list at every daily)) 1) (error "A timer is once, every, or daily, not two of them"))
+     (at (unless (and (numberp at) (>= at (float-time))) (error "A one-shot timer's time must be in the future")))
+     (every (unless (and (numberp every) (>= every efrit-timers-min-seconds))
+              (error "every must be %d seconds or more" efrit-timers-min-seconds)))
+     (daily (unless (and (stringp daily) (string-match-p "\\`\\([01]?[0-9]\\|2[0-3]\\):[0-5][0-9]\\'" daily))
+              (error "daily is \"HH:MM\", 24-hour")))
+     (t (error "A timer needs a time: once, every, or daily")))))
+
+(defun efrit-timers--check-chain (by)
+  "Signal when a one-shot set BY the model from a timer's turn would exceed the chain bound."
+  (when (and efrit-timers-chain-max (equal by "model") efrit-timers-current-chain
+             (>= efrit-timers-current-chain efrit-timers-chain-max))
+    (error "This turn was started by a timer that %d earlier timer turns set in a row; no further follow_up until the user takes a turn"
+           efrit-timers-current-chain)))
+
 (defun efrit-timers-set (session-id text spec &optional by)
   "Set a timer on SESSION-ID: TEXT is the input when it fires; SPEC is
 \(:at SECS), (:every SECS) or (:daily \"HH:MM\").  BY names who set it
-\(\"model\", a device label, nil for the user).  Returns the timer."
+\(\"model\", a device label, nil for the user).  Returns the timer.
+Signals on a bad SPEC, an empty TEXT, a full session, or a one-shot
+that would extend a chain of timer turns past `efrit-timers-chain-max'."
   (efrit-timers-load)
+  (unless (and (stringp text) (not (string-empty-p (string-trim text))))
+    (error "A timer needs a text for its turn"))
+  (efrit-timers--check-spec spec)
   (efrit-timers--check-count session-id)
+  (when (plist-get spec :at) (efrit-timers--check-chain by))
   (let* ((now (float-time))
          (timer (append (list :id (efrit-timers--next-id) :session session-id
-                              :text text :set now :by by)
+                              :text (substring-no-properties text) :set now :by by)
                         spec
                         (when (plist-get spec :every)
                           (list :from (+ now (plist-get spec :every))))
+                        (when (and (plist-get spec :at) efrit-timers-current-chain (equal by "model"))
+                          (list :chain (1+ efrit-timers-current-chain)))
                         (when (and (not (plist-get spec :at)) efrit-timers-lapse-days
                                    (equal by "model"))
                           (list :until (+ now (* efrit-timers-lapse-days 86400)))))))
@@ -218,20 +362,38 @@ Many missed firings are one: the latest."
     (efrit-timers-ensure-poll)
     timer))
 
-(defun efrit-timers-cancel (id)
-  "Cancel timer ID.  Returns the timer, or signals when there is none that may fire."
+(defun efrit-timers-cancel (id &optional session-id)
+  "Cancel timer ID.  Returns the timer, or signals when there is none that may fire.
+With SESSION-ID, only a timer of that session: the model cancels its
+own session's timers, not another's."
   (let ((timer (efrit-timers-get id)))
     (unless (and timer (efrit-timers-live-p timer))
       (error "No timer %s that may still fire" id))
+    (when (and session-id (not (equal session-id (plist-get timer :session))))
+      (error "Timer %s belongs to another session" id))
     (setq efrit-timers--list (cl-remove timer efrit-timers--list))
+    (push (plist-get timer :id) efrit-timers--removed)
     (efrit-timers-save)
     (efrit-log 'info "timers: #%d cancelled" id)
     (efrit-publish 'timer-cancelled `((:session-id . ,(plist-get timer :session)) (:id . ,id)))
     timer))
 
+(defun efrit-timers-rekey-session (old-id new-id)
+  "Move OLD-ID's timers to NEW-ID (a handoff renamed the session).  Returns how many."
+  (efrit-timers-load)
+  (let ((n 0))
+    (setq efrit-timers--list
+          (mapcar (lambda (tm)
+                    (if (equal (plist-get tm :session) old-id)
+                        (progn (cl-incf n) (plist-put (copy-sequence tm) :session new-id))
+                      tm))
+                  efrit-timers--list))
+    (when (> n 0) (efrit-timers-save))
+    n))
+
 (defun efrit-timers-describe (timer)
   "TIMER in one line."
-  (let ((text (truncate-string-to-width (plist-get timer :text) 60 nil nil "…")))
+  (let ((text (truncate-string-to-width (or (plist-get timer :text) "") 60 nil nil "…")))
     (cond ((plist-get timer :at)
            (format "once at %s: %s" (format-time-string "%Y-%m-%d %H:%M" (plist-get timer :at)) text))
           ((plist-get timer :every)
@@ -253,43 +415,69 @@ Many missed firings are one: the latest."
 
 ;;;; Firing
 
+(defun efrit-timers-turn-text (timer)
+  "The user-side text a TIMER's turn starts with."
+  (format "[timer #%d, set %s: %s]" (plist-get timer :id)
+          (format-time-string "%Y-%m-%d %H:%M" (plist-get timer :set))
+          (plist-get timer :text)))
+
 (defun efrit-timers-fire (now)
-  "Deliver every timer due at NOW.  Returns the timers delivered."
+  "Deliver every timer due at NOW.  Returns the timers delivered.
+A session that is gone loses the timer; a start that failed for
+another reason (the function signalled) keeps it for the next poll;
+a repeating timer whose last delivery still waits in the session's
+queue is marked fired for this interval without a second copy."
   (let (fired changed)
     (dolist (timer (efrit-timers-due now))
-      (let ((time (efrit-timers-due-at timer now))
-            (session-id (plist-get timer :session)))
-        (cond
-         ((null efrit-timers-start-turn-function)
-          (efrit-log 'debug "timers: #%d due, nothing delivers" (plist-get timer :id)))
-         ((condition-case err
-              (funcall efrit-timers-start-turn-function session-id
-                       (format "[timer #%d, set %s: %s]" (plist-get timer :id)
-                               (format-time-string "%Y-%m-%d %H:%M" (plist-get timer :set))
-                               (plist-get timer :text)))
-            (error (efrit-log 'warn "timers: #%d: %s" (plist-get timer :id) (error-message-string err)) nil))
-          ;; `plist-put' on a plist without the key conses a new head
-          ;; in principle; the stored list cell is replaced either way
-          (let ((updated (plist-put timer :fired time)))
-            (setq efrit-timers--list (mapcar (lambda (tm) (if (eq tm timer) updated tm)) efrit-timers--list))
-            (setq timer updated))
-          (setq changed t)
-          (push timer fired)
-          (efrit-log 'info "timers: #%d fired for %s" (plist-get timer :id) session-id)
-          (efrit-publish 'timer-fired `((:session-id . ,session-id) (:id . ,(plist-get timer :id))
-                                        (:text . ,(plist-get timer :text)))))
-         (t
-          ;; the session is gone: the timer goes with it
-          (efrit-log 'warn "timers: #%d dropped, session %s is gone" (plist-get timer :id) session-id)
-          (setq efrit-timers--list (cl-remove timer efrit-timers--list)
-                changed t)))))
+      (let* ((time (efrit-timers-due-at timer now))
+             (session-id (plist-get timer :session))
+             (text (efrit-timers-turn-text timer))
+             (outcome
+              (cond
+               ((null efrit-timers-start-turn-function) 'nobody)
+               ((and efrit-timers-queued-p-function
+                     (not (plist-get timer :at))
+                     (ignore-errors (funcall efrit-timers-queued-p-function session-id text)))
+                'already-queued)
+               (t (condition-case err
+                      (if (funcall efrit-timers-start-turn-function session-id text) 'started 'gone)
+                    (error (efrit-log 'warn "timers: #%d could not start its turn: %s; next poll tries again"
+                                      (plist-get timer :id) (error-message-string err))
+                           'failed))))))
+        (cl-flet ((mark-fired ()
+                    ;; `plist-put' on a plist without the key conses a new
+                    ;; head in principle; the stored list cell is replaced
+                    (let ((updated (plist-put (copy-sequence timer) :fired time)))
+                      (setq efrit-timers--list (mapcar (lambda (tm) (if (eq tm timer) updated tm)) efrit-timers--list))
+                      (setq timer updated changed t))))
+          (pcase outcome
+            ('nobody (efrit-log 'debug "timers: #%d due, nothing delivers" (plist-get timer :id)))
+            ('failed nil)
+            ('already-queued
+             (mark-fired)
+             (efrit-log 'info "timers: #%d due again while its last turn waits; not queued twice" (plist-get timer :id)))
+            ('started
+             (mark-fired)
+             (push timer fired)
+             (efrit-log 'info "timers: #%d fired for %s" (plist-get timer :id) session-id)
+             (efrit-publish 'timer-fired `((:session-id . ,session-id) (:id . ,(plist-get timer :id))
+                                           (:text . ,(plist-get timer :text)))))
+            ('gone
+             ;; the session is gone: the timer goes with it
+             (efrit-log 'warn "timers: #%d dropped, session %s is gone" (plist-get timer :id) session-id)
+             (push (plist-get timer :id) efrit-timers--removed)
+             (setq efrit-timers--list (cl-remove timer efrit-timers--list)
+                   changed t))))))
     (when changed (efrit-timers-save))
     (nreverse fired)))
 
 (defun efrit-timers--poll ()
+  "Deliver what is due; stop polling when no timer can fire any more."
   (condition-case err
       (efrit-timers-fire (float-time))
-    (error (efrit-log 'warn "timers: poll failed: %s" (error-message-string err)))))
+    (error (efrit-log 'warn "timers: poll failed: %s" (error-message-string err))))
+  (unless (and efrit-timers-enabled (efrit-timers-list))
+    (efrit-timers-stop-poll)))
 
 (defun efrit-timers-ensure-poll ()
   "Start the poll when timers exist and it is not running."
@@ -315,7 +503,7 @@ Many missed firings are one: the latest."
 
 (defun efrit-timers--number (value)
   (cond ((numberp value) value)
-        ((stringp value) (string-to-number value))
+        ((and (stringp value) (string-match-p "\\`[0-9.]+\\'" value)) (string-to-number value))
         (t nil)))
 
 (defun efrit-timers-handle-follow-up (input)
@@ -324,8 +512,6 @@ Many missed firings are one: the latest."
         (text (cdr (assoc "text" input))))
     (unless (and (numberp in) (>= in efrit-timers-min-seconds))
       (error "in must be %d seconds or more: timers are looked at once a minute" efrit-timers-min-seconds))
-    (unless (and (stringp text) (not (string-empty-p (string-trim text))))
-      (error "text is required"))
     (let ((timer (efrit-timers-set (efrit-timers--tool-session) text (list :at (+ (float-time) in)) "model")))
       (format "Timer #%d set, %s. cancel_timer with that id stops it. Do not wait for it: go on, or end the turn."
               (plist-get timer :id) (efrit-timers-describe timer)))))
@@ -335,12 +521,9 @@ Many missed firings are one: the latest."
   (let ((every (efrit-timers--number (cdr (assoc "every" input))))
         (daily (cdr (assoc "daily" input)))
         (text (cdr (assoc "text" input))))
-    (unless (and (stringp text) (not (string-empty-p (string-trim text))))
-      (error "text is required"))
     (let ((spec (cond ((and every daily) (error "Give every or daily, not both"))
-                      ((and (numberp every) (>= every efrit-timers-min-seconds)) (list :every every))
-                      ((and (stringp daily) (string-match-p "\\`\\([01]?[0-9]\\|2[0-3]\\):[0-5][0-9]\\'" daily))
-                       (list :daily daily))
+                      (every (list :every every))
+                      (daily (list :daily daily))
                       (t (error "every is %d seconds or more; daily is \"HH:MM\"" efrit-timers-min-seconds)))))
       (let ((timer (efrit-timers-set (efrit-timers--tool-session) text spec "model")))
         (format "Timer #%d set, %s. cancel_timer with that id stops it."
@@ -349,8 +532,8 @@ Many missed firings are one: the latest."
 (defun efrit-timers-handle-cancel (input)
   (let ((id (efrit-timers--number (cdr (assoc "id" input)))))
     (unless id (error "id is required"))
-    (efrit-timers-cancel id)
-    (format "Timer #%d cancelled." id)))
+    (efrit-timers-cancel (truncate id) (efrit-timers--tool-session))
+    (format "Timer #%d cancelled." (truncate id))))
 
 (defun efrit-timers-handle-list (_input)
   (let ((timers (efrit-timers-list (ignore-errors (efrit-timers--tool-session)))))
@@ -366,14 +549,14 @@ Many missed firings are one: the latest."
   (require 'efrit-tool-registry)
   (when efrit-timers-enabled
     (efrit-register-tool "follow_up"
-                         :description (format "Come back to this session later, with nobody watching: after IN seconds (%d or more) a new turn starts with TEXT as the user's input, prompts answered by policy. Only for what waits on time or on someone else (a build, a reply, a deploy), or a reminder the user asked for; never to split work you can do now. Do not poll: set it, then go on or end the turn." efrit-timers-min-seconds)
+                         :description (format "Come back to this session later, with nobody watching: after IN seconds (%d or more) a new turn starts with TEXT as the user's input, prompts answered by policy. Only for what waits on time or on someone else (a build, a reply, a deploy), or a reminder the user asked for; never to split work you can do now. Do not poll: set it, then go on or end the turn. A turn that a timer started may set at most %s further one-shots in a row." efrit-timers-min-seconds (or efrit-timers-chain-max "any number of"))
                          :input-schema '(("type" . "object")
                                          ("properties" . (("in" . (("type" . "number") ("description" . "Seconds from now")))
                                                           ("text" . (("type" . "string") ("description" . "What to do then")))))
                                          ("required" . ["in" "text"]))
                          :function #'efrit-timers-handle-follow-up :class 'write :package 'efrit-timers)
     (efrit-register-tool "schedule"
-                         :description (format "Do TEXT again and again in this session, with nobody watching: every EVERY seconds (%d or more), or daily at DAILY (\"HH:MM\", local time). Only when the user asked for it. A schedule you set lapses after %s days unless the user renews it."
+                         :description (format "Do TEXT again and again in this session, with nobody watching: every EVERY seconds (%d or more), or daily at DAILY (\"HH:MM\", local time). Only when the user asked for it. A schedule you set lapses after %s days; the user can set one that does not (M-x efrit-timers-add)."
                                               efrit-timers-min-seconds (or efrit-timers-lapse-days "∞"))
                          :input-schema '(("type" . "object")
                                          ("properties" . (("every" . (("type" . "number") ("description" . "Seconds between two times")))
@@ -382,11 +565,11 @@ Many missed firings are one: the latest."
                                          ("required" . ["text"]))
                          :function #'efrit-timers-handle-schedule :class 'write :package 'efrit-timers)
     (efrit-register-tool "cancel_timer"
-                         :description "Stop a timer that follow_up or schedule set."
+                         :description "Stop a timer of this session that follow_up or schedule set."
                          :input-schema '(("type" . "object")
                                          ("properties" . (("id" . (("type" . "number") ("description" . "The timer's id")))))
                                          ("required" . ["id"]))
-                         :function #'efrit-timers-handle-cancel :class 'read :package 'efrit-timers)
+                         :function #'efrit-timers-handle-cancel :class 'write :package 'efrit-timers)
     (efrit-register-tool "list_timers"
                          :description "The timers of this session that may still fire."
                          :input-schema '(("type" . "object") ("properties" . ()))
@@ -430,16 +613,25 @@ Many missed firings are one: the latest."
 ;;;###autoload
 (defun efrit-timers-add (session-id text when)
   "Set a timer on SESSION-ID for TEXT at WHEN, from Lisp or interactively.
-WHEN is seconds from now (a number), or \"HH:MM\" for daily."
+WHEN is seconds from now (a number, `efrit-timers-min-seconds' or
+more), \"HH:MM\" for daily, or \"every N\" for every N seconds.  A
+timer the user sets never lapses."
   (interactive
    (list (if (and (boundp 'efrit-agent--repl-session) efrit-agent--repl-session)
              (efrit-repl-session-id efrit-agent--repl-session)
            (read-string "Session id: "))
          (read-string "Text for the turn: ")
-         (let ((s (read-string "In how many seconds, or daily at HH:MM: ")))
-           (if (string-match-p ":" s) s (string-to-number s)))))
+         (let ((s (string-trim (read-string "In how many seconds, \"HH:MM\" for daily, or \"every N\": "))))
+           (cond ((string-match "\\`every +\\([0-9]+\\)\\'" s) (list :every (string-to-number (match-string 1 s))))
+                 ((string-match-p "\\`[0-9]+:[0-9]+\\'" s) s)
+                 ((string-match-p "\\`[0-9]+\\'" s) (string-to-number s))
+                 (t (user-error "Not a time: %s" s))))))
   (efrit-timers-set session-id text
-                    (if (stringp when) (list :daily when) (list :at (+ (float-time) when)))
+                    (cond ((and (listp when) (plist-get when :every)) when)
+                          ((stringp when) (list :daily when))
+                          ((and (numberp when) (>= when efrit-timers-min-seconds))
+                           (list :at (+ (float-time) when)))
+                          (t (user-error "Seconds from now must be %d or more" efrit-timers-min-seconds)))
                     nil))
 
 (defvar efrit-agent--repl-session)

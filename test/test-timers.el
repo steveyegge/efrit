@@ -12,11 +12,31 @@
   (declare (indent 0))
   `(let* ((efrit-data-directory (make-temp-file "efrit-timers" t))
           (efrit-timers--list nil) (efrit-timers--loaded nil)
+          (efrit-timers--file-mtime nil) (efrit-timers--base-ids nil) (efrit-timers--removed nil)
           (efrit-timers--poll nil)
-          (efrit-timers-start-turn-function nil))
+          (efrit-timers-start-turn-function nil)
+          (efrit-timers-queued-p-function nil)
+          (efrit-timers-current-chain nil))
      (unwind-protect (progn ,@body)
        (efrit-timers-stop-poll)
        (delete-directory efrit-data-directory t))))
+
+(defmacro test-timers--as-other-emacs (&rest body)
+  "Run BODY as a second Emacs on the same file: fresh memory, same data directory."
+  (declare (indent 0))
+  `(let ((efrit-timers--list nil) (efrit-timers--loaded nil)
+         (efrit-timers--file-mtime nil) (efrit-timers--base-ids nil) (efrit-timers--removed nil))
+     ,@body))
+
+(defvar test-timers--touch-count 0)
+
+(defun test-timers--touch-file-older ()
+  "Make the timers file's mtime differ from any time this test saw before.
+Two writes within the same second share an mtime on coarse
+filesystems; the other Emacs's write is given a time further in the
+past at each call, so every write is seen as a change."
+  (cl-incf test-timers--touch-count)
+  (set-file-times (efrit-timers-file) (time-subtract (current-time) (* 1000 test-timers--touch-count))))
 
 (ert-deftest test-timers-set-list-cancel-and-persist ()
   "A timer is set with its session, listed, cancelled; the file keeps it
@@ -73,9 +93,12 @@ a timer whose session is gone is dropped."
           (should (member (cons "s1" "[timer #1, set") (mapcar (lambda (d) (cons (car d) (substring (cdr d) 0 14))) delivered)))
           (should (cl-some (lambda (d) (string-match-p "ping\\]$" (cdr d))) delivered))
           (should (cl-some (lambda (d) (string-match-p "tick\\]$" (cdr d))) delivered)))
-        ;; the one-shot fired: it may not fire again, the gone session's timer is dropped
+        ;; the one-shot fired: it is gone from the list at the save, so
+        ;; it cannot fire again; the gone session's timer is dropped too
         (should-not (efrit-timers-live-p (efrit-timers-get (plist-get a :id))))
+        (should-not (efrit-timers-get (plist-get a :id)))
         (should-not (efrit-timers-get (plist-get c :id)))
+        (should (equal (list (plist-get b :id)) (mapcar (lambda (tm) (plist-get tm :id)) (efrit-timers-list))))
         ;; Emacs was away for 10 intervals: one firing, at the latest due time
         (setq delivered nil)
         (let ((fired (efrit-timers-fire (+ now 1050))))
@@ -84,6 +107,113 @@ a timer whose session is gone is dropped."
           (should (= 1 (length delivered))))
         ;; the same time again: nothing
         (should (null (efrit-timers-fire (+ now 1050))))))))
+
+(ert-deftest test-timers-fire-outcomes-keep-or-queue ()
+  "A start that signals keeps the timer for the next poll; a repeating
+timer whose last delivery still waits is marked fired without a second
+copy; a one-shot is delivered even when a copy waits."
+  (test-timers--with-store
+    (let* ((now (float-time)) (delivered nil) (fail t) (queued t)
+           (efrit-timers-start-turn-function
+            (lambda (id text) (when fail (error "no buffer yet")) (push (cons id text) delivered) t))
+           (efrit-timers-queued-p-function (lambda (_id _text) queued)))
+      (let ((a (efrit-timers-set "s1" "ping" (list :at (+ now 100)) "model"))
+            (b (efrit-timers-set "s1" "tick" (list :every 100) "model")))
+        ;; the one-shot's start fails: nothing delivered, the timer stays
+        (should (null (efrit-timers-fire (+ now 101))))
+        (should (efrit-timers-live-p (efrit-timers-get (plist-get a :id))))
+        (should-not (plist-get (efrit-timers-get (plist-get a :id)) :fired))
+        ;; the repeating one was due too and its last copy "waits": fired for this interval, not delivered
+        (should (plist-get (efrit-timers-get (plist-get b :id)) :fired))
+        (should (null delivered))
+        ;; the next poll: the one-shot starts, the tick is not due again
+        (setq fail nil)
+        (should (= 1 (length (efrit-timers-fire (+ now 110)))))
+        (should (equal "s1" (car (car delivered))))
+        (should (string-match-p "ping\\]\\'" (cdr (car delivered))))
+        (should-not (efrit-timers-get (plist-get a :id)))
+        ;; a later interval with nothing queued: delivered
+        (setq queued nil delivered nil)
+        (should (= 1 (length (efrit-timers-fire (+ now 250)))))
+        (should (string-match-p "tick\\]\\'" (cdr (car delivered))))))))
+
+(ert-deftest test-timers-two-emacsen-share-the-file ()
+  "Two Emacsen on one timers.json: a timer the other set survives this
+one's save; a timer the other fired or cancelled does not come back
+from this one's memory; a timer cancelled here does not come back from
+the other's write."
+  (test-timers--with-store
+    (let ((now (float-time)))
+      (efrit-timers-set "s1" "ours-1" (list :at (+ now 600)))
+      (efrit-timers-set "s1" "ours-2" (list :at (+ now 700)))
+      (efrit-timers-save)
+      ;; the other Emacs: reads the file, cancels #1, adds #3, writes
+      (test-timers--as-other-emacs
+        (should (= 2 (length (efrit-timers-list))))
+        (efrit-timers-cancel 1)
+        (efrit-timers-set "s2" "theirs-3" (list :at (+ now 800)))
+        (test-timers--touch-file-older))
+      ;; this Emacs still holds #1 and #2 in memory; a read merges
+      (let ((ids (mapcar (lambda (tm) (plist-get tm :id)) (efrit-timers-list))))
+        (should (equal '(2 3) ids)))
+      ;; this Emacs cancels #2 and sets #4; the other's #3 stays
+      (efrit-timers-cancel 2)
+      (efrit-timers-set "s1" "ours-4" (list :at (+ now 900)))
+      (test-timers--as-other-emacs
+        (should (equal '(3 4) (mapcar (lambda (tm) (plist-get tm :id)) (efrit-timers-list)))))
+      ;; a timer this Emacs set but did not yet save survives the
+      ;; other's write (a save merges before writing)
+      (let ((efrit-timers-start-turn-function nil))
+        (test-timers--as-other-emacs
+          (efrit-timers-cancel 3)
+          (test-timers--touch-file-older))
+        (should (equal '(4) (mapcar (lambda (tm) (plist-get tm :id)) (efrit-timers-list))))))))
+
+(ert-deftest test-timers-chain-bound ()
+  "A one-shot the model sets from a timer's turn records the chain depth;
+past `efrit-timers-chain-max' it is refused; a user's timer or a
+repeating one is not bound; nil removes the bound."
+  (test-timers--with-store
+    (let ((efrit-timers-chain-max 2) (now (float-time)))
+      ;; a user's turn (no chain): a plain one-shot
+      (should-not (plist-get (efrit-timers-set "s1" "a" (list :at (+ now 600)) "model") :chain))
+      ;; the turn that timer started: depth 1
+      (let ((efrit-timers-current-chain 1))
+        (should (= 2 (plist-get (efrit-timers-set "s1" "b" (list :at (+ now 600)) "model") :chain))))
+      (let ((efrit-timers-current-chain 2))
+        (should-error (efrit-timers-set "s1" "c" (list :at (+ now 600)) "model"))
+        ;; the user and a schedule are not bound
+        (should (efrit-timers-set "s1" "d" (list :at (+ now 600)) nil))
+        (should (efrit-timers-set "s1" "e" (list :every 600) "model"))
+        (let ((efrit-timers-chain-max nil))
+          (should (efrit-timers-set "s1" "f" (list :at (+ now 600)) "model")))))))
+
+(ert-deftest test-timers-validation-and-broken-file ()
+  "A bad spec is refused before anything is written; an unreadable file
+is moved aside and the timers start empty instead of being lost at the
+next save; an invalid timer in the file is skipped by the poll."
+  (test-timers--with-store
+    (let ((now (float-time)))
+      (should-error (efrit-timers-set "s1" "x" (list :at (- now 10))))
+      (should-error (efrit-timers-set "s1" "x" (list :every 10)))
+      (should-error (efrit-timers-set "s1" "x" (list :daily "7:60")))
+      (should-error (efrit-timers-set "s1" "x" (list :at (+ now 600) :every 600)))
+      (should-error (efrit-timers-set "s1" "  " (list :at (+ now 600))))
+      (should-not (file-exists-p (efrit-timers-file)))
+      ;; garbage in the file
+      (make-directory (file-name-directory (efrit-timers-file)) t)
+      (with-temp-file (efrit-timers-file) (insert "{not json"))
+      (setq efrit-timers--loaded nil)
+      (should (null (efrit-timers-list)))
+      (should (file-exists-p (concat (efrit-timers-file) ".broken")))
+      ;; a timer with a malformed spec in the file: listed, never due
+      (with-temp-file (efrit-timers-file)
+        (insert (json-serialize `((version . 1)
+                                  (timers . [((id . 1) (session . "s1") (text . "bad") (every . "soon") (set . ,now))
+                                             ((id . 2) (session . "s1") (text . "good") (at . ,(+ now 100)) (set . ,now))])))))
+      (setq efrit-timers--loaded nil)
+      (should (= 2 (length (efrit-timers-list))))
+      (should (equal '(2) (mapcar (lambda (tm) (plist-get tm :id)) (efrit-timers-due (+ now 200))))))))
 
 (ert-deftest test-timers-tools-validate-and-set ()
   "follow_up refuses a short delay and empty text; schedule refuses both

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.12.12
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -131,6 +131,9 @@ requiring an active efrit-do session (ef-dcn).")
    :set-pending-question-fn (lambda (session question options meta)
                               (setf (efrit-repl-session-pending-question session)
                                     (list question options (current-time) meta)))
+   ;; a tool batch run again after a deferred permission edits the
+   ;; history (efrit-deferred, 0.33.0)
+   :rewrite-tool-result-fn #'efrit-repl-session-rewrite-tool-result
    ;; Store Claude's final message so the conversation context carries
    ;; into the next turn
    :on-end-turn-fn #'efrit-repl-session-add-assistant-message
@@ -269,24 +272,21 @@ the retry re-enters the same turn (efrit-reconnect, 0.12.12)."
 
 (setq efrit-loop--mark-waiting-function #'efrit-repl-loop--mark-waiting)
 
-;; a tool batch run again after a deferred permission edits the
-;; history (efrit-deferred, 0.33.0)
-(defvar efrit-loop--drop-last-tool-results-function)
-(defvar efrit-loop--rewrite-tool-result-function)
-(setq efrit-loop--drop-last-tool-results-function #'efrit-repl-session-drop-last-tool-results
-      efrit-loop--rewrite-tool-result-function #'efrit-repl-session-rewrite-tool-result)
-
 (defun efrit-repl-loop-resume-after-deferred-answer (session deferred answer &optional on-turn-complete)
   "Act on ANSWER to the deferred-permission question of SESSION; DEFERRED is the `efrit-deferred'.
 `allow' and `deny' resume the paused turn under a fresh loop entry
-\(the batch runs again, or the model reads the denial), with
-ON-TURN-COMPLETE as the turn's callback; `stop' ends it as
-interrupted.  Returns the answer's kind."
+\(the rest of the batch runs again, or the model reads the denial),
+with ON-TURN-COMPLETE as the turn's callback; `stop' ends it as
+interrupted, the results reading as denied.  Returns the answer's
+kind.  The turn's own state (the sandbox's mentioned paths from the
+user's text, the result ids) is set up again from the history, as a
+restart may have cleared it."
   (require 'efrit-deferred)
   (let ((kind (efrit-deferred-answer-kind answer))
         (session-id (efrit-repl-session-id session)))
     (if (eq kind 'stop)
         (progn
+          (efrit-loop-answer-deferred session efrit-repl-loop--adapter deferred answer)
           (efrit-publish 'turn-complete `((:session-id . ,session-id) (:stop-reason . "interrupted")))
           (efrit-repl-loop--end-turn session "interrupted")
           (when on-turn-complete (funcall on-turn-complete session "interrupted")))
@@ -297,8 +297,11 @@ interrupted.  Returns the answer's kind."
        (lambda ()
          (efrit-tools--reset-rate-limits)
          (efrit-do--circuit-breaker-reset)
-         (efrit-sandbox-begin-turn)))
+         ;; the paths and hosts the user named are expected, as in the
+         ;; turn that paused: the replay must not defer on one of them
+         (efrit-sandbox-begin-turn (efrit-repl-session-last-user-text session))))
       (efrit-repl-session-begin-turn session)
+      (efrit-provenance-begin-turn session-id (efrit-repl-session-api-messages session))
       (efrit-publish 'status `((:session-id . ,session-id) (:status . working)))
       (puthash session-id (list session on-turn-complete 0) efrit-repl-loop--active)
       (efrit-loop-answer-deferred session efrit-repl-loop--adapter deferred answer))
@@ -472,6 +475,12 @@ Unlike efrit-do-async--stop-loop, this transitions to idle, not complete."
     ;; End the turn (transitions to idle, NOT complete)
     (efrit-repl-session-end-turn session)
     (efrit-repl-loop--flush-steering session)
+    ;; a turn that ended while its look-back request was out (a
+    ;; cancel, an API error, a timeout) must not leave the `looking'
+    ;; phase behind: the next turn's first response would be read as a
+    ;; look-back and its request sent with no tools (efrit-lookback,
+    ;; 0.33.2).  Every exit of a REPL turn passes here.
+    (efrit-lookback-reset session-id)
     ;; Whatever path ended the turn (a response, an error, a cancel
     ;; during review), the activity indicator stops with it.  The
     ;; cancel path did not publish this and left the spinner turning.
