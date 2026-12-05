@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# efrit-live — run the scripted live test plan across real Emacsen.
+#
+# Runs on one machine (the laptop in the plan) and drives every Emacs
+# through emacsclient: the local one directly, the others over ssh.
+# Each Emacs must run `(server-start)' with efrit loaded and
+# `efrit-live' available (`(require 'efrit-live)' in its init, or the
+# first step loads it).  Pairing codes and session ids travel through
+# this script, never through the link under test.
+#
+#   efrit-live phase1 M                 # the agent-side batch on E-M (solo)
+#   efrit-live phase2 L X               # L hosts, X peers (ssh); host name as TRAMP knows it
+#   efrit-live phase2 X L               # roles swapped
+#   efrit-live phase3 L M 10.0.0.5      # L hosts TLS on that address, M connects out
+#   efrit-live observe M 5.1            # E-M waits for the phone (5.1, 5.2, 5.3, 5.5)
+#   efrit-live step X 2.12-peer         # one step, one machine
+#   efrit-live report L                 # the results table from L's Emacs
+#
+# A machine is `local' or an ssh host.  The ssh host is also what the
+# peer's `efrit-sync-connect' is told, so it must be the TRAMP name.
+# EFRIT_LIVE_EMACSCLIENT overrides the client binary (default
+# emacsclient); EFRIT_LIVE_SSH overrides `ssh'.
+
+set -euo pipefail
+
+EMACSCLIENT=${EFRIT_LIVE_EMACSCLIENT:-emacsclient}
+SSH=${EFRIT_LIVE_SSH:-ssh}
+LOCAL_NAME=${EFRIT_LIVE_LOCAL:-local}
+
+die() { printf 'efrit-live: %s\n' "$*" >&2; exit 2; }
+
+# ev MACHINE FORM — evaluate FORM in MACHINE's Emacs; print the result, unquoted.
+ev() {
+  local machine=$1 form=$2 out
+  if [ "$machine" = "$LOCAL_NAME" ]; then
+    out=$("$EMACSCLIENT" -e "$form" 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
+  else
+    # one level of quoting for the remote shell; emacsclient gets the form intact
+    out=$("$SSH" -o BatchMode=yes "$machine" "$EMACSCLIENT -e $(printf '%q' "$form")" 2>&1) \
+      || { printf '%s\n' "$out" >&2; return 1; }
+  fi
+  # emacsclient prints a Lisp string with its quotes; strip them
+  out=${out%\"}; out=${out#\"}
+  printf '%s\n' "$out"
+}
+
+# load MACHINE — make sure efrit-live is loaded there.
+load() { ev "$1" "(progn (require 'efrit-live) efrit-version)" >/dev/null; }
+
+# step MACHINE ID — run one step; print "ID MACHINE STATUS NOTE"; nonzero on FAIL.
+step() {
+  local machine=$1 id=$2 status note
+  status=$(ev "$machine" "(efrit-live-run \"$id\")") || status=FAIL
+  note=$(ev "$machine" "(let ((r (car (last (efrit-live-results))))) (format \"%s\" (or (alist-get 'note r) \"\")))" 2>/dev/null || true)
+  printf '%-22s %-10s %-5s %s\n' "$id" "$machine" "$status" "$note"
+  [ "$status" = PASS ] || [ "$status" = SKIP ]
+}
+
+# value MACHINE KEY — a value a host step published (pairing code, session id).
+value() { ev "$1" "(or (efrit-live-value \"$2\") \"\")"; }
+
+# start MACHINE ID — start a step there and return at once (it waits for the other side).
+start() { ev "$1" "(efrit-live-start \"$2\")" >/dev/null; }
+
+# finish MACHINE ID [SECONDS] — wait for a started step; print its line like `step'.
+finish() {
+  local machine=$1 id=$2 secs=${3:-240} status note i
+  for ((i = 0; i < secs; i++)); do
+    status=$(ev "$machine" "(efrit-live-status \"$id\")") || status=FAIL
+    [ "$status" = running ] || break
+    sleep 1
+  done
+  note=$(ev "$machine" "(let ((r (cl-find \"$id\" (reverse (efrit-live-results)) :key (lambda (r) (alist-get 'step r)) :test #'equal))) (format \"%s\" (or (alist-get 'note r) \"\")))" 2>/dev/null || true)
+  printf '%-22s %-10s %-5s %s\n' "$id" "$machine" "$status" "$note"
+  [ "$status" = PASS ] || [ "$status" = SKIP ]
+}
+
+# setq MACHINE VAR VALUE — set a peer-side variable to a string (or nil when empty).
+setq() {
+  local v=$3
+  if [ -z "$v" ]; then ev "$1" "(setq $2 nil)" >/dev/null
+  else ev "$1" "(setq $2 \"$v\")" >/dev/null; fi
+}
+
+phase1() {
+  local m=$1
+  load "$m"
+  for s in 1.1 1.1b 1.2a 1.2b 1.2c 1.2d 1.4a 1.4b 1.5a 1.5b 1.6 1.7 1.8 1.11; do
+    step "$m" "$s" || true
+  done
+}
+
+# phase2 HOST PEER — HOST hosts over ssh; PEER connects to HOST by that name.
+phase2() {
+  local h=$1 p=$2 code sid
+  load "$h"; load "$p"
+  step "$h" 2.1-host || return 1
+  step "$h" 2.2-host || return 1
+  code=$(value "$h" pairing-code)
+  setq "$p" efrit-live-host "$h"
+  setq "$p" efrit-live-code "$code"
+  step "$p" 2.3-peer || return 1
+  step "$h" 2.3-host || true
+  step "$h" 2.4-host || return 1
+  sid=$(value "$h" session-id)
+  setq "$p" efrit-live-session "$sid"
+  step "$p" 2.4-peer || return 1
+  # watch: host turn, then peer checks
+  step "$h" 2.5-host || true
+  step "$p" 2.5-peer || true
+  # drive: the host step waits for a turn; the peer sends one
+  start "$h" 2.6-host
+  step "$p" 2.6-peer || true
+  finish "$h" 2.6-host || true
+  # approve: the host opens a modal prompt, the peer answers it; the
+  # peer step is started first so it is waiting when the prompt comes
+  start "$p" 2.8-peer
+  step "$h" 2.8-host || true
+  finish "$p" 2.8-peer || true
+  # reconnect: the peer watches, the host restarts
+  start "$p" 2.12-peer
+  step "$h" 2.12-host || true
+  finish "$p" 2.12-peer || true
+  # shared buffer
+  step "$h" 2.13-host || true
+  step "$p" 2.13-peer || true
+  step "$p" 2.13-peer-edit || true
+  step "$h" 2.13-host-edit || true
+  sleep 2
+  step "$h" 2.13-host-digest || true
+  step "$p" 2.13-peer-digest || true
+  start "$p" 2.13-peer-readonly
+  step "$h" 2.13-host-unshare || true
+  finish "$p" 2.13-peer-readonly || true
+  # handoff with the peer attached
+  start "$p" 2.14-peer
+  step "$h" 2.14-host || true
+  finish "$p" 2.14-peer || true
+  step "$p" 2.x-peer-close || true
+  step "$h" 2.10-host || true
+  printf '\n(compare the two 2.13-*-digest notes: they must be equal)\n'
+}
+
+# phase3 HOST PEER BIND — HOST listens on BIND for TLS; PEER connects out.
+phase3() {
+  local h=$1 p=$2 bind=$3 code sid
+  load "$h"; load "$p"
+  ev "$h" "(setq efrit-sync-tls-bind \"$bind\")" >/dev/null
+  step "$h" 3.1-host || return 1
+  code=$(value "$h" pairing-code)
+  setq "$p" efrit-live-code "$code"
+  step "$p" 3.3-peer || return 1
+  step "$h" 2.3-host || true
+  step "$h" 3.4-host || true
+  step "$p" 3.4-peer || true
+  step "$p" 3.5-peer || true
+  step "$h" 2.4-host || return 1
+  sid=$(value "$h" session-id)
+  setq "$p" efrit-live-session "$sid"
+  step "$p" 2.4-peer || true
+  step "$h" 2.5-host || true
+  step "$p" 2.5-peer || true
+  start "$p" 2.12-peer
+  step "$h" 2.12-host || true
+  finish "$p" 2.12-peer || true
+  step "$h" 2.13-host || true
+  step "$p" 2.13-peer || true
+  step "$p" 2.13-peer-edit || true
+  step "$h" 2.13-host-edit || true
+  sleep 2
+  step "$h" 2.13-host-digest || true
+  step "$p" 2.13-peer-digest || true
+  step "$h" 2.13-host-unshare || true
+  step "$p" 2.x-peer-close || true
+  step "$h" 2.10-host || true
+  ev "$h" "(progn (setq efrit-sync-tls-bind nil) (efrit-sync-host-mode -1) (efrit-sync-host-mode 1) t)" >/dev/null
+  printf '\n(compare 3.4-host and 3.4-peer: the pin must equal the fingerprint)\n'
+}
+
+observe() {
+  local m=$1 id=$2
+  load "$m"
+  printf 'efrit-live: %s waits for the phone (step %s); do the T3 action now\n' "$m" "$id"
+  step "$m" "$id-observe"
+}
+
+usage() {
+  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+  exit 1
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  phase1) [ $# -eq 1 ] || usage; phase1 "$1" ;;
+  phase2) [ $# -eq 2 ] || usage; phase2 "$1" "$2" ;;
+  phase3) [ $# -eq 3 ] || usage; phase3 "$1" "$2" "$3" ;;
+  observe) [ $# -eq 2 ] || usage; observe "$1" "$2" ;;
+  step) [ $# -eq 2 ] || usage; load "$1"; step "$1" "$2" ;;
+  report) [ $# -eq 1 ] || usage; load "$1"
+          ev "$1" "(mapconcat (lambda (r) (format \"%-22s %-10s %-5s %s\" (alist-get 'step r) (alist-get 'machine r) (alist-get 'status r) (alist-get 'note r))) (efrit-live-results) \"\\n\")" ;;
+  reset) [ $# -ge 1 ] || usage; for m in "$@"; do load "$m"; ev "$m" "(progn (efrit-live-reset) t)" >/dev/null; done ;;
+  *) usage ;;
+esac

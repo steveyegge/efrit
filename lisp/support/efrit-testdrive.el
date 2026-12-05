@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.12.12
+;; Version: 0.33.3
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -2947,6 +2947,43 @@ which is what the host records.  Everything is torn down after."
                          "this Emacs can also connect to it (GnuTLS): do that between two machines"
                        "this Emacs has no GnuTLS: it can host over TLS, not connect"))))))))))
 
+(declare-function efrit-live-run "efrit-live" (id))
+(declare-function efrit-live-results "efrit-live")
+(defvar efrit-live--root)
+(defvar efrit-live--buffer)
+(defvar efrit-live--steps)
+(defvar efrit-live-turn-timeout)
+
+(defun efrit-testdrive--section-14 ()
+  "The 0.33 agent-side batch through `efrit-live': the scripted steps of
+phase 1 of the live plan (provenance, deferred permissions, timers,
+look-back and judge, guard, notes, handoff, session tables), on the
+drive's project and agent buffer, with the drive's timeout.  The same
+steps run from `emacsclient' on another machine (`bin/efrit-live');
+here they run where the drive can read their result."
+  (efrit-testdrive--out "\n## 14. The 0.33 batch (efrit-live phase 1): deferred, timers, look-back, guard, notes, handoff")
+  (require 'efrit-live)
+  ;; the live steps use their own scratch project and buffer; point
+  ;; them at the drive's, so the sandbox grants and the event filter
+  ;; of this run apply
+  (let ((efrit-live--root efrit-testdrive--root)
+        (efrit-live--buffer (efrit-testdrive--agent-buffer))
+        (efrit-live-turn-timeout efrit-testdrive-turn-timeout))
+    (dolist (id '("1.1" "1.1b" "1.2a" "1.2b" "1.2c" "1.2d" "1.4a" "1.5a" "1.5b" "1.6" "1.7" "1.8" "1.11"))
+      (efrit-testdrive--step 14 (format "%s %s" id (plist-get (alist-get id efrit-live--steps nil nil #'equal) :doc))
+        (let* ((status (intern (efrit-live-run id)))
+               (r (car (last (efrit-live-results))))
+               (note (and r (alist-get 'note r))))
+          (if (and note (not (string-empty-p (format "%s" note))))
+              (cons status (format "%s" note))
+            status))))
+    ;; 1.4b waits up to four minutes for the timer to fire: its own step
+    (efrit-testdrive--step 14 "1.4b the timer fires into a new turn (waits for the poll)"
+      (let ((efrit-testdrive-turn-timeout 300))
+        (let* ((status (intern (efrit-live-run "1.4b")))
+               (r (car (last (efrit-live-results)))))
+          (cons status (format "%s" (or (and r (alist-get 'note r)) ""))))))))
+
 (defconst efrit-testdrive--sections
   '((0 "Setup" efrit-testdrive--section-0)
     (1 "A round trip" efrit-testdrive--section-1)
@@ -2961,7 +2998,8 @@ which is what the host records.  Everything is torn down after."
     (10 "Navigation and context: xref/imenu tools, ediff edits, context indicator, range mentions" efrit-testdrive--section-10)
     (11 "Briefs, pins, next steps, last error, diagnostics baseline" efrit-testdrive--section-11)
     (12 "User commands: send-dwim, investigate-exception, :shell, refactor, grill-me, dashboard, magit hunks, code review" efrit-testdrive--section-12)
-    (13 "Several Emacsen: host, pair, watch, drive, approve, shared buffer, TLS listener" efrit-testdrive--section-13))
+    (13 "Several Emacsen: host, pair, watch, drive, approve, shared buffer, TLS listener" efrit-testdrive--section-13)
+    (14 "The 0.33 batch (efrit-live phase 1): deferred, timers, look-back, guard, notes, handoff" efrit-testdrive--section-14))
   "The automatic drive's sections.")
 
 ;;;; The tour: what needs eyes
@@ -3625,7 +3663,7 @@ checked by the drive itself; nothing asks you anything after the
 consent.  See the Commentary for the safety model.  For the checks
 that need eyes, see `efrit-testdrive-tour'."
   (interactive "P")
-  (efrit-testdrive--begin "the efrit test drive" 12)
+  (efrit-testdrive--begin "the efrit test drive" 30)
   (efrit-testdrive--run
    (let ((parts (mapcar (lambda (s) (list (format "%s. %s" (car s) (cadr s)) (caddr s)))
                         efrit-testdrive--sections)))

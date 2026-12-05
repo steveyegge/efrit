@@ -838,6 +838,20 @@ make compile  # Byte-compile elisp
 make test     # Run test suite
 ```
 
+Beyond the unit tests: `M-x efrit-testdrive` runs a dozen short model
+turns in a throwaway project and checks every outcome itself (section
+13 plays host and peers of efrit-sync in one Emacs, section 14 runs
+the walk-away batch: deferred permissions, timers, look-back, guard,
+notes, handoff); `M-x efrit-testdrive-tour` shows what only eyes can
+check.  Across real machines, `bin/efrit-live` drives several Emacsen
+through `emacsclient` (local, or `ssh HOST emacsclient -e`) and runs
+the plan's steps where they belong: `bin/efrit-live phase2 HOST PEER`
+for the ssh pair, `phase3 HOST PEER ADDR` for TLS, `phase1 MACHINE`
+for the one-Emacs batch, `observe MACHINE STEP` to watch for what a
+phone does.  Every step is also `M-x efrit-live` in that Emacs;
+`M-x efrit-live-report` tabulates the results (`live-results.jsonl`
+under the data directory).
+
 See [DEVELOPMENT.md](DEVELOPMENT.md) for contributor guidelines.
 
 ## Architecture

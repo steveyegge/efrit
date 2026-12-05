@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.33.3] - 2026-12-04
+
+### Added
+
+- `efrit-live`: the live test plan as scripted steps.  `lisp/support/efrit-live.el` defines one function per step of the plan (`efrit-live-defstep`), each with a role (`solo`, `host`, `peer`, `observe`) and a PASS/FAIL/SKIP result with a note, written as one JSON line to `live-results.jsonl` under `efrit-data-directory`; `M-x efrit-live` runs one, `M-x efrit-live-report` tabulates them, `efrit-live-run` returns the status as a string so `emacsclient -e` prints it.  `bin/efrit-live` is the orchestrator: a shell script that runs on one machine and drives every Emacs through `emacsclient` (local, or over `ssh HOST emacsclient -e`), sequencing the host and peer halves of a step (`efrit-live-start`/`efrit-live-status` for a side that waits) and carrying pairing codes and session ids itself, never through the link under test.  Phases: `phase1` (the 0.33 agent-side batch on one Emacs: provenance, deferred permissions allow/deny/sentence/word with replay from the deferred call, timers set and fired, look-back attended and judged, guard, notes, handoff with the queue and the timers following, per-session tables freed), `phase2 HOST PEER` (ssh: host up, pair, connect, subscribe, watch, drive, approve from the peer, reconnect on host restart, shared buffer both ways with digests, unshare, handoff with a peer attached, revoke), `phase3 HOST PEER ADDR` (TLS: listener, code, pin equals the fingerprint, pinned reconnect, shared buffer), `observe M STEP` (E-M watches for what the phone does: the t3 device's session, an answered prompt attributed to it, a deferred permission answered, a timer's turn).  Section 14 of `M-x efrit-testdrive` runs the phase 1 steps on the drive's own project.  `test/test-live.el` checks the contract and runs the solo steps on a fake model
+
 ## [0.33.2] - 2026-12-02
 
 After a review of the 0.33.0 agent-side changes (deferred permissions, timers, look-back, guard, provenance, notes, handoff, completion).
