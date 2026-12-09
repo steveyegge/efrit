@@ -18,12 +18,13 @@
 #
 # A machine is `local' or an ssh host.  The ssh host is also what the
 # peer's `efrit-sync-connect' is told, so it must be the TRAMP name.
-# EFRIT_LIVE_EMACSCLIENT overrides the client binary (default
-# emacsclient); EFRIT_LIVE_SSH overrides `ssh'.
+# EFRIT_LIVE_EMACSCLIENT overrides the client command (default
+# emacsclient; may carry options, "emacsclient -s efrit"), on every
+# machine; EFRIT_LIVE_SSH overrides `ssh'.
 
 set -euo pipefail
 
-EMACSCLIENT=${EFRIT_LIVE_EMACSCLIENT:-emacsclient}
+read -ra EMACSCLIENT <<< "${EFRIT_LIVE_EMACSCLIENT:-emacsclient}"
 SSH=${EFRIT_LIVE_SSH:-ssh}
 LOCAL_NAME=${EFRIT_LIVE_LOCAL:-local}
 
@@ -33,10 +34,10 @@ die() { printf 'efrit-live: %s\n' "$*" >&2; exit 2; }
 ev() {
   local machine=$1 form=$2 out
   if [ "$machine" = "$LOCAL_NAME" ]; then
-    out=$("$EMACSCLIENT" -e "$form" 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
+    out=$("${EMACSCLIENT[@]}" -e "$form" 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
   else
     # one level of quoting for the remote shell; emacsclient gets the form intact
-    out=$("$SSH" -o BatchMode=yes "$machine" "$EMACSCLIENT -e $(printf '%q' "$form")" 2>&1) \
+    out=$("$SSH" -o BatchMode=yes "$machine" "${EMACSCLIENT[*]} -e $(printf '%q' "$form")" 2>&1) \
       || { printf '%s\n' "$out" >&2; return 1; }
   fi
   # emacsclient prints a Lisp string with its quotes; strip them
@@ -185,7 +186,8 @@ observe() {
 }
 
 usage() {
-  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+  # the header comment, up to its first blank line
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
 }
 

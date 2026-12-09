@@ -175,13 +175,17 @@ and the other side's call could not be made meanwhile."
 
 (defun efrit-live-wait (pred &optional seconds what)
   "Run the event loop until PRED is non-nil or SECONDS (default `efrit-live-timeout') pass.
-Returns PRED's value; FAIL names WHAT when it ran out."
+Returns PRED's value; FAIL names WHAT when it ran out.
+The person watching the Emacs sees the buffers update while the step
+waits: `accept-process-output' alone never redisplays, and a step
+can wait minutes for the other side."
   (let* ((seconds (or seconds efrit-live-timeout))
          (deadline (time-add (current-time) seconds))
          v)
     (while (and (not (setq v (funcall pred)))
                 (time-less-p (current-time) deadline))
-      (accept-process-output nil 0.1))
+      (accept-process-output nil 0.1)
+      (unless noninteractive (redisplay)))
     (or v (efrit-live-fail "timed out after %ds waiting for %s" seconds (or what "the condition")))))
 
 (defun efrit-live-publish (key value)

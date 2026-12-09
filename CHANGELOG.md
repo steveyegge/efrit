@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.1] - 2026-12-09
+
+### Fixed
+
+- `efrit-live-wait` redisplays between polls.  A live step can wait minutes for the other machine, and `accept-process-output` alone leaves the watched Emacs looking frozen for that long; the person following the run now sees the agent buffer and the prompts as they happen.
+- `bin/efrit-live` accepts a multi-word `EFRIT_LIVE_EMACSCLIENT` (`"emacsclient -s efrit"`); it was quoted as one word for the local machine and only worked over ssh.  Its usage text ends at the header comment instead of running into the first line of code.
+
 ## [0.35.0] - 2026-12-09
 
 ### Added
