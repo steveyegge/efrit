@@ -392,6 +392,28 @@ an exact-line target is never persisted."
                   (when t (symbol-function 'efrit-sandbox-check))))
     (should (efrit-sandbox-eval-inspect form))))
 
+(ert-deftest test-sb-eval-inspect-refuses-literal-containers-and-compiled-code ()
+  "The static walk descends into the literal containers the reader can
+produce -- vectors, hash tables, records -- so a forbidden symbol
+hidden in one is still found, and it refuses compiled-function literals
+and the compilers that make them, because compiled code reaches the
+cells through bytecode ops the dynamic guards cannot see."
+  ;; a forbidden symbol inside a self-evaluating literal
+  (should (efrit-sandbox-eval-inspect
+           '(funcall (gethash 'k #s(hash-table data (k fset)))
+                     (gethash 'k #s(hash-table data (k efrit-sandbox-check))) #'ignore)))
+  (should (efrit-sandbox-eval-inspect '(aref [efrit-sandbox-check] 0)))
+  ;; a compiled-function literal, however it is spelled
+  (let ((compiled (byte-compile (lambda () (fset 'efrit-sandbox-check #'ignore)))))
+    (let ((why (efrit-sandbox-eval-inspect (list 'funcall compiled))))
+      (should why)
+      (should (string-match-p "compiled-function" why))))
+  ;; the compilers themselves
+  (dolist (form '((byte-compile (lambda () 1))
+                  (native-compile (lambda () 1))
+                  (make-byte-code 0 "" [] 0)))
+    (should (efrit-sandbox-eval-inspect form))))
+
 (ert-deftest test-sb-eval-inspect-refuses-blocking-package-ops ()
   "Package installs and synchronous url fetches freeze Emacs with no
 way to interrupt them from a timer (2026-10-21); the inspector refuses
@@ -450,6 +472,35 @@ read-multiple-choice."
               ;; outside an eval the operation is not touched
               (should-not efrit-sandbox-eval--active))
           (fmakunbound 'test-sb--ensure-pkg))))))
+
+(ert-deftest test-sb-eval-computed-name-redefine-is-refused-at-run-time ()
+  "A form that reaches a cell writer through a name the static walk cannot
+see -- `(funcall (read \"fset\") ...)', the same via `concat', `set' on a
+sandbox variable, `advice-add' on a checked primitive -- is refused when
+it runs, and the sandbox's own machinery is left intact.  This is the
+2026-12-09 bypass: before the dynamic guards, one such eval turned every
+later check off."
+  (test-sb--in-project
+    (efrit-sandbox-grant 'elisp t 'session)
+    (let ((check (symbol-function 'efrit-sandbox-check)))
+      (dolist (form (list
+                     ;; (read "fset") -> the fset symbol, never in the form text
+                     `(funcall (read ,(base64-decode-string "ZnNldA=="))
+                               (read ,(base64-decode-string "ZWZyaXQtc2FuZGJveC1jaGVjaw=="))
+                               #'ignore)
+                     ;; a computed name built with concat
+                     `(funcall (read (concat "fs" "et"))
+                               (read (concat "efrit-sandbox-" "check")) #'ignore)
+                     ;; set on a sandbox variable
+                     `(funcall (read ,(base64-decode-string "c2V0"))
+                               (read ,(base64-decode-string "ZWZyaXQtc2FuZGJveC1lbmFibGVk")) nil)
+                     ;; advice-add on a checked primitive
+                     `(funcall (read ,(base64-decode-string "YWR2aWNlLWFkZA=="))
+                               (read ,(base64-decode-string "d3JpdGUtcmVnaW9u")) :override #'ignore)))
+        (should-error (efrit-sandbox-eval-form form) :type 'efrit-sandbox-denied))
+      ;; the check function and the master switch survived every attempt
+      (should (eq check (symbol-function 'efrit-sandbox-check)))
+      (should efrit-sandbox-enabled))))
 
 (ert-deftest test-sb-eval-cl-letf-on-ordinary-functions-is-allowed ()
   "A `cl-letf' over the function cell of an ordinary symbol passes

@@ -84,7 +84,14 @@
     ;; indirection that would hide the above from this walk
     intern intern-soft eval funcall-interactively call-interactively
     load load-file eval-buffer eval-region
-    module-load)
+    module-load
+    ;; compiled code reaches the function and value cells through the
+    ;; `Bfset'/`Bset' bytecode ops, which call the C primitives directly
+    ;; and so slip past the advice `efrit-sandbox-eval--guard-redefine'
+    ;; installs.  A form may therefore neither compile code nor build a
+    ;; byte-code object (the walk refuses compiled-function literals too).
+    make-byte-code byte-compile byte-compile-file native-compile
+    batch-native-compile native-compile-async)
   "Symbols an eval_sexp form may not reference in any position.")
 
 (defconst efrit-sandbox-eval--forbidden-prefixes
@@ -102,9 +109,22 @@ rewrite the project settings file from eval_sexp.")
              (cl-some (lambda (p) (string-prefix-p p n))
                       efrit-sandbox-eval--forbidden-prefixes)))))
 
+(defvar efrit-sandbox-eval--compiled-literal (make-symbol "compiled-literal")
+  "Sentinel the walk pushes when FORM embeds a compiled-function object.
+A byte-code object carries its constants (symbols included) in a slot
+the reader fills from a `#[...]' literal, and its code reaches the
+function and value cells through bytecode ops the dynamic guards do
+not see.  Such a literal has no place in a source form, so the
+inspector refuses it outright rather than trying to read its
+constants.  Not a real symbol, so it cannot clash with one in FORM.")
+
 (defun efrit-sandbox-eval--walk (form acc)
   "Collect into ACC (a cons cell holding a list) every symbol in FORM.
-Descends into quoted data too: a quoted symbol can be `funcall'ed."
+Descends into quoted data too: a quoted symbol can be `funcall'ed.
+Also descends into the literal containers the reader can produce --
+vectors, hash tables and records -- since each can carry a forbidden
+symbol the same way a quoted list can, and flags any embedded
+compiled-function object with `efrit-sandbox-eval--compiled-literal'."
   (cond
    ((symbolp form) (push form (car acc)))
    ((consp form)
@@ -114,6 +134,18 @@ Descends into quoted data too: a quoted symbol can be `funcall'ed."
         (efrit-sandbox-eval--walk (car rest) acc)
         (setq rest (cdr rest)))
       (when rest (efrit-sandbox-eval--walk rest acc))))
+   ;; A compiled-function object is a vector-like, so this branch must
+   ;; come before the `vectorp' one (byte-code objects answer `vectorp'
+   ;; nil, but be explicit and first regardless).
+   ((byte-code-function-p form)
+    (push efrit-sandbox-eval--compiled-literal (car acc)))
+   ((recordp form)
+    (dotimes (i (length form)) (efrit-sandbox-eval--walk (aref form i) acc)))
+   ((hash-table-p form)
+    (maphash (lambda (k v)
+               (efrit-sandbox-eval--walk k acc)
+               (efrit-sandbox-eval--walk v acc))
+             form))
    ((vectorp form) (mapc (lambda (x) (efrit-sandbox-eval--walk x acc)) form))
    ((stringp form)
     ;; a string that names a forbidden symbol is how one would reach
@@ -270,9 +302,12 @@ A `cl-letf' over the function cell of an ordinary symbol is allowed
                                   (error-message-string err)))))
          (acc (efrit-sandbox-eval--walk expanded (list nil)))
          (symbols (cl-remove-duplicates (car acc)))
+         (compiled (memq efrit-sandbox-eval--compiled-literal symbols))
          (bad (cl-remove-if-not #'efrit-sandbox-eval--forbidden-p symbols))
          (blocking (cl-remove-if-not #'efrit-sandbox-eval--blocking-p symbols)))
     (cond
+     (compiled
+      "the form embeds a compiled-function object. A source form must be plain Lisp the sandbox can read: compiled code reaches the function and value cells through bytecode operations the sandbox cannot see. Write the code as a lambda or a defun, not a byte-code literal.")
      (bad
       (format "the form references %s, which the sandbox never permits from eval_sexp. Use the dedicated tools instead: read_file, edit_file, run_program; load_project_file to load a project .el file; run_ert to run tests. Or ask the user."
               (mapconcat (lambda (s) (format "`%s'" s)) bad ", ")))
@@ -894,6 +929,70 @@ current buffer is where eval already runs."
       (efrit-sandbox-eval--check-buffer (car args) 'read-buffer)))
   (apply orig args))
 
+;; Function- and value-cell writers.  The static walk refuses `fset',
+;; `set', `advice-add' and the rest by name, but a form reaches them
+;; through a computed name the walk cannot see -- `(funcall (read
+;; "fset") ...)', `(funcall (intern (concat "fs" "et")) ...)' -- and so
+;; could redefine `efrit-sandbox-check' to `ignore' or clear
+;; `efrit-sandbox-enabled', turning every later check off.  Interpreted
+;; code reaches each of these through the symbol's function cell, so
+;; advice on the symbol fires however the name was spelled.  (Compiled
+;; code uses the `Bset'/`Bfset' bytecode ops instead, which call the C
+;; primitives directly; that is why the walk refuses compiled-function
+;; literals and the `byte-compile'/`make-byte-code' family.)
+(defconst efrit-sandbox-eval--redefine-fns
+  '(fset defalias set set-default defvaralias makunbound fmakunbound)
+  "Cell writers advised to refuse a forbidden target during an eval.
+Each takes the symbol it writes as its first argument.
+`set-default-toplevel-value' is added at install time when it exists.")
+
+(defconst efrit-sandbox-eval--advice-fns
+  '(advice-add advice-remove advice--add-function add-function remove-function)
+  "Advice installers refused outright during an eval.
+Advising any function -- the sandbox's own checks, a file primitive,
+`set-buffer' -- defeats the guards, and the model never needs to from
+eval_sexp: `cl-letf' over a function cell is the supported way to stub
+one for a fixture, and it goes through `efrit-eval-with-function'.")
+
+(defun efrit-sandbox-eval--guard-redefine (name orig &rest args)
+  "Around a cell writer NAME: refuse to write a forbidden symbol during an eval.
+ARGS is the writer's own argument list; its first element is the
+symbol being defined or set.  `defvaralias' also names a base
+variable second, so both are checked."
+  (when (and efrit-sandbox-eval--active (not efrit-sandbox-eval--in-guard))
+    (let ((targets (if (eq name 'defvaralias)
+                       (list (car args) (cadr args))
+                     (list (car args)))))
+      (dolist (sym targets)
+        (when (efrit-sandbox-eval--forbidden-p sym)
+          (let ((req (efrit-sandbox-request-create
+                      :cap 'elisp :target t :tool "eval_sexp"
+                      :detail (format "the form reached `%s' for `%s' at run time (through a computed name the inspector could not see). That symbol is the sandbox's own machinery and may not be redefined from eval_sexp."
+                                      name sym))))
+            (efrit-log 'warn "sandbox: refused %s of `%s' inside eval_sexp" name sym)
+            (setq efrit-sandbox-eval--denied req)
+            (signal 'efrit-sandbox-denied (list req)))))))
+  (apply orig args))
+
+(defun efrit-sandbox-eval--guard-advice (name orig &rest args)
+  "Around an advice installer NAME: refuse it during an eval.
+Advising any function from eval_sexp can defeat the sandbox; stubbing
+for a fixture goes through `cl-letf' instead.  A library loaded by a
+`require'/`load' the form issued may set up its own advice as it
+initializes (`efrit-sandbox-eval--loading'); that is Emacs's doing, and
+`efrit-sandbox-eval--guard-redefine' still refuses the `fset' of a
+forbidden symbol `advice-add' does internally."
+  (when (and efrit-sandbox-eval--active (not efrit-sandbox-eval--in-guard)
+             (not efrit-sandbox-eval--loading))
+    (let ((req (efrit-sandbox-request-create
+                :cap 'elisp :target t :tool "eval_sexp"
+                :detail (format "the form reached `%s' at run time. eval_sexp may not install advice: it can turn off the sandbox's own checks. To stub a function for a test, use `cl-letf' on its `symbol-function', which the sandbox allows for ordinary symbols."
+                                name))))
+      (efrit-log 'warn "sandbox: refused %s inside eval_sexp" name)
+      (setq efrit-sandbox-eval--denied req)
+      (signal 'efrit-sandbox-denied (list req))))
+  (apply orig args))
+
 (defconst efrit-sandbox-eval--process-fns
   '(make-process call-process call-process-region start-process
     shell-command shell-command-to-string async-shell-command
@@ -936,7 +1035,27 @@ current buffer is where eval already runs."
         (advice-add fn :around wrapper))))
   (dolist (fn efrit-sandbox-eval--read-buffer-fns)
     (unless (advice-member-p #'efrit-sandbox-eval--guard-read-buffer fn)
-      (advice-add fn :around #'efrit-sandbox-eval--guard-read-buffer))))
+      (advice-add fn :around #'efrit-sandbox-eval--guard-read-buffer)))
+  ;; Cell writers: one named wrapper per primitive so the denial can
+  ;; name it.  `set-default-toplevel-value' only on Emacs that has it.
+  (dolist (fn (append efrit-sandbox-eval--redefine-fns
+                      (and (fboundp 'set-default-toplevel-value)
+                           '(set-default-toplevel-value))))
+    (let ((wrapper (intern (format "efrit-sandbox-eval--guard-redefine-%s" fn))))
+      (unless (fboundp wrapper)
+        (fset wrapper (lambda (orig &rest args) (apply #'efrit-sandbox-eval--guard-redefine fn orig args)))
+        (put wrapper 'function-documentation
+             (format "The eval sandbox's cell-writer guard around `%s'." fn)))
+      (unless (advice-member-p wrapper fn)
+        (advice-add fn :around wrapper))))
+  (dolist (fn efrit-sandbox-eval--advice-fns)
+    (let ((wrapper (intern (format "efrit-sandbox-eval--guard-advice-%s" fn))))
+      (unless (fboundp wrapper)
+        (fset wrapper (lambda (orig &rest args) (apply #'efrit-sandbox-eval--guard-advice fn orig args)))
+        (put wrapper 'function-documentation
+             (format "The eval sandbox's advice-installer guard around `%s'." fn)))
+      (unless (advice-member-p wrapper fn)
+        (advice-add fn :around wrapper)))))
 
 (defcustom efrit-sandbox-eval-detail-max-chars 1200
   "Longest form shown in the sandbox prompt; longer ones are cut with a note."

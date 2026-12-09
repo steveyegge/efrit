@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.33.4] - 2026-12-09
+
+### Fixed
+
+- **Sandbox**: closed an `eval_sexp` bypass.  The static inspector refused the sandbox's own functions and the cell writers (`fset`, `set`, `advice-add`, ...) by name, but a form reached them through a name the walk could not read -- `(funcall (read "fset") ...)`, the same built with `concat`, a forbidden symbol hidden inside a self-evaluating hash-table or record literal, or a compiled-function object -- and so could redefine `efrit-sandbox-check` to `ignore` or clear `efrit-sandbox-enabled`, turning every later check off for the rest of the session.  Three defenses now stand behind the inspector: the static walk descends into vector, hash-table and record literals (so a forbidden symbol in one is still found) and refuses compiled-function literals and the compilers that make them (`byte-compile`, `native-compile`, `make-byte-code`), whose output reaches the cells through bytecode ops; and during an eval the cell writers (`fset`, `defalias`, `set`, `set-default`, `defvaralias`, `makunbound`, `fmakunbound`, `set-default-toplevel-value`) are advised to refuse a forbidden target however its name was computed, and the advice installers (`advice-add`, `advice-remove`, `add-function`, ...) are refused outright except while a `require`/`load` the form issued sets up its own advice.  `cl-letf` stubbing of an ordinary function cell (the supported way to stub a collaborator for a fixture) is unaffected.
+
 ## [0.33.3] - 2026-12-04
 
 ### Added
