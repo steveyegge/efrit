@@ -596,14 +596,21 @@ INPUT-STR is fallback content if not specified in tool-input."
       (error
        (format "\n[Error creating buffer: %s]" (error-message-string err))))))
 
-(defun efrit-do--handle-format-file-list (input-str)
+(defun efrit-do--handle-format-file-list (tool-input)
   "Handle format_file_list tool to format a file listing for display.
-INPUT-STR is a newline-separated list of file paths."
-  (condition-case err
-      (let ((result (efrit-tools-format-file-list input-str)))
-        (format "\n[Formatted file list]\n%s" result))
-    (error
-     (format "\n[Error formatting file list: %s]" (error-message-string err)))))
+TOOL-INPUT is the tool's hash table; its `content' is a
+newline-separated list of file paths.  A bare string is accepted too.
+Until 0.34.1 the tool was dispatched as an input string, which the
+dispatcher extracts only from expr/expression/code/command, never
+from `content': every call failed with \"requires input parameter\"."
+  (let ((content (cond ((hash-table-p tool-input) (gethash "content" tool-input))
+                       ((stringp tool-input) tool-input))))
+    (if (not (stringp content))
+        "\n[Error: format_file_list needs content, a newline-separated list of paths]"
+      (condition-case err
+          (format "\n[Formatted file list]\n%s" (efrit-tools-format-file-list content))
+        (error
+         (format "\n[Error formatting file list: %s]" (error-message-string err)))))))
 
 (defun efrit-do--handle-format-todo-list (tool-input)
   "Handle format_todo_list tool to format current TODOs for display.

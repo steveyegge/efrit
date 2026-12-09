@@ -28,18 +28,22 @@
 ;;
 ;;   lisp-dev     defines, advises, hooks, binds keys, stubs with
 ;;                cl-letf, loads or requires, runs ERT: Lisp development
-;;   composition  a loop or a branch over a file, search, shell or VC
-;;                primitive: what a script over the tools could do
-;;   file-op      a file, search, shell or VC primitive called once:
-;;                what one tool call could do
+;;   composition  a loop over a file, search, shell or VC primitive:
+;;                what a script over the tools could do
+;;   file-op      a file, search, shell or VC primitive without a
+;;                loop (a branch on one result included): what one
+;;                tool call could do
 ;;   buffer-edit  inserts, deletes or saves buffer text
-;;   ui           shows a buffer, moves point, messages: display work
+;;   ui           shows a buffer or a message, asks the user: display work
 ;;   inspect      everything else: reading state (buffers, variables,
 ;;                functions, windows, the environment)
 ;;
 ;; A form longer than `efrit-transcript-result-max-chars' is clipped
 ;; in the transcript; it is classified from the part that is there
-;; and counted as clipped.  The classes are a heuristic over symbol
+;; and counted as clipped.  Transcripts whose project is under the
+;; temporary directory are test drives (`efrit-testdrive' makes its
+;; project there); they are skipped and counted, so the numbers are
+;; the user's own sessions.  The classes are a heuristic over symbol
 ;; names; the examples in the report are there so the reader can
 ;; judge how well it fits their transcripts.
 
@@ -57,7 +61,7 @@
     cl-defun cl-defmacro cl-defmethod cl-defgeneric cl-defstruct cl-letf cl-letf* fset
     advice-add advice-remove add-function remove-function add-hook remove-hook
     define-key global-set-key local-set-key keymap-set keymap-global-set keymap-local-set bind-key
-    load load-file require provide eval-buffer eval-region byte-compile
+    load load-file eval-buffer eval-region byte-compile
     ert ert-deftest ert-run-tests-interactively ert-run-tests-batch should should-not should-error
     use-package setq-default custom-set-variables)
   "Symbols that mark a form as Lisp development.")
@@ -67,10 +71,6 @@
     cl-find-if cl-some cl-every cl-reduce seq-do seq-map seq-filter seq-remove seq-reduce seq-find seq-some
     maphash cl-dolist named-let)
   "Symbols that iterate.")
-
-(defconst efrit-transcript-stats--branch-symbols
-  '(if when unless cond pcase if-let if-let* when-let when-let* and-let* condition-case ignore-errors)
-  "Symbols that branch.")
 
 (defconst efrit-transcript-stats--file-op-symbols
   '(directory-files directory-files-recursively directory-files-and-attributes file-expand-wildcards
@@ -92,9 +92,11 @@
 
 (defconst efrit-transcript-stats--ui-symbols
   '(switch-to-buffer pop-to-buffer display-buffer find-file find-file-other-window
-    goto-char goto-line recenter delete-other-windows split-window select-window
+    delete-other-windows split-window select-window
     message read-string completing-read y-or-n-p)
-  "Symbols that show something or move the user.")
+  "Symbols that show something to the user or ask them.
+Point motion (`goto-char', `save-excursion') is not here: a read that
+walks a buffer is inspection.")
 
 ;;;; Parsing transcripts
 
@@ -128,8 +130,7 @@ the text after the key, with JSON escapes undone where they are whole."
     (cond
      ((funcall has efrit-transcript-stats--lisp-dev-symbols) 'lisp-dev)
      ((and (funcall has efrit-transcript-stats--file-op-symbols)
-           (or (funcall has efrit-transcript-stats--loop-symbols)
-               (funcall has efrit-transcript-stats--branch-symbols)))
+           (funcall has efrit-transcript-stats--loop-symbols))
       'composition)
      ((funcall has efrit-transcript-stats--file-op-symbols) 'file-op)
      ((funcall has efrit-transcript-stats--buffer-edit-symbols) 'buffer-edit)
@@ -138,6 +139,18 @@ the text after the key, with JSON escapes undone where they are whole."
 
 (defconst efrit-transcript-stats-classes '(composition file-op buffer-edit inspect ui lisp-dev)
   "The classes, in report order.")
+
+(defun efrit-transcript-stats--test-drive-p (file)
+  "Non-nil when FILE's session ran in a project under the temporary directory.
+That is where `efrit-testdrive' and `efrit-live' make theirs; the
+header line efrit-transcript writes names the project."
+  (with-temp-buffer
+    (insert-file-contents file nil 0 2000)
+    (goto-char (point-min))
+    (when (re-search-forward "^Started .* in `\\([^`\n]+\\)`\\.$" nil t)
+      (let ((root (file-name-as-directory (expand-file-name (match-string 1))))
+            (tmp (file-name-as-directory (expand-file-name temporary-file-directory))))
+        (string-prefix-p tmp root)))))
 
 (defun efrit-transcript-stats--parse-file (file)
   "FILE's calls as a list of (TURN-INDEX TOOL INPUT-TEXT), in order.
@@ -161,12 +174,14 @@ TURN-INDEX counts the \"You\" headings; calls before the first are turn 0."
 
 (defun efrit-transcript-stats-collect (&optional directory)
   "Statistics over the transcripts in DIRECTORY (default the transcript directory).
-Returns a plist: :files :turns :calls (alist tool -> count), :classes
+Returns a plist: :files :drives (test-drive transcripts skipped) :turns
+:calls (alist tool -> count), :classes
 \(alist class -> count), :clipped, :examples (alist class -> list of
 expression heads), :per-turn (alist calls-in-turn -> number of turns),
 :turns-with-tools."
   (let* ((dir (or directory (efrit-transcript-directory)))
-         (files (and (file-directory-p dir) (directory-files dir t "\\.md\\'")))
+         (all (and (file-directory-p dir) (directory-files dir t "\\.md\\'")))
+         (files (cl-remove-if #'efrit-transcript-stats--test-drive-p all))
          (calls (make-hash-table :test 'equal))
          (classes (make-hash-table :test 'eq))
          (examples (make-hash-table :test 'eq))
@@ -199,7 +214,8 @@ expression heads), :per-turn (alist calls-in-turn -> number of turns),
                  counts)))
     (let ((to-alist (lambda (h key-less) (let (out) (maphash (lambda (k v) (push (cons k v) out)) h)
                                            (sort out key-less)))))
-      (list :files (length files) :turns turns :turns-with-tools turns-with-tools :clipped clipped
+      (list :files (length files) :drives (- (length all) (length files))
+            :turns turns :turns-with-tools turns-with-tools :clipped clipped
             :calls (funcall to-alist calls (lambda (a b) (> (cdr a) (cdr b))))
             :classes (mapcar (lambda (c) (cons c (gethash c classes 0))) efrit-transcript-stats-classes)
             :examples (mapcar (lambda (c) (cons c (reverse (gethash c examples)))) efrit-transcript-stats-classes)
@@ -211,8 +227,10 @@ expression heads), :per-turn (alist calls-in-turn -> number of turns),
          (evals (or (cdr (assoc "eval_sexp" (plist-get stats :calls))) 0))
          (pct (lambda (n d) (if (> d 0) (format "%3d%%" (round (* 100.0 (/ (float n) d)))) "  -%"))))
     (with-temp-buffer
-      (insert (format "efrit transcript stats: %d transcript(s), %d turn(s), %d with tool calls, %d tool call(s)\n\n"
-                      (plist-get stats :files) (plist-get stats :turns) (plist-get stats :turns-with-tools) total))
+      (insert (format "efrit transcript stats: %d transcript(s), %d turn(s), %d with tool calls, %d tool call(s)%s\n\n"
+                      (plist-get stats :files) (plist-get stats :turns) (plist-get stats :turns-with-tools) total
+                      (let ((d (or (plist-get stats :drives) 0)))
+                        (if (> d 0) (format " (%d test-drive transcript(s) skipped)" d) ""))))
       (insert "Tool calls by tool:\n")
       (dolist (c (plist-get stats :calls))
         (insert (format "  %5d %s %s\n" (cdr c) (funcall pct (cdr c) total) (car c))))

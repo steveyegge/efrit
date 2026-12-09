@@ -27,7 +27,7 @@
          (progn
            (dolist (f ,files)
              (with-temp-file (expand-file-name (car f) dir)
-               (insert "# efrit session x\n\nStarted now in `/tmp/p/`.\n")
+               (insert "# efrit session x\n\nStarted now in `/projects/p/`.\n")
                (insert (cdr f))))
            ,@body)
        (delete-directory dir t))))
@@ -37,7 +37,11 @@
   (should (eq 'lisp-dev (efrit-transcript-stats-classify "(cl-letf (((symbol-function 'x) #'ignore)) (x))")))
   (should (eq 'composition (efrit-transcript-stats-classify
                             "(dolist (f (directory-files \"~/p\" t \"\\\\.el$\")) (with-temp-buffer (insert-file-contents f) (when (re-search-forward \"TODO\" nil t) (push f hits))))")))
-  (should (eq 'composition (efrit-transcript-stats-classify "(if (file-exists-p \"x\") (delete-file \"x\") 'none)")))
+  ;; a branch on one result is still one tool call's worth; only a loop composes
+  (should (eq 'file-op (efrit-transcript-stats-classify "(if (file-exists-p \"x\") (delete-file \"x\") 'none)")))
+  ;; requiring a library to look at it is inspection, walking a buffer to read it too
+  (should (eq 'inspect (efrit-transcript-stats-classify "(progn (require 'repeat) (list (bound-and-true-p repeat-mode)))")))
+  (should (eq 'inspect (efrit-transcript-stats-classify "(with-current-buffer \"a\" (save-excursion (goto-char (point-min)) (buffer-substring (point) (line-end-position))))")))
   (should (eq 'file-op (efrit-transcript-stats-classify "(shell-command-to-string \"git status\")")))
   (should (eq 'file-op (efrit-transcript-stats-classify "(directory-files \"~/p\")")))
   (should (eq 'buffer-edit (efrit-transcript-stats-classify "(with-current-buffer \"a.el\" (goto-char (point-min)) (insert \"x\"))")))
@@ -90,6 +94,21 @@ parses, and the classifier still reads the symbols that remain."
     (let ((stats (efrit-transcript-stats-collect dir)))
       (should (= 1 (plist-get stats :clipped)))
       (should (= 1 (cdr (assq 'composition (plist-get stats :classes))))))))
+
+(ert-deftest test-ts-test-drive-transcripts-are-skipped-and-counted ()
+  "A session whose project is under the temporary directory is a test
+drive's, not the user's; it is left out and the summary says so."
+  (test-ts--with-transcripts
+      (list (cons "2026-12-04-real.md" (test-ts--turn "real" (test-ts--tool "read_file" '((path . "a"))))))
+    (with-temp-file (expand-file-name "2026-12-04-drive.md" dir)
+      (insert (format "# efrit session d\n\nStarted now in `%s`.\n"
+                      (file-name-as-directory (expand-file-name "efrit-testdrive-xyz" temporary-file-directory))))
+      (insert (test-ts--turn "drive" (test-ts--tool "eval_sexp" '((expr . "(+ 1 1)"))))))
+    (let ((stats (efrit-transcript-stats-collect dir)))
+      (should (= 1 (plist-get stats :files)))
+      (should (= 1 (plist-get stats :drives)))
+      (should-not (assoc "eval_sexp" (plist-get stats :calls)))
+      (should (string-match-p "1 test-drive transcript(s) skipped" (efrit-transcript-stats-summary stats))))))
 
 (ert-deftest test-ts-empty-directory ()
   (let ((dir (make-temp-file "efrit-ts-" t)))

@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.34.2] - 2026-12-09
+
+### Fixed
+
+- `format_file_list` never worked from the model: it was dispatched as an input string, which the dispatcher extracts only from `expr`/`expression`/`code`/`command`, so its `content` parameter never reached the handler and every call failed with "requires input parameter".  The handler takes the tool input now.
+
+### Changed
+
+- `efrit-transcript-stats`, after a first run over real transcripts: `composition` now needs a loop (a branch on one file check is `file-op`), `ui` means a display function or a question (point motion inside a read is `inspect`), `require` alone no longer makes a form `lisp-dev`, and transcripts whose project is under the temporary directory (test drives) are skipped and counted in the first line, so the numbers are the user's own sessions.
+
 ## [0.34.1] - 2026-12-09
 
 ### Added

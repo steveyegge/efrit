@@ -157,7 +157,7 @@ DO NOT USE for Emacs operations like opening files - use eval_sexp instead."
            (mode string "Optional major mode (e.g. 'markdown-mode', 'org-mode')")))
 
 (efrit-deftool "format_file_list"
-  :class control :handler efrit-do--handle-format-file-list :args :input-str
+  :class control :handler efrit-do--handle-format-file-list :args :tool-input
   :description "Format content as a markdown file list with bullet points."
   :params ((content string "Raw content to format as file list" :required t)))
 

@@ -529,6 +529,23 @@ reached by a reload from an eval was refused, and the block aborted."
     ;; the real thing: sit-for itself completes
     (should (equal "\"done\"" (efrit-tools-eval-sexp "(progn (sit-for 0.01) \"done\")")))))
 
+(ert-deftest test-format-file-list-reaches-the-handler-through-dispatch ()
+  "format_file_list takes its input as `content'.  Dispatched as an input
+string until 0.34.1, which the dispatcher extracts only from
+expr/expression/code/command, every call failed with \"requires input
+parameter\".  The whole path, as the model's call takes it."
+  (require 'efrit-do-dispatch)
+  (let ((input (make-hash-table :test 'equal)))
+    (puthash "content" "lisp/a.el\nlisp/b.el" input)
+    (let ((out (efrit-do--dispatch-tool "format_file_list" input nil)))
+      (should (string-match-p "Formatted file list" out))
+      (should (string-match-p "lisp/a.el" out))
+      (should (string-match-p "lisp/b.el" out))
+      (should-not (string-match-p "requires input parameter" out))))
+  ;; a bare string still works; a missing content is a plain error text
+  (should (string-match-p "x.el" (efrit-do--handle-format-file-list "x.el")))
+  (should (string-match-p "needs content" (efrit-do--handle-format-file-list (make-hash-table :test 'equal)))))
+
 (provide 'test-do-handlers)
 
 ;;; test-do-handlers.el ends here
