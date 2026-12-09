@@ -9,7 +9,7 @@
 ;; URL: https://github.com/stevey/efrit
 
 ;;; Commentary:
-;; This file contains the tool dispatch table and execution runtime for efrit-do.
+;; This file contains the tool execution runtime for efrit-do.
 ;; Extracted from efrit-do.el to allow other modules (the loop engine,
 ;; efrit-executor.el) to access tool execution without depending on efrit-do.el.
 
@@ -24,61 +24,12 @@
 (require 'efrit-sandbox)
 (require 'efrit-result-struct)
 (require 'efrit-tool-registry)
+(require 'efrit-do-schema)
 
 (defvar efrit-repl-loop--tool-session)
 (declare-function efrit-repl-session-id "efrit-repl-session")
 (declare-function efrit-session-active "efrit-session")
 (declare-function efrit-session-id "efrit-session")
-
-;; Forward declarations for handler functions (defined in efrit-do-handlers.el)
-(declare-function efrit-do--handle-eval-sexp "efrit-do-handlers")
-(declare-function efrit-do--handle-shell-exec "efrit-do-handlers")
-(declare-function efrit-do--handle-todo-write "efrit-do-handlers")
-(declare-function efrit-do--handle-buffer-create "efrit-do-handlers")
-(declare-function efrit-do--handle-format-file-list "efrit-do-handlers")
-(declare-function efrit-do--handle-format-todo-list "efrit-do-handlers")
-(declare-function efrit-do--handle-display-in-buffer "efrit-do-handlers")
-(declare-function efrit-do--handle-session-complete "efrit-do-handlers")
-(declare-function efrit-do--handle-glob-files "efrit-do-handlers")
-(declare-function efrit-do--handle-request-user-input "efrit-do-handlers")
-(declare-function efrit-do--handle-confirm-action "efrit-do-handlers")
-(declare-function efrit-do--handle-checkpoint "efrit-do-handlers")
-(declare-function efrit-do--handle-restore-checkpoint "efrit-do-handlers")
-(declare-function efrit-do--handle-list-checkpoints "efrit-do-handlers")
-(declare-function efrit-do--handle-delete-checkpoint "efrit-do-handlers")
-(declare-function efrit-do--handle-show-diff-preview "efrit-do-handlers")
-(declare-function efrit-do--handle-web-search "efrit-do-handlers")
-(declare-function efrit-do--handle-fetch-url "efrit-do-handlers")
-(declare-function efrit-do--handle-project-files "efrit-do-handlers")
-(declare-function efrit-do--handle-search-content "efrit-do-handlers")
-(declare-function efrit-do--handle-read-file "efrit-do-handlers")
-(declare-function efrit-do--handle-undo-edit "efrit-do-handlers")
-(declare-function efrit-do--handle-edit-file "efrit-do-handlers")
-(declare-function efrit-do--handle-create-file "efrit-do-handlers")
-(declare-function efrit-do--handle-file-info "efrit-do-handlers")
-(declare-function efrit-do--handle-vcs-status "efrit-do-handlers")
-(declare-function efrit-do--handle-vcs-diff "efrit-do-handlers")
-(declare-function efrit-do--handle-vcs-log "efrit-do-handlers")
-(declare-function efrit-do--handle-vcs-blame "efrit-do-handlers")
-(declare-function efrit-do--handle-elisp-docs "efrit-do-handlers")
-(declare-function efrit-do--handle-emacs-apropos "efrit-do-handlers")
-(declare-function efrit-do--handle-set-project-root "efrit-do-handlers")
-(declare-function efrit-do--handle-get-diagnostics "efrit-do-handlers")
-(declare-function efrit-do--handle-read-image "efrit-do-handlers")
-(declare-function efrit-do--handle-format-file "efrit-do-handlers")
-(declare-function efrit-do--handle-beads-ready "efrit-do-handlers")
-(declare-function efrit-do--handle-beads-create "efrit-do-handlers")
-(declare-function efrit-do--handle-beads-update "efrit-do-handlers")
-(declare-function efrit-do--handle-beads-close "efrit-do-handlers")
-(declare-function efrit-do--handle-beads-list "efrit-do-handlers")
-(declare-function efrit-do--handle-beads-show "efrit-do-handlers")
-(declare-function efrit-do--handle-display-hint "efrit-do-handlers")
-;; Alias handlers for chat-mode tool names
-(declare-function efrit-do--handle-create-buffer-alias "efrit-do-handlers")
-(declare-function efrit-do--handle-edit-buffer-alias "efrit-do-handlers")
-(declare-function efrit-do--handle-read-buffer-alias "efrit-do-handlers")
-(declare-function efrit-do--handle-buffer-info-alias "efrit-do-handlers")
-(declare-function efrit-do--handle-get-context-alias "efrit-do-handlers")
 
 ;; Forward declarations for session tracking
 (declare-function efrit-session-active "efrit-session")
@@ -88,98 +39,15 @@
 ;; External variables
 (defvar efrit-do-show-tool-execution)
 
-;;; Tool Dispatch Table
-;; Maps tool names to (HANDLER-FN . ARG-TYPE) where ARG-TYPE is:
+;;; Tool dispatch
+;;
+;; The handler of each built-in tool and the shape it takes its input
+;; in come from the tool's definition (`efrit-deftool' in
+;; efrit-do-schema.el, the catalog).  ARGS is one of:
 ;;   :input-str - handler takes extracted input string
 ;;   :tool-input - handler takes raw tool-input hash table
 ;;   :both - handler takes (tool-input, input-str)
 ;;   :none - handler takes no arguments
-(defconst efrit-do--tool-dispatch-table
-  '(;; Core execution tools
-    ("eval_sexp"          . (efrit-do--handle-eval-sexp . :input-str))
-    ("shell_exec"         . (efrit-do--handle-shell-exec . :input-str))
-    ("run_program"        . (efrit-do--handle-run-program . :tool-input))
-    ;; TODO management tool
-    ("todo_write" . (efrit-do--handle-todo-write . :tool-input))
-    ;; Buffer and display tools
-    ("buffer_create"      . (efrit-do--handle-buffer-create . :both))
-    ("format_file_list"   . (efrit-do--handle-format-file-list . :input-str))
-    ("format_todo_list"   . (efrit-do--handle-format-todo-list . :tool-input))
-    ("display_in_buffer"  . (efrit-do--handle-display-in-buffer . :both))
-    ;; Session tools
-    ("session_complete"   . (efrit-do--handle-session-complete . :tool-input))
-    ("glob_files"         . (efrit-do--handle-glob-files . :tool-input))
-    ("request_user_input" . (efrit-do--handle-request-user-input . :tool-input))
-    ("confirm_action"     . (efrit-do--handle-confirm-action . :tool-input))
-    ;; Checkpoint tools (Phase 3)
-    ("checkpoint"         . (efrit-do--handle-checkpoint . :tool-input))
-    ("restore_checkpoint" . (efrit-do--handle-restore-checkpoint . :tool-input))
-    ("list_checkpoints"   . (efrit-do--handle-list-checkpoints . :none))
-    ("delete_checkpoint"  . (efrit-do--handle-delete-checkpoint . :tool-input))
-    ("show_diff_preview"  . (efrit-do--handle-show-diff-preview . :tool-input))
-    ;; External knowledge tools (Phase 4)
-    ("web_search"         . (efrit-do--handle-web-search . :tool-input))
-    ("fetch_url"          . (efrit-do--handle-fetch-url . :tool-input))
-    ;; Codebase exploration tools (Phase 1/2)
-    ("project_files"      . (efrit-do--handle-project-files . :tool-input))
-    ("search_content"     . (efrit-do--handle-search-content . :tool-input))
-    ("read_file"          . (efrit-do--handle-read-file . :tool-input))
-    ("undo_edit"          . (efrit-do--handle-undo-edit . :tool-input))
-    ("edit_file"          . (efrit-do--handle-edit-file . :tool-input))
-    ("create_file"        . (efrit-do--handle-create-file . :tool-input))
-    ("editor_state"       . (efrit-do--handle-editor-state . :tool-input))
-    ("file_info"          . (efrit-do--handle-file-info . :tool-input))
-    ("vcs_status"         . (efrit-do--handle-vcs-status . :tool-input))
-    ("vcs_diff"           . (efrit-do--handle-vcs-diff . :tool-input))
-    ("vcs_log"            . (efrit-do--handle-vcs-log . :tool-input))
-    ("vcs_blame"          . (efrit-do--handle-vcs-blame . :tool-input))
-    ("elisp_docs"         . (efrit-do--handle-elisp-docs . :tool-input))
-    ("emacs_apropos"      . (efrit-do--handle-emacs-apropos . :tool-input))
-    ("set_project_root"   . (efrit-do--handle-set-project-root . :tool-input))
-    ("get_diagnostics"    . (efrit-do--handle-get-diagnostics . :tool-input))
-    ("xref_references"    . (efrit-do--handle-xref-references . :tool-input))
-    ("xref_apropos"       . (efrit-do--handle-xref-apropos . :tool-input))
-    ("imenu_symbols"      . (efrit-do--handle-imenu-symbols . :tool-input))
-    ("project_outline"    . (efrit-do--handle-project-outline . :tool-input))
-    ("symbol_info"        . (efrit-do--handle-symbol-info . :tool-input))
-    ("library_contract"   . (efrit-do--handle-library-contract . :tool-input))
-    ("library_profile"    . (efrit-do--handle-library-profile . :tool-input))
-    ("info_lookup"        . (efrit-do--handle-info-lookup . :tool-input))
-    ("live_state"         . (efrit-do--handle-live-state . :tool-input))
-    ("mode_line_report"   . (efrit-do--handle-mode-line-report . :tool-input))
-    ("buffer_scan"        . (efrit-do--handle-buffer-scan . :tool-input))
-    ("buffer_list"        . (efrit-do--handle-buffer-list . :tool-input))
-    ("load_project_file"  . (efrit-do--handle-load-project-file . :tool-input))
-    ("run_ert"            . (efrit-do--handle-run-ert . :tool-input))
-    ("reproduce_command"  . (efrit-do--handle-reproduce-command . :tool-input))
-    ("probe_command"      . (efrit-do--handle-probe-command . :tool-input))
-    ("define_tool"        . (efrit-tool-defs-handle-define . :tool-input))
-    ("undefine_tool"      . (efrit-tool-defs-handle-undefine . :tool-input))
-    ("list_tools"         . (efrit-tool-defs-handle-list . :tool-input))
-    ("treesit_info"       . (efrit-do--handle-treesit-info . :tool-input))
-    ("surrounding_context" . (efrit-do--handle-surrounding-context . :tool-input))
-    ("show_location"      . (efrit-do--handle-show-location . :tool-input))
-    ("show_ui_element"    . (efrit-do--handle-show-ui-element . :tool-input))
-    ("get_last_error"     . (efrit-do--handle-get-last-error . :tool-input))
-    ("read_image"         . (efrit-do--handle-read-image . :tool-input))
-    ("format_file"        . (efrit-do--handle-format-file . :tool-input))
-    ;; Issue tracking tools (beads)
-    ("beads_ready"        . (efrit-do--handle-beads-ready . :tool-input))
-    ("beads_create"       . (efrit-do--handle-beads-create . :tool-input))
-    ("beads_update"       . (efrit-do--handle-beads-update . :tool-input))
-    ("beads_close"        . (efrit-do--handle-beads-close . :tool-input))
-    ("beads_list"         . (efrit-do--handle-beads-list . :tool-input))
-    ("beads_show"         . (efrit-do--handle-beads-show . :tool-input))
-    ;; Display hint tool (agent buffer visualization control)
-    ("display_hint"       . (efrit-do--handle-display-hint . :tool-input))
-    ;; Aliases for chat-mode tool names (maps to same handlers)
-    ;; Canonical naming: verb_noun (buffer_create), aliases: noun_verb (create_buffer)
-    ("create_buffer"      . (efrit-do--handle-create-buffer-alias . :tool-input))
-    ("edit_buffer"        . (efrit-do--handle-edit-buffer-alias . :tool-input))
-    ("read_buffer"        . (efrit-do--handle-read-buffer-alias . :tool-input))
-    ("buffer_info"        . (efrit-do--handle-buffer-info-alias . :tool-input))
-    ("get_context"        . (efrit-do--handle-get-context-alias . :tool-input)))
-  "Dispatch table mapping tool names to handlers and argument types.")
 
 (defun efrit-do--sanitize-elisp-string (str)
   "Sanitize potentially over-escaped elisp string from JSON.
@@ -198,11 +66,10 @@ This handles cases where JSON escaping has been applied multiple times."
 (defun efrit-do--dispatch-tool (tool-name tool-input input-str)
   "Dispatch TOOL-NAME to its handler with appropriate arguments.
 TOOL-INPUT is the raw hash table, INPUT-STR is the extracted string.
-Uses `efrit-do--tool-dispatch-table' for lookup."
-  (if-let* ((entry (assoc tool-name efrit-do--tool-dispatch-table))
-            (handler-info (cdr entry))
-            (handler (car handler-info))
-            (arg-type (cdr handler-info)))
+The handler and its argument shape come from the tool's `efrit-deftool'."
+  (if-let* ((spec (efrit-tool-spec-get tool-name))
+            (handler (efrit-tool-spec-handler spec))
+            (arg-type (efrit-tool-spec-args spec)))
       (pcase arg-type
         (:input-str
          (if input-str

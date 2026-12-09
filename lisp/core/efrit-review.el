@@ -36,7 +36,7 @@
 ;; not something this file can manufacture.
 ;;
 ;; Only tool calls in the classes `efrit-review-classes' (default:
-;; write and exec, per `efrit-permission-tool-classes') are reviewed.
+;; write and exec, per each tool's `efrit-deftool' class) are reviewed.
 ;; A turn with none of them is not reviewed.  Reads and efrit's own
 ;; control tools never are.
 
@@ -80,7 +80,8 @@ opinion; the same model still catches slips and misread intent."
 
 (defcustom efrit-review-classes '(write exec net)
   "Permission classes of tool calls that are reviewed.
-Drawn from `efrit-permission-tool-classes'.  Tools of other classes
+Each tool's class is its `efrit-deftool' class, or the user's
+`efrit-permission-tool-classes' override.  Tools of other classes
 \(reads, efrit's control tools) run without review; the transcript
 says so for each turn, so silence never means \"forgot\"."
   :type '(set (const write) (const exec) (const net) (const read))

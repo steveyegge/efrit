@@ -9,21 +9,19 @@
 
 ;;; Commentary:
 
-;; efrit's built-in tools live in three tables: the schema sent to the
-;; model (`efrit-do--tools-schema'), the dispatch table that maps a
-;; tool name to its handler (`efrit-do--tool-dispatch-table'), and the
-;; permission class of each tool (`efrit-permission-tool-classes').
-;; All three are constants, so a package outside efrit had no way to
-;; offer the model a tool of its own without patching efrit.
+;; efrit's built-in tools are `efrit-deftool' definitions
+;; (efrit-tool-spec.el; the catalog is efrit-do-schema.el), compiled
+;; into efrit.  A package outside efrit needs a way to offer the model
+;; a tool of its own without patching that catalog.
 ;;
 ;; This module is that way.  `efrit-register-tool' takes one
 ;; description of a tool -- its name, what the model should know
 ;; about it, its input schema, the function that runs it, and its
-;; permission class -- and the three tables consult the registry:
-;; the schema getter appends registered tools, the dispatcher falls
-;; back to the registry for names it does not know, and the class
-;; lookup does the same.  Registration is idempotent and can be
-;; undone.
+;; permission class -- and the three consumers consult the registry
+;; after the catalog: the schema getter appends registered tools, the
+;; dispatcher falls back to the registry for names it does not know,
+;; and the class lookup does the same.  Registration is idempotent
+;; and can be undone.
 ;;
 ;; A registered tool's function receives the tool input as an alist
 ;; with string keys (the JSON object the model sent, converted from
@@ -116,14 +114,16 @@ first in dispatch and the registration would never be reached."
   "The `efrit-registered-tool' called NAME, or nil."
   (cdr (assoc name efrit-tool-registry)))
 
+(declare-function efrit-tool-spec-get "efrit-tool-spec" (name))
+
 (defun efrit-tool-registry--builtin-p (name)
-  "Non-nil if NAME is one of efrit's own tools."
-  (and (boundp 'efrit-do--tool-dispatch-table)
-       (assoc name (symbol-value 'efrit-do--tool-dispatch-table))
+  "Non-nil if NAME is one of efrit's own tools (an `efrit-deftool')."
+  (and (fboundp 'efrit-tool-spec-get)
+       (efrit-tool-spec-get name)
        t))
 
 (defun efrit-tool-registry-schema ()
-  "The registered tools as schema entries, in the shape of `efrit-do--tools-schema'.
+  "The registered tools as schema entries, in the shape of `efrit-tool-specs-schema'.
 A list, for appending to that vector."
   (mapcar (lambda (entry)
             (let ((tool (cdr entry)))

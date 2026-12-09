@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.34.0] - 2026-12-09
+
+### Changed
+
+- **One definition per tool** (`efrit-tool-spec.el`).  A built-in tool was three entries in three hand-kept tables: the JSON schema the model reads (`efrit-do--tools-schema`, alists in the API's shape), the dispatch alist naming its handler and argument shape, and its permission class (the default of `efrit-permission-tool-classes`).  Nothing checked that they agreed.  Each tool is now one `efrit-deftool` in the catalog `efrit-do-schema.el`: description, parameters as Lisp data -- `(NAME TYPE [DESCRIPTION] [:required t])` with types `string`, `integer`, `number`, `boolean`, `object`, `(enum ...)`, `(array TYPE)`, `(object PARAM...)` -- handler, argument shape and class.  The schema vector (`efrit-tool-specs-schema`), the dispatcher's lookup (`efrit-tool-spec-get`) and the class lookup (`efrit-tool-spec-class-of`) are derived from it; a definition that does not fit the form is refused at load time with the reason.  The 73 definitions (68 offered to the model, 5 hidden chat-mode aliases) were converted mechanically from the old tables and checked equal to them: every handler and class identical, every schema identical apart from three `required` keys the hand-written alists carried inconsistently (`list_tools` had `required: []` with no parameters; `beads_ready` and `beads_list` had parameters and no `required`), which now follow one rule.  Definition order is schema order and therefore part of the request prefix the API caches: new tools go at the end of their group.
+- `efrit-permission-tool-classes` is now the user's override alist (default nil); a tool's class comes from its definition, then from `efrit-register-tool` for registered tools, then `read`.  `efrit-reload` reports the new default once.
+- `eval_sexp` refuses forms that name the catalog or the registry (`efrit-deftool`, `efrit-tool-spec-*`, `efrit-register-tool`, `efrit-tool-registry-*`): a form could otherwise reclass `edit_file` as a read for the reviewer, or register a tool around the `define_tool` prompt.
+
 ## [0.33.4] - 2026-12-09
 
 ### Fixed

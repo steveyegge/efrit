@@ -76,6 +76,10 @@
     efrit-permission-policy efrit-permission-responder-function
     efrit-permission-reset efrit-permission--session-grants
     efrit-permission-tool-classes efrit-project-sandbox efrit-project-root
+    ;; the tool catalog and registry: a form could reclass `edit_file'
+    ;; as a read for the reviewer, or register a tool around the
+    ;; define_tool prompt
+    efrit-deftool efrit-register-tool efrit-unregister-tool efrit-unregister-package-tools
     ;; mechanisms that could disable the checks
     file-name-handler-alist inhibit-file-name-handlers inhibit-file-name-operation
     advice-add advice-remove advice--add-function add-function remove-function
@@ -96,7 +100,7 @@
 
 (defconst efrit-sandbox-eval--forbidden-prefixes
   '("efrit-sandbox" "efrit-permission" "efrit-review" "efrit-limits" "efrit-settings"
-    "efrit-package-review" "efrit-testdrive")
+    "efrit-package-review" "efrit-testdrive" "efrit-tool-spec" "efrit-tool-registry")
   "Symbol-name prefixes refused wherever they appear.
 efrit-review, efrit-limits and efrit-settings are included so the model
 cannot switch off its own reviewer, raise its own iteration cap, or

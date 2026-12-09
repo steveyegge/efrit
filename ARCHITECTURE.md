@@ -49,15 +49,44 @@ session_history  - Log all tool calls and results
 dynamic_schemas  - Provide different tool sets per phase
 ```
 
+### Built-in tools (efrit-tool-spec.el, efrit-do-schema.el)
+
+Each built-in tool is one `efrit-deftool` in the catalog,
+`lisp/core/efrit-do-schema.el`.  The definition carries the
+description the model reads, the parameters as Lisp data, the handler
+and the shape it takes its input in, and the permission class:
+
+```elisp
+(efrit-deftool "read_file"
+  :class read :handler efrit-do--handle-read-file :args :tool-input
+  :description "Read a file ..."
+  :params ((path string "One file to read (or use paths)")
+           (paths (array string) "Several files, whole, in one result")
+           (start_line number "Start line (1-indexed, optional)")))
+```
+
+A parameter is `(NAME TYPE [DESCRIPTION] [:required t])`; a type is
+`string`, `integer`, `number`, `boolean`, `object` (free-form),
+`(enum "a" ...)`, `(array TYPE)` or `(object PARAM...)`.  From the
+definitions come the schema vector the request carries
+(`efrit-tool-specs-schema`), the dispatcher's handler lookup
+(`efrit-tool-spec-get`) and the permission class
+(`efrit-tool-spec-class-of`; `efrit-permission-tool-classes` holds the
+user's overrides).  A definition that does not fit the form is refused
+at load time.  Definition order is schema order, which the API caches
+a request prefix by: add tools at the end of their group.  `:hidden t`
+keeps a name dispatchable (the chat-mode aliases) without offering it
+to the model.
+
 ### Tools from other packages (efrit-tool-registry.el)
 
 A package outside efrit can offer the model tools of its own without
-patching efrit's tables:
+patching the catalog:
 
 ```elisp
 (efrit-register-tool "gmail_search"
   :description "Search the user's Gmail..."   ; what the model reads
-  :input-schema '(("type" . "object") ...)    ; same shape as efrit-do--tools-schema
+  :input-schema '(("type" . "object") ...)    ; JSON Schema as an alist
   :function #'my-package--search              ; (lambda (input-alist)) -> string
   :class 'read                                ; read / write / exec / net / control
   :package 'my-package)

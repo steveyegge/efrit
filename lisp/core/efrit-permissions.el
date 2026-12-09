@@ -18,8 +18,9 @@
 ;;
 ;; - Each tool has a class: `read' (never asks), `write' (changes
 ;;   files or buffers), `exec' (runs arbitrary code or commands),
-;;   `control' (session/UI plumbing, never asks).  See
-;;   `efrit-permission-tool-classes'.
+;;   `control' (session/UI plumbing, never asks).  A built-in tool
+;;   declares it in its `efrit-deftool'; `efrit-permission-tool-classes'
+;;   lets the user override one.
 ;;
 ;; - `efrit-permission-policy' says which classes need consent.  The
 ;;   default asks for `write' and `exec'.
@@ -55,6 +56,7 @@
 (require 'efrit-events)
 (require 'efrit-ui-helpers)
 (require 'efrit-sandbox)   ; efrit-sandbox-enabled decides whether this layer runs
+(require 'efrit-do-schema)   ; the catalog: a tool's class is in its efrit-deftool
 (require 'efrit-tool-registry)
 
 (declare-function efrit-tool-audit "efrit-tool-utils")
@@ -68,33 +70,15 @@
 
 ;;; Tool classification
 
-(defcustom efrit-permission-tool-classes
-  '(;; exec: arbitrary code or commands
-    ("eval_sexp" . exec) ("shell_exec" . exec) ("run_program" . exec)
-    ("load_project_file" . exec) ("run_ert" . exec) ("reproduce_command" . exec)
-    ("probe_command" . exec)
-    ("define_tool" . write) ("undefine_tool" . write)
-    ;; write: files and buffers
-    ("edit_file" . write) ("create_file" . write) ("format_file" . write)
-    ("undo_edit" . write) ("restore_checkpoint" . write)
-    ("delete_checkpoint" . write) ("checkpoint" . write)
-    ("buffer_create" . write) ("edit_buffer" . write) ("create_buffer" . write)
-    ("beads_create" . write) ("beads_update" . write) ("beads_close" . write)
-    ("set_project_root" . write)
-    ;; net: data leaves the machine (the sandbox's `net' grant gates
-    ;; these; the class is for review and policy)
-    ("fetch_url" . net) ("web_search" . net)
-    ;; control: efrit plumbing, never gated
-    ("session_complete" . control) ("todo_write" . control)
-    ("request_user_input" . control) ("confirm_action" . control)
-    ("display_hint" . control) ("show_diff_preview" . control)
-    ("display_in_buffer" . control) ("format_file_list" . control)
-    ("format_todo_list" . control))
-  "Alist mapping tool names to permission classes.
-Classes are `read', `write', `exec', `net', `control'.  Tools not
-listed are treated as `read'.  Network tools have their own consent
-through the sandbox's `net' grant; the class exists so review and
-policy can treat them as more than a read."
+(defcustom efrit-permission-tool-classes nil
+  "Alist of (TOOL-NAME . CLASS) overriding a tool's own permission class.
+Each built-in tool declares its class in its `efrit-deftool'
+\(efrit-do-schema.el): `read', `write', `exec', `net' or `control'.
+A registered tool carries its own (`efrit-register-tool').  An entry
+here wins over both, for a user who wants, say, `fetch_url' reviewed
+as an exec.  A tool found nowhere is a `read'.  Network tools have
+their own consent through the sandbox's `net' grant; the class exists
+so review and policy can treat them as more than a read."
   :type '(alist :key-type string
                 :value-type (choice (const read) (const write)
                                     (const exec) (const net) (const control)))
@@ -176,10 +160,11 @@ Examples:
 
 (defun efrit-permission-tool-class (tool)
   "Return the permission class symbol for TOOL.
-A tool registered by another package (`efrit-register-tool') carries
-its class with it; efrit's own come from `efrit-permission-tool-classes';
-anything else is a `read'."
+The user's `efrit-permission-tool-classes' wins; then the tool's own
+`efrit-deftool' class; then the class a registering package gave it
+\(`efrit-register-tool'); anything else is a `read'."
   (or (cdr (assoc tool efrit-permission-tool-classes))
+      (efrit-tool-spec-class-of tool)
       (efrit-tool-registry-class tool)
       'read))
 

@@ -34,8 +34,7 @@
 (require 'efrit-chat-response)
 (declare-function efrit-do--command-system-prompt "efrit-do")
 (declare-function efrit-do--execute-tool "efrit-do-dispatch")
-(declare-function efrit-do--get-current-tools-schema "efrit-do")
-(defvar efrit-do--tools-schema)
+(declare-function efrit-do--get-current-tools-schema "efrit-do-schema")
 (defvar efrit-default-model)
 
 ;;; Customization
@@ -577,9 +576,7 @@ Claude remembers previous tool calls and their results."
 (defun efrit-executor--get-tools-schema ()
   "Get tools schema from efrit-do."
   (require 'efrit-do)
-  (if (fboundp 'efrit-do--get-current-tools-schema)
-      (efrit-do--get-current-tools-schema)
-    efrit-do--tools-schema))
+  (efrit-do--get-current-tools-schema))
 
 (defun efrit-executor--build-system-prompt (&optional session-id work-log extra-context)
   "Build system prompt for command execution.

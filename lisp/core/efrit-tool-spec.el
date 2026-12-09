@@ -10,9 +10,9 @@
 ;;; Commentary:
 
 ;; Until 0.33 a built-in tool was three entries in three tables kept
-;; by hand: its JSON schema for the model (`efrit-do--tools-schema'),
-;; its handler and argument shape (`efrit-do--tool-dispatch-table')
-;; and its permission class (`efrit-permission-tool-classes').  Nothing
+;; by hand: its JSON schema for the model, its handler and argument
+;; shape (a dispatch alist) and its permission class (the default of
+;; `efrit-permission-tool-classes', now the user's overrides).  Nothing
 ;; checked that the three agreed, and the schema was written as the
 ;; alists the API wants, which no other consumer can read.
 ;;
@@ -23,9 +23,10 @@
 ;; derived; `efrit-do-schema.el' is the catalog of definitions.
 ;;
 ;; A parameter is (NAME TYPE [DESCRIPTION] [:required t]).  A TYPE is
-;; one of the symbols `string', `integer', `number', `boolean', or one
-;; of the forms (enum "a" "b" ...) -- a string with those values --
-;; (array TYPE) and (object PARAM...).  That is the whole language:
+;; one of the symbols `string', `integer', `number', `boolean',
+;; `object' (free-form), or one of the forms (enum "a" "b" ...) -- a
+;; string with those values -- (array TYPE) and (object PARAM...)
+;; with declared members.  That is the whole language:
 ;; every tool efrit ships fits it, and a definition that does not is
 ;; refused at load time with the reason, not silently sent to the
 ;; model as a schema it will misread.
@@ -56,8 +57,10 @@
 (defconst efrit-tool-spec-args-shapes '(:input-str :tool-input :both :none)
   "How a handler receives the tool input (see `efrit-do--dispatch-tool').")
 
-(defconst efrit-tool-spec-scalar-types '(string integer number boolean)
-  "Parameter types that map one to one onto a JSON Schema type.")
+(defconst efrit-tool-spec-scalar-types '(string integer number boolean object)
+  "Parameter types that map one to one onto a JSON Schema type.
+A bare `object' is a free-form JSON object (no declared members);
+\(object PARAM...) declares them.")
 
 (defvar efrit-tool-specs nil
   "The built-in tools, as `efrit-tool-spec' structs, in definition order.
@@ -70,12 +73,17 @@ place (`efrit-tool-spec-define').")
 
 ;;;; Validation
 
-(defun efrit-tool-spec--check-name (name what)
-  "Signal unless NAME is a lowercase identifier; WHAT names the context."
+(defun efrit-tool-spec--check-name (name what &optional any-case)
+  "Signal unless NAME is an identifier; WHAT names the context.
+A tool name is lowercase, as `efrit-register-tool' requires.  With
+ANY-CASE a parameter name may carry capitals: the wire already has
+`activeForm', and the model types what the schema says."
   (unless (and (stringp name)
                (let ((case-fold-search nil))
-                 (string-match-p "\\`[a-z][a-z0-9_]*\\'" name)))
-    (error "efrit-deftool: %s must be a lowercase identifier, got %S" what name)))
+                 (string-match-p (if any-case "\\`[A-Za-z_][A-Za-z0-9_]*\\'" "\\`[a-z][a-z0-9_]*\\'")
+                                 name)))
+    (error "efrit-deftool: %s must be a%s identifier, got %S"
+           what (if any-case "n" " lowercase") name)))
 
 (defun efrit-tool-spec--check-type (type where)
   "Signal unless TYPE is a type form; WHERE names the parameter for the message."
@@ -97,7 +105,7 @@ place (`efrit-tool-spec-define').")
         (error "efrit-deftool: %s: a parameter is a list (NAME TYPE ...), got %S" where p))
       (pcase-let ((`(,name ,type . ,rest) p))
         (let ((name (if (symbolp name) (symbol-name name) name)))
-          (efrit-tool-spec--check-name name (format "%s: parameter name" where))
+          (efrit-tool-spec--check-name name (format "%s: parameter name" where) t)
           (when (member name seen)
             (error "efrit-deftool: %s: parameter %s defined twice" where name))
           (push name seen)
@@ -148,13 +156,17 @@ the earlier spec in place, so the schema order is stable across an
   "Define built-in tool NAME (a string) for the model, the dispatcher and the permission check.
 PROPS:
   :description STRING   what the model reads; the schema description
-  :params (PARAM...)    each (NAME TYPE [DESCRIPTION] [:required t]), see the Commentary
+  :params (PARAM...)    each (NAME TYPE [DESCRIPTION] [:required t]); TYPE is string,
+                        integer, number, boolean, object, (enum \"a\" ...), (array TYPE)
+                        or (object PARAM...)
   :class SYMBOL         read (default), write, exec, net or control
   :handler SYMBOL       the function that runs the tool
   :args KEYWORD         :input-str, :tool-input (default), :both or :none
-  :hidden BOOLEAN       dispatchable but not sent to the model (aliases, plumbing)"
+  :hidden BOOLEAN       dispatchable but not sent to the model (aliases, plumbing)
+Every option is data, not evaluated: a handler is written as a bare
+symbol and parameters as literal lists."
   (declare (indent 1))
-  `(efrit-tool-spec-define ,name ,@props))
+  `(apply #'efrit-tool-spec-define ,name ',props))
 
 (defun efrit-tool-spec-get (name)
   "The `efrit-tool-spec' called NAME, hidden ones included, or nil."
@@ -166,7 +178,7 @@ PROPS:
            when (or hidden (not (efrit-tool-spec-hidden spec)))
            collect (efrit-tool-spec-name spec)))
 
-(defun efrit-tool-spec-class (name)
+(defun efrit-tool-spec-class-of (name)
   "Permission class of built-in tool NAME, or nil when NAME is not one."
   (when-let* ((spec (efrit-tool-spec-get name)))
     (efrit-tool-spec-class spec)))
