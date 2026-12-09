@@ -65,6 +65,89 @@ the handler is wired."
     (puthash "names" (vector "test-introspect--option") input)
     (should (string-match-p "\"value\":\"42\"" (efrit-do--handle-live-state input)))))
 
+(ert-deftest test-introspect-live-state-feature-and-library ()
+  "live_state says whether a name is a loaded feature and names its library file
+on load-path, so (featurep 'x) and (locate-library \"x\") need no eval."
+  (let* ((r (efrit-tool-live-state '((names . ["subr-x" "test-introspect--option" "no-such-feature-zz"]))))
+         (names (append (alist-get 'names (alist-get 'result r)) nil)))
+    (should (eq t (alist-get 'feature (nth 0 names))))
+    (should (string-match-p "subr-x" (alist-get 'library (nth 0 names))))
+    (should (eq :json-false (alist-get 'feature (nth 1 names))))
+    (should (null (alist-get 'library (nth 2 names))))))
+
+(defvar test-introspect--map
+  (let ((m (make-sparse-keymap)))
+    (define-key m (kbd "C-c t") #'test-introspect--cmd)
+    (define-key m (kbd "C-c p") (make-sparse-keymap))
+    m)
+  "A keymap for the key_bindings tests.")
+(defun test-introspect--cmd () "A command for the tests." (interactive) 'ran)
+(defvar test-introspect--repeat-map
+  (let ((m (make-sparse-keymap))) (define-key m "t" #'test-introspect--cmd) m)
+  "A repeat map for the tests.")
+(put 'test-introspect--cmd 'repeat-map 'test-introspect--repeat-map)
+
+(ert-deftest test-introspect-key-bindings-key-command-keymap ()
+  "key_bindings answers a key (binding and which map), a command (keys and
+repeat-map with its bindings) and a keymap variable (its bindings),
+without evaluating anything; the handler is wired; nonsense is refused."
+  (with-temp-buffer
+    (use-local-map test-introspect--map)
+    ;; a key: bound in the local map
+    (let* ((r (efrit-tool-key-bindings `((key . "C-c t") (buffer . ,(buffer-name)))))
+           (res (alist-get 'result r)))
+      (should (eq t (alist-get 'success r)))
+      (should (equal "test-introspect--cmd" (alist-get 'binding res)))
+      (should (string-match-p "local map" (alist-get 'bound_in res))))
+    ;; a prefix key: its map is listed, not descended
+    (let ((res (alist-get 'result (efrit-tool-key-bindings `((key . "C-c p") (buffer . ,(buffer-name)))))))
+      (should (equal "prefix keymap" (alist-get 'binding res)))
+      (should (alist-get 'prefix res)))
+    ;; an unbound key
+    (let ((res (alist-get 'result (efrit-tool-key-bindings `((key . "C-c C-c C-c C-c") (buffer . ,(buffer-name)))))))
+      (should (equal "unbound" (alist-get 'binding res)))
+      (should (equal "none" (alist-get 'bound_in res))))
+    ;; a command: where it is bound, its repeat map and that map's bindings
+    (let ((res (alist-get 'result (efrit-tool-key-bindings `((command . "test-introspect--cmd") (buffer . ,(buffer-name)))))))
+      (should (eq t (alist-get 'defined res)))
+      (should (member "C-c t" (append (alist-get 'keys res) nil)))
+      (should (equal "test-introspect--repeat-map" (alist-get 'repeat_map res)))
+      (should (equal "t" (alist-get 'key (aref (alist-get 'bindings (alist-get 'repeat_map_bindings res)) 0)))))
+    ;; a keymap variable: one level; both keys share the C-c prefix, which
+    ;; is named, not descended
+    (let* ((res (alist-get 'result (efrit-tool-key-bindings '((keymap . "test-introspect--map")))))
+           (rows (append (alist-get 'bindings res) nil)))
+      (should (eq t (alist-get 'is_keymap res)))
+      (should (= 1 (length rows)))
+      (should (equal "C-c" (alist-get 'key (car rows))))
+      (should (equal "prefix keymap" (alist-get 'binding (car rows))))
+      (should (eq :json-false (alist-get 'truncated res))))
+    ;; the prefix map itself, asked for through the key: `key-binding'
+    ;; merges the local C-c map with the global one, so both local keys
+    ;; are there among whatever the global map adds
+    (let ((keys (mapcar (lambda (row) (alist-get 'key row))
+                        (append (alist-get 'bindings (alist-get 'prefix (alist-get 'result (efrit-tool-key-bindings `((key . "C-c") (buffer . ,(buffer-name))))))) nil))))
+      (should (member "t" keys))
+      (should (member "p" keys)))
+    ;; not a keymap, not defined, nothing asked
+    (should (eq :json-false (alist-get 'is_keymap (alist-get 'result (efrit-tool-key-bindings '((keymap . "test-introspect--option")))))))
+    (should (eq :json-false (alist-get 'defined (alist-get 'result (efrit-tool-key-bindings '((command . "no-such-command-zz")))))))
+    (should-not (eq t (alist-get 'success (efrit-tool-key-bindings '((buffer . nil))))))
+    ;; the handler
+    (let ((input (make-hash-table :test 'equal)))
+      (puthash "command" "test-introspect--cmd" input)
+      (should (string-match-p "repeat_map\\\":\\\"test-introspect--repeat-map" (efrit-do--handle-key-bindings input))))))
+
+(ert-deftest test-introspect-key-bindings-keymap-listing-is-bounded ()
+  (let ((efrit-tool-key-bindings-max 3)
+        (big (make-sparse-keymap)))
+    (dotimes (i 10) (define-key big (vector (+ ?a i)) #'ignore))
+    (defvar test-introspect--big-map nil)
+    (setq test-introspect--big-map big)
+    (let ((res (alist-get 'result (efrit-tool-key-bindings '((keymap . "test-introspect--big-map"))))))
+      (should (= 3 (length (alist-get 'bindings res))))
+      (should (eq t (alist-get 'truncated res))))))
+
 (ert-deftest test-introspect-mode-line-report-names-pieces ()
   "mode_line_report renders each window's lines and names the construct
 each piece came from, including an :eval function and a global-mode-string entry."

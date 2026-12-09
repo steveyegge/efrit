@@ -82,6 +82,7 @@
 (declare-function efrit-tool-probe-command "efrit-tool-lisp-dev")
 (declare-function efrit-tool-show-ui-element "efrit-agent-screenshot")
 (declare-function efrit-tool-live-state "efrit-tool-introspect")
+(declare-function efrit-tool-key-bindings "efrit-tool-introspect")
 (declare-function efrit-tool-mode-line-report "efrit-tool-introspect")
 (declare-function efrit-tool-buffer-scan "efrit-tool-introspect")
 (declare-function efrit-tool-buffer-list "efrit-tool-introspect")
@@ -973,6 +974,12 @@ Returns JSON-encoded list of checkpoint metadata."
   :fn efrit-tool-live-state
   :label "Live State")
 
+(efrit-define-optional-input-handler efrit-do--handle-key-bindings "key_bindings"
+  :require efrit-tool-introspect
+  :fields ("key" "command" "keymap" "buffer")
+  :fn efrit-tool-key-bindings
+  :label "Key Bindings")
+
 (efrit-define-optional-input-handler efrit-do--handle-mode-line-report "mode_line_report"
   :require efrit-tool-introspect
   :fields ("frame" "buffer")
@@ -1263,8 +1270,9 @@ Returns the image as base64-encoded data that Claude can analyze visually."
 ;;
 ;; These handlers provide aliases for chat-mode tool names.
 ;; Canonical naming uses object_verb pattern (buffer_create, buffer_read).
-;; Aliases accept verb_object pattern (create_buffer, read_buffer).
-;; Both patterns work identically.
+;; Aliases accept verb_object pattern (create_buffer).
+;; Both patterns work identically.  read_buffer is a tool of its own
+;; since 0.35.0 (offered to the model, line ranges).
 
 (defun efrit-do--handle-create-buffer-alias (tool-input)
   "Alias handler for create_buffer (canonical: buffer_create).
@@ -1304,19 +1312,35 @@ TOOL-INPUT contains buffer, text, position, and optional replace fields."
                      ,@(when to-pos `((to-pos . ,to-pos))))))
         (format "\n[%s]" (efrit-tool-edit-buffer args)))))
 
-(defun efrit-do--handle-read-buffer-alias (tool-input)
-  "Alias handler for read_buffer.
-TOOL-INPUT contains buffer and optional start/end fields."
+(defun efrit-do--handle-read-buffer (tool-input)
+  "Handle read_buffer: a buffer's text by name, whole or by line range.
+TOOL-INPUT has buffer (required) and optional start_line and end_line
+\(1-indexed, inclusive).  The read passes the sandbox's buffer check in
+`efrit-tool-read-buffer'.  A hidden chat-mode alias until 0.35.0, with
+character positions; the model needs lines, as read_file gives them."
   (require 'efrit-tool-edit-buffer)
   (or (efrit-do--validate-hash-table tool-input "read_buffer")
       (efrit-do--validate-required tool-input "read_buffer" "buffer")
-      (let* ((buffer (gethash "buffer" tool-input))
-             (start (gethash "start" tool-input))
-             (end (gethash "end" tool-input))
-             (args `((buffer . ,buffer)
-                     ,@(when start `((start . ,start)))
-                     ,@(when end `((end . ,end))))))
-        (format "\n[%s]" (efrit-tool-read-buffer args)))))
+      (let* ((name (gethash "buffer" tool-input))
+             (buf (get-buffer name))
+             (start-line (gethash "start_line" tool-input))
+             (end-line (gethash "end_line" tool-input)))
+        (if (not buf)
+            (format "\n[Error: no buffer named %s]" name)
+          (let* ((total (with-current-buffer buf (count-lines (point-min) (point-max))))
+                 (first (if (integerp start-line) (max 1 start-line) 1))
+                 (last (if (integerp end-line) (min total (max first end-line)) total))
+                 (bounds (with-current-buffer buf
+                           (save-excursion
+                             (save-restriction
+                               (widen)
+                               (goto-char (point-min))
+                               (forward-line (1- first))
+                               (let ((from (point)))
+                                 (forward-line (- last first))
+                                 (cons from (line-end-position)))))))
+                 (text (efrit-tool-read-buffer `((buffer . ,buf) (start . ,(car bounds)) (end . ,(cdr bounds))))))
+            (format "\n[Buffer %s, lines %d-%d of %d]\n%s" (buffer-name buf) first last total text))))))
 
 (defun efrit-do--handle-buffer-info-alias (tool-input)
   "Alias handler for buffer_info.

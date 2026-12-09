@@ -28,6 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.0] - 2026-12-09
+
+### Added
+
+- `key_bindings`: keys and keymaps without evaluating anything.  A key (`"C-x C-f"`, `"<f3>"`) gives what it runs in a buffer and which map binds it (a minor mode, the local map, the global map), with a prefix's own bindings listed; a command gives its keys, its remapping, its `repeat-map` and that map's bindings; a keymap variable gives its direct bindings (prefixes named, not descended; bounded by `efrit-tool-key-bindings-max`).  Read class, not reviewed.  The 2026-12-09 transcript count put keymap and repeat-map questions among the commonest `eval_sexp` forms.
+- `read_buffer` is offered to the model (it was a hidden chat-mode alias): a buffer's text by name, whole or by `start_line`/`end_line`, under the sandbox's buffer check.  Read class.
+- `live_state` reports, per name, whether it is a loaded feature and the library file of that name on `load-path`, so `featurep`, `locate-library` and `package-built-in-p` probes need no eval.
+
+### Changed
+
+- `eval_sexp` is no longer introduced as the "PRIMARY TOOL".  Its description and the system prompt say what the transcripts showed: four of five `eval_sexp` calls were reads a tool could have answered, each an exec call the reviewer had to read.  The prompt now opens the execution rules with "look before you eval", lists the read tools first in the selection guide, and uses `read_buffer` and `key_bindings` in the examples that used to inspect through `eval_sexp`.  The next `efrit-transcript-stats` run says whether the model followed.
+
 ## [0.34.2] - 2026-12-09
 
 ### Fixed

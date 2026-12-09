@@ -38,6 +38,12 @@
 ;;                    when one is very likely useful ask to use it.  A
 ;;                    walk that `set-buffer's into seven TRAMP buffers
 ;;                    to search them asked for a grant on each.
+;; `key_bindings'     what a key runs in a buffer and which map binds
+;;                    it; where a command is bound and its repeat map;
+;;                    the bindings of a keymap variable.  Added after
+;;                    the 2026-12-09 transcript count: keymap questions
+;;                    were among the commonest eval_sexp forms, each
+;;                    an exec-class call the reviewer had to read.
 
 ;;; Code:
 
@@ -73,6 +79,11 @@
 
 (defcustom efrit-tool-buffer-scan-max-buffers 50
   "Most buffers one `buffer_scan' walks when `buffer' is a pattern."
+  :type 'integer
+  :group 'efrit-tool-introspect)
+
+(defcustom efrit-tool-key-bindings-max 200
+  "Most bindings `key_bindings' lists for one keymap."
   :type 'integer
   :group 'efrit-tool-introspect)
 
@@ -234,9 +245,11 @@ default the target buffer); include_source (default t); include_callers
 (defun efrit-tool-live-state (args)
   "Current values of named variables and the state of names, in one buffer.
 ARGS: names (a list of symbol names, required); buffer (default the
-target buffer).  For each name: whether it is bound and fbound, its
-value when bound (printed, cut), whether that value is buffer-local.
-No form is evaluated: a name is looked up, nothing is called."
+target buffer).  For each name: whether it is bound and fbound, whether
+it is a loaded feature, the library file of that name on `load-path'
+\(or null), its value when bound (printed, cut), whether that value is
+buffer-local.  No form is evaluated: a name is looked up, nothing is
+called."
   (efrit-tool-execute live_state args
     (let* ((names (let ((n (alist-get 'names args))) (if (vectorp n) (append n nil) n)))
            (buf (efrit-tool-introspect--buffer (alist-get 'buffer args) "live_state")))
@@ -255,6 +268,8 @@ No form is evaluated: a name is looked up, nothing is called."
                        (interned . t)
                        (bound . ,(if (boundp sym) t :json-false))
                        (fbound . ,(if (fboundp sym) t :json-false))
+                       (feature . ,(if (featurep sym) t :json-false))
+                       (library . ,(ignore-errors (locate-library name)))
                        ,@(when (boundp sym)
                            `((value . ,(efrit-tool-introspect--print (buffer-local-value sym buf)
                                                                      efrit-tool-introspect-value-max-chars))
@@ -263,6 +278,108 @@ No form is evaluated: a name is looked up, nothing is called."
                            `((function_kind . ,(cond ((macrop sym) "macro") ((commandp sym) "command") (t "function")))
                              (advised . ,(if (efrit-tool-introspect--advice sym) t :json-false))))))))
                names))))))))
+
+;;;; key_bindings
+
+(defun efrit-tool-introspect--binding-name (binding)
+  "BINDING (what a keymap holds for a key) as a short string."
+  (cond
+   ((null binding) "unbound")
+   ((symbolp binding) (symbol-name binding))
+   ((keymapp binding) "prefix keymap")
+   ((and (consp binding) (stringp (car binding)))
+    ;; (STRING . DEFN): a menu item
+    (efrit-tool-introspect--binding-name (cdr binding)))
+   ((and (consp binding) (eq (car binding) 'menu-item))
+    (efrit-tool-introspect--binding-name (nth 2 binding)))
+   ((functionp binding) "anonymous function")
+   (t (efrit-tool-introspect--print binding 80))))
+
+(defun efrit-tool-introspect--keymap-bindings (map)
+  "MAP's direct bindings as a vector of (key . binding-name) alists, bounded.
+Prefix keys are named, not descended; the model asks for the prefix
+map by its variable when it needs it."
+  (let ((rows nil) (n 0) (parent (keymap-parent map)))
+    (map-keymap
+     (lambda (event binding)
+       (when (< n efrit-tool-key-bindings-max)
+         (cl-incf n)
+         (push `((key . ,(single-key-description event))
+                 (binding . ,(efrit-tool-introspect--binding-name binding)))
+               rows)))
+     map)
+    `((bindings . ,(vconcat (nreverse rows)))
+      (truncated . ,(if (>= n efrit-tool-key-bindings-max) t :json-false))
+      ,@(when parent `((has_parent . t))))))
+
+(defun efrit-tool-introspect--map-origin (key buf)
+  "Which of BUF's active keymaps binds KEY first, as a string.
+Checks the minor-mode maps in their precedence order, then the local
+map, then the global map; the answer is what `key-binding' consulted."
+  (with-current-buffer buf
+    (or (cl-loop for (mode . map) in (append minor-mode-overriding-map-alist minor-mode-map-alist)
+                 when (and (boundp mode) (symbol-value mode) (keymapp map)
+                           (let ((b (lookup-key map key))) (and b (not (numberp b)))))
+                 return (format "minor mode %s" mode))
+        (and (current-local-map)
+             (let ((b (lookup-key (current-local-map) key))) (and b (not (numberp b))))
+             (format "local map (%s)" major-mode))
+        (let ((b (lookup-key (current-global-map) key)))
+          (and b (not (numberp b)) "global map"))
+        "none")))
+
+(defun efrit-tool-key-bindings (args)
+  "What a key runs, where a command is bound, or what a keymap holds.
+ARGS: one of key (a key description such as \"C-x C-f\" or \"<f3>\"),
+command (a command name) or keymap (a keymap variable's name); buffer
+\\(default the target buffer) decides which maps are active.  Nothing
+is evaluated: `key-binding', `where-is-internal', `command-remapping',
+the `repeat-map' property and `map-keymap' are read."
+  (efrit-tool-execute key_bindings args
+    (let* ((key (alist-get 'key args))
+           (command (alist-get 'command args))
+           (keymap (alist-get 'keymap args))
+           (buf (efrit-tool-introspect--buffer (alist-get 'buffer args) "key_bindings")))
+      (unless (cl-some (lambda (s) (and (stringp s) (not (string-empty-p s)))) (list key command keymap))
+        (signal 'user-error (list "key_bindings needs key, command or keymap")))
+      (efrit-tool-success
+       `((buffer . ,(buffer-name buf))
+         ,@(when (and (stringp key) (not (string-empty-p key)))
+             (let* ((k (condition-case err (kbd key)
+                         (error (signal 'user-error (list (format "not a key description: %s (%s)" key (error-message-string err)))))))
+                    (binding (with-current-buffer buf (key-binding k t))))
+               `((key . ,key)
+                 (binding . ,(efrit-tool-introspect--binding-name binding))
+                 (bound_in . ,(efrit-tool-introspect--map-origin k buf))
+                 ,@(when (and (symbolp binding) binding (commandp binding))
+                     `((remapped_to . ,(let ((r (with-current-buffer buf (command-remapping binding))))
+                                         (and r (symbol-name r))))))
+                 ,@(when (keymapp binding)
+                     `((prefix . ,(efrit-tool-introspect--keymap-bindings binding)))))))
+         ,@(when (and (stringp command) (not (string-empty-p command)))
+             (let ((sym (intern-soft command)))
+               (if (not (and sym (fboundp sym)))
+                   `((command . ,command) (defined . :json-false))
+                 (let ((repeat-map (get sym 'repeat-map)))
+                   `((command . ,command)
+                     (defined . t)
+                     (interactive . ,(if (commandp sym) t :json-false))
+                     (keys . ,(vconcat (mapcar #'key-description
+                                               (with-current-buffer buf (where-is-internal sym nil nil t)))))
+                     (remapped_to . ,(let ((r (with-current-buffer buf (command-remapping sym))))
+                                       (and r (symbol-name r))))
+                     (repeat_map . ,(and repeat-map (symbol-name repeat-map)))
+                     ,@(when (and repeat-map (boundp repeat-map) (keymapp (symbol-value repeat-map)))
+                         `((repeat_map_bindings . ,(efrit-tool-introspect--keymap-bindings (symbol-value repeat-map))))))))))
+         ,@(when (and (stringp keymap) (not (string-empty-p keymap)))
+             (let ((sym (intern-soft keymap)))
+               (cond
+                ((not (and sym (boundp sym)))
+                 `((keymap . ,keymap) (bound . :json-false)))
+                ((not (keymapp (symbol-value sym)))
+                 `((keymap . ,keymap) (bound . t) (is_keymap . :json-false)))
+                (t `((keymap . ,keymap) (bound . t) (is_keymap . t)
+                     ,@(efrit-tool-introspect--keymap-bindings (symbol-value sym))))))))))))
 
 ;;;; mode_line_report
 

@@ -110,7 +110,9 @@ suitable for prepending to system prompt."
 
 (efrit-deftool "eval_sexp"
   :class exec :handler efrit-do--handle-eval-sexp :args :input-str
-  :description "PRIMARY TOOL: Execute Elisp code directly. Use for simple tasks like opening files, buffer operations, single commands. For complex multi-step tasks (3+ steps), use todo_write to track progress.
+  :description "Evaluate Elisp inside the running Emacs, for what no other tool does: run a command, change state, open or arrange things, test Lisp. For complex multi-step tasks (3+ steps), use todo_write to track progress.
+
+NOT for looking things up. A value, a definition, a buffer's text, a key, a search: live_state, symbol_info, read_buffer, key_bindings, buffer_scan answer those read-only, unreviewed and without a grant; eval_sexp is an exec call the reviewer reads every time. Reach for it when the task CHANGES something or runs a command.
 
 EXAMPLES:
 - Open files: (find-file \"/path/to/file.txt\")
@@ -569,6 +571,19 @@ EXAMPLE: mode_line_report buffer=\"*efrit-agent*\""
   :params ((frame (enum "selected" "all") "Windows of the selected frame (default) or all frames")
            (buffer string "Only windows showing this buffer")))
 
+(efrit-deftool "key_bindings"
+  :class read :handler efrit-do--handle-key-bindings :args :tool-input
+  :description "Keys and keymaps, read without evaluating anything: what a key runs in a buffer and which map binds it (minor mode, local, global); where a command is bound, what it is remapped to, and its repeat-map with that map's bindings; the bindings of a keymap variable. Read-only, not reviewed. Use it instead of eval_sexp with key-binding, where-is-internal, lookup-key, (get CMD 'repeat-map) or map-keymap.
+
+EXAMPLES:
+- key_bindings key=\"C-x C-f\"  -> binding, bound_in
+- key_bindings command=\"text-scale-increase\"  -> keys, repeat_map, repeat_map_bindings
+- key_bindings keymap=\"org-mode-map\"  -> its direct bindings (prefixes named, not descended)"
+  :params ((key string "A key description, as `kbd' reads it: \"C-x C-f\", \"<f3>\", \"M-x\"")
+           (command string "A command name")
+           (keymap string "A keymap variable's name")
+           (buffer string "Buffer whose active maps answer (default: the user's buffer)")))
+
 (efrit-deftool "buffer_list"
   :class read :handler efrit-do--handle-buffer-list :args :tool-input
   :description "The user's live buffers: name, file, remote (TRAMP host or false), size, major mode, modified, shown. Nothing is entered or read. Local buffers come first. RULE for remote buffers (the user's): consider local buffers first; then the NAMES of remote ones; only when a remote buffer is very likely the one that matters, ask the user (request_user_input) before reading it. Never sweep remote buffers with a search: each costs a round trip to the host and a grant prompt.
@@ -937,8 +952,12 @@ Returns a diff showing formatting changes, or a message if file was already form
 (efrit-deftool "edit_buffer" :hidden t
   :class write :handler efrit-do--handle-edit-buffer-alias :args :tool-input)
 
-(efrit-deftool "read_buffer" :hidden t
-  :class read :handler efrit-do--handle-read-buffer-alias :args :tool-input)
+(efrit-deftool "read_buffer"
+  :class read :handler efrit-do--handle-read-buffer :args :tool-input
+  :description "The text of a live buffer by name, whole or a line range, under the sandbox's buffer check. Read-only, not reviewed. Use it instead of eval_sexp with buffer-string or buffer-substring; for a search inside buffers use buffer_scan; for a file on disk use read_file."
+  :params ((buffer string "Buffer name" :required t)
+           (start_line integer "First line (1-indexed; default 1)")
+           (end_line integer "Last line, inclusive (default: the end)")))
 
 (efrit-deftool "get_context" :hidden t
   :class read :handler efrit-do--handle-get-context-alias :args :tool-input)

@@ -546,6 +546,29 @@ parameter\".  The whole path, as the model's call takes it."
   (should (string-match-p "x.el" (efrit-do--handle-format-file-list "x.el")))
   (should (string-match-p "needs content" (efrit-do--handle-format-file-list (make-hash-table :test 'equal)))))
 
+(ert-deftest test-read-buffer-is-a-visible-tool-with-line-ranges ()
+  "read_buffer is offered to the model and takes a line range; the whole
+buffer when none; the text goes through the sandbox's buffer check."
+  (require 'efrit-do-dispatch)
+  (require 'efrit-tool-spec)
+  (should-not (efrit-tool-spec-hidden (efrit-tool-spec-get "read_buffer")))
+  (with-temp-buffer
+    (insert "one\ntwo\nthree\nfour\n")
+    (let ((efrit-sandbox-enabled nil)
+          (input (make-hash-table :test 'equal)))
+      (puthash "buffer" (buffer-name) input)
+      (puthash "start_line" 2 input)
+      (puthash "end_line" 3 input)
+      (let ((out (efrit-do--dispatch-tool "read_buffer" input nil)))
+        (should (string-match-p "lines 2-3 of 4" out))
+        (should (string-match-p "two\ntwo\\|two\nthree" out))
+        (should-not (string-match-p "one" out))
+        (should-not (string-match-p "four" out)))
+      (remhash "start_line" input) (remhash "end_line" input)
+      (should (string-match-p "lines 1-4 of 4" (efrit-do--dispatch-tool "read_buffer" input nil)))
+      (puthash "buffer" "*no such buffer zz*" input)
+      (should (string-match-p "no buffer named" (efrit-do--dispatch-tool "read_buffer" input nil))))))
+
 (provide 'test-do-handlers)
 
 ;;; test-do-handlers.el ends here
