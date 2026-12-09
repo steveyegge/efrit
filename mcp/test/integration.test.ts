@@ -211,7 +211,7 @@ describe('MCP Server Integration Tests', () => {
       // Verify field types and values
       expect(typeof request.id).toBe('string');
       expect(request.version).toBe(EFRIT_SCHEMA_VERSION);
-      expect(['command', 'eval', 'chat']).toContain(request.type);
+      expect(['command', 'tool', 'chat']).toContain(request.type);
       expect(typeof request.timestamp).toBe('string');
 
       // Complete request
@@ -227,7 +227,7 @@ describe('MCP Server Integration Tests', () => {
     });
 
     test('should validate response protocol compliance', async () => {
-      const responsePromise = client.execute('eval', '(+ 1 2)');
+      const responsePromise = client.execute('tool', '{"name":"eval_sexp","input":{"expr":"(+ 1 2)"}}');
 
       const requestId = await waitForRequestFile(queueStructure.requestsDir);
 
@@ -247,7 +247,7 @@ describe('MCP Server Integration Tests', () => {
     });
 
     test('should handle different execution types', async () => {
-      const types = ['command', 'eval', 'chat'] as const;
+      const types = ['command', 'tool', 'chat'] as const;
 
       for (const type of types) {
         const responsePromise = client.execute(type, `test ${type}`);
@@ -375,7 +375,7 @@ describe('MCP Server Integration Tests', () => {
     });
 
     test('should handle error responses from Efrit', async () => {
-      const responsePromise = client.execute('eval', '(error "test error")');
+      const responsePromise = client.execute('tool', '{"name":"eval_sexp","input":{"expr":"(error \\"test error\\")"}}');
 
       const requestId = await waitForRequestFile(queueStructure.requestsDir);
 

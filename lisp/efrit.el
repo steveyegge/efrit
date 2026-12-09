@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Maintainer: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.34.0
+;; Version: 0.34.1
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience, ai, assistant, claude
 ;; URL: https://github.com/steveyegge/efrit
@@ -268,6 +268,9 @@ Executes all ERT tests and displays results in a buffer."
 ;;;###autoload
 (autoload 'efrit-doctor "efrit-doctor"
   "Verify every layer of the efrit configuration and suggest fixes." t)
+;;;###autoload
+(autoload 'efrit-transcript-stats "efrit-transcript-stats"
+  "Report what the model did with its tools, from the transcripts." t)
 ;;;###autoload
 (autoload 'efrit-menu "efrit-menu" "Efrit status and command menu." t)
 ;;;###autoload

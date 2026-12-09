@@ -654,13 +654,13 @@ AI agents can interact with Efrit via the Model Context Protocol:
 {
   "id": "req_001",
   "version": "1.0.0",
-  "type": "eval",
-  "content": "(buffer-name)",
+  "type": "tool",
+  "content": "{\"name\":\"read_file\",\"input\":{\"path\":\"a.el\"}}",
   "timestamp": "2025-11-28T20:00:00Z"
 }
 ```
 
-Types: `eval` (elisp), `command` (natural language), `chat` (conversation), `status` (health check)
+Types: `tool` (one tool of efrit's catalog by name, `content` a JSON `{"name", "input"}` as the model sends it; the call gets the same consent and sandbox checks as the model's own, `eval_sexp` included), `command` (natural language), `status` (health check)
 
 **Response format:**
 ```json

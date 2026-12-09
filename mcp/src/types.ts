@@ -8,7 +8,7 @@ import packageJson from '../package.json' with { type: 'json' };
 /**
  * Request types supported by Efrit
  */
-export type EfritRequestType = 'command' | 'eval' | 'chat';
+export type EfritRequestType = 'command' | 'tool' | 'chat';
 
 /**
  * Response status types
@@ -31,10 +31,10 @@ export interface EfritRequest {
   /** Schema version for future compatibility */
   version: string;
   
-  /** Type of request: command (efrit-do), eval (elisp), chat (efrit-chat) */
+  /** Type of request: command (efrit-do), tool (one tool of efrit's catalog, by name), chat (efrit-chat) */
   type: EfritRequestType;
   
-  /** Request content/payload */
+  /** Request content/payload.  For type `tool`: JSON text {"name": TOOL, "input": OBJECT}, the shape of a tool call from the model. */
   content: string;
   
   /** Target instance ID (must match config keys) */

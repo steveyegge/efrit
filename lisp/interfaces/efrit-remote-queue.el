@@ -23,6 +23,10 @@
 ;; Conditional requires for efrit subsystems
 (declare-function efrit-do "efrit-do")
 (declare-function efrit-execute "efrit-executor")
+(declare-function efrit-do--execute-tool "efrit-do-dispatch" (tool-item))
+(declare-function efrit-tool-spec-get "efrit-tool-spec" (name))
+(declare-function efrit-registered-tool-get "efrit-tool-registry" (name))
+(declare-function efrit-tool-result-text "efrit-result-struct" (result))
 
 ;; Forward declarations for efrit-session functions
 (declare-function efrit-session-active "efrit-session")
@@ -123,9 +127,12 @@ Must match EFRIT_SCHEMA_VERSION in mcp/src/types.ts.")
   "Valid response status values.
 Must match EfritResponseStatus in mcp/src/types.ts.")
 
-(defconst efrit-remote-queue-valid-request-types '("command" "eval" "status")
+(defconst efrit-remote-queue-valid-request-types '("command" "tool" "status")
   "Valid request type values.
-Must match EfritRequestType in mcp/src/types.ts.")
+Must match EfritRequestType in mcp/src/types.ts.  Until 0.34.0 the
+third was `eval', a raw Elisp form; a remote client now calls a tool
+of the catalog by name (`tool'), `eval_sexp' included, and gets the
+same circuit breaker, consent and sandbox checks as the model does.")
 
 ;;; Directory management
 
@@ -328,8 +335,8 @@ Includes schema version for protocol compatibility."
                    (efrit-remote-queue--execute-command content))
 
 
-                  ((string= request-type "eval")
-                   (efrit-remote-queue--execute-eval content))
+                  ((string= request-type "tool")
+                   (efrit-remote-queue--execute-tool content))
 
                   ((string= request-type "status")
                    (efrit-remote-queue--execute-status content))
@@ -413,13 +420,28 @@ Returns the result string."
 
    (t (error "Neither efrit-execute nor efrit-do available"))))
 
-(defun efrit-remote-queue--execute-eval (content)
-  "Execute an eval-type request with CONTENT."
-  (condition-case err
-      (let ((result (efrit-tools-eval-sexp content)))
-        (prin1-to-string result))
-    (error
-     (format "Eval failed: %s" (error-message-string err)))))
+(defun efrit-remote-queue--execute-tool (content)
+  "Run one tool of the catalog for a `tool' request with CONTENT.
+CONTENT is JSON text {\"name\": TOOL, \"input\": OBJECT}, the shape
+of a tool call from the model.  The call goes through
+`efrit-do--execute-tool', so the circuit breaker, the consent prompt
+and the sandbox treat it as they treat the model's; the result is the
+tool's text.  A name that is neither a built-in tool nor a registered
+one is an error before anything runs."
+  (require 'efrit-do-dispatch)
+  (let* ((item (condition-case err
+                   (json-parse-string content :object-type 'hash-table :null-object nil :false-object :json-false)
+                 (error (error "tool request is not JSON {\"name\", \"input\"}: %s" (error-message-string err)))))
+         (name (and (hash-table-p item) (gethash "name" item)))
+         (input (and (hash-table-p item) (gethash "input" item))))
+    (unless (stringp name)
+      (error "tool request needs a \"name\" string"))
+    (unless (or (efrit-tool-spec-get name) (efrit-registered-tool-get name))
+      (error "unknown tool: %s" name))
+    (unless (hash-table-p input)
+      (setq input (make-hash-table :test 'equal))
+      (puthash "input" input item))
+    (efrit-tool-result-text (efrit-do--execute-tool item))))
 
 (defun efrit-remote-queue--execute-status (_content)
   "Execute a status query request.

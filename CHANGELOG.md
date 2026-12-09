@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.34.1] - 2026-12-09
+
+### Added
+
+- `M-x efrit-transcript-stats` (`lisp/support/efrit-transcript-stats.el`): what the model did with its tools, counted from the transcripts.  Calls per tool; every `eval_sexp` form put in one class by the symbols it uses (`lisp-dev`, `composition` -- a loop or a branch over a file, search, shell or VC primitive, what a script over the tools could do -- `file-op`, `buffer-edit`, `ui`, `inspect`), with examples so the reader can judge the heuristic; the calls-per-turn histogram and how many turns chained three or more calls, each a model round trip.  The report is copied to the kill ring.  It exists to put a number under a design question (how much of `eval_sexp` is composition the tools could carry) before any new interface is built.
+
+### Changed
+
+- The MCP server's `execute` tool and the remote queue no longer take raw Elisp (`type: "eval"`).  The third type is `tool`: `content` is the JSON `{"name", "input"}` of one tool of the catalog, as the model sends it, run through `efrit-do--execute-tool` with the same circuit breaker, consent prompt and sandbox checks as the model's own call; `eval_sexp` remains reachable that way, as a tool.  An unknown name or a malformed body is refused before anything runs.  `mcp/src/types.ts`, `mcp/src/server.ts` and the TypeScript tests follow.
+
 ## [0.34.0] - 2026-12-09
 
 ### Changed

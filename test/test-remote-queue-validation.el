@@ -11,6 +11,9 @@
 (require 'ert)
 (require 'json)
 (require 'efrit-remote-queue)
+(require 'efrit-do)            ; the tool request runs a catalog tool
+(require 'efrit-permissions)
+(require 'efrit-review)
 
 ;;; Version validation tests
 
@@ -108,7 +111,7 @@
 
 (ert-deftest test-request-validation-all-valid-types ()
   "Test that all valid request types are accepted."
-  (dolist (type '("command" "eval"))
+  (dolist (type '("command" "tool" "status"))
     (let ((request (make-hash-table :test 'equal)))
       (puthash "id" "test-123" request)
       (puthash "version" "1.0.0" request)
@@ -171,8 +174,8 @@
     ;; Create valid request
     (puthash "id" "integration-test" request)
     (puthash "version" "1.0.0" request)
-    (puthash "type" "eval" request)
-    (puthash "content" "(+ 1 2)" request)
+    (puthash "type" "tool" request)
+    (puthash "content" "{\"name\":\"eval_sexp\",\"input\":{\"expr\":\"(+ 1 2)\"}}" request)
 
     ;; Validate request
     (let ((validation (efrit-remote-queue--validate-request request)))
@@ -185,6 +188,21 @@
         (should (equal "1.0.0" (gethash "version" response)))
         (should (equal "success" (gethash "status" response)))
         (should (equal "3" (gethash "result" response)))))))
+
+(ert-deftest test-remote-queue-tool-request-runs-a-catalog-tool ()
+  "A `tool' request names a tool of the catalog and runs it through the
+same path as the model's call; a raw Elisp `eval' type no longer exists.
+An unknown tool and a malformed body are errors before anything runs."
+  (let ((efrit-sandbox-enabled nil)        ; consent is not what this test is about
+        (efrit-permission-policy nil)
+        (efrit-review-enabled nil))
+    (should (string-match-p "3"
+                            (efrit-remote-queue--execute-tool
+                             "{\"name\":\"eval_sexp\",\"input\":{\"expr\":\"(+ 1 2)\"}}")))
+    (should-error (efrit-remote-queue--execute-tool "{\"name\":\"no_such_tool\",\"input\":{}}"))
+    (should-error (efrit-remote-queue--execute-tool "(+ 1 2)"))
+    (should-error (efrit-remote-queue--execute-tool "{\"input\":{}}"))
+    (should-not (member "eval" efrit-remote-queue-valid-request-types))))
 
 (provide 'test-remote-queue-validation)
 ;;; test-remote-queue-validation.el ends here
