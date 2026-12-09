@@ -567,8 +567,7 @@ carries a cache_control block, which is the caching probe."
 (defun efrit-doctor--check-context ()
   (efrit-doctor--layer "Context"
     (let ((bad (cl-remove-if (lambda (s) (or (functionp s)
-                                             (memq s '(buffer position region diagnostic project
-                                                       visible-buffers recent-files))))
+                                             (assq s efrit-context--builtin-sources)))
                              efrit-context-sources)))
       (when bad (efrit-doctor--warn (format "Unknown context sources: %S" bad)
                                     "They are silently skipped.")))

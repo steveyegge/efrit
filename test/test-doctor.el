@@ -198,6 +198,16 @@
       (should (test-doctor--has levels 'ok "Editor context renders"))
       (should (test-doctor--has levels 'warn "returned integer")))))
 
+(ert-deftest test-doctor-context-knows-every-builtin-source ()
+  "Doctor's idea of a known source is the dispatch table, so a source
+added there (edit-history, pins, session-diff in 2026) is never
+reported as unknown."
+  (require 'efrit-context-sources)
+  (let ((efrit-context-sources (mapcar #'car efrit-context--builtin-sources))
+        (efrit-system-prompt-functions nil))
+    (let ((levels (test-doctor--levels #'efrit-doctor--check-context)))
+      (should-not (test-doctor--has levels 'warn "Unknown context sources")))))
+
 (ert-deftest test-doctor-full-run-produces-buffer-and-never-signals ()
   "A whole static run on a deliberately broken config must complete."
   (let ((efrit-api-key "not-a-key") (efrit-api-auth-scheme 'x-api-key)

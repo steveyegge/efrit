@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.2] - 2026-12-09
+
+### Fixed
+
+- `efrit-doctor` reported `edit-history`, `pins` and `session-diff` as unknown context sources: its allowlist was a copy of the first seven built-ins.  It checks `efrit-context--builtin-sources`, the table the sources dispatch through, and a test keeps the two from drifting again.
+- `make test-unit` showed "no ERT summary (exit 255)" and an empty tail for a suite that died at load; the runner keeps the suite's last lines.
+
 ## [0.35.1] - 2026-12-09
 
 ### Fixed

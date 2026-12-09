@@ -85,6 +85,15 @@ session store are derived from it when efrit loads)."
   "The \"Ran N tests …\" line of OUTPUT, or nil."
   (and (string-match "^Ran [0-9]+ tests?.*$" output) (match-string 0 output)))
 
+(defconst efrit-run-tests--tail-lines 12
+  "Lines of a suite's output kept when it ends without an ERT summary.")
+
+(defun efrit-run-tests--tail (output)
+  "The last `efrit-run-tests--tail-lines' non-blank lines of OUTPUT, indented."
+  (let ((lines (seq-remove #'string-blank-p (split-string output "\n"))))
+    (mapconcat (lambda (l) (concat "    " l))
+               (last lines efrit-run-tests--tail-lines) "\n")))
+
 (defun efrit-run-tests--failed-names (output)
   "The names ERT listed as FAILED in OUTPUT."
   (let ((names nil) (start 0))
@@ -132,7 +141,9 @@ directory is deleted then."
                   (let* ((summary (efrit-run-tests--summary-line output))
                          (ok (and summary (zerop status) (string-match-p ", 0 unexpected" summary)))
                          (failed (efrit-run-tests--failed-names output)))
-                    (push (list file ok summary failed status) results)
+                    (push (list file ok summary failed status
+                                (unless summary (efrit-run-tests--tail output)))
+                          results)
                     (message "%s %s: %s%s"
                              (if ok "ok  " "FAIL")
                              (file-relative-name file efrit-run-tests--repo)
@@ -151,7 +162,7 @@ directory is deleted then."
                (length results) tests (length bad) (- (float-time) started))
       (dolist (r (reverse bad))
         (message "  %s: %s" (file-relative-name (car r) efrit-run-tests--repo)
-                 (or (nth 2 r) (format "exit %d, no summary; tail:\n%s" (nth 4 r) ""))))
+                 (or (nth 2 r) (format "exit %d, no summary; tail:\n%s" (nth 4 r) (nth 5 r)))))
       (kill-emacs (min efrit-run-tests--status-cap (length bad))))))
 
 (efrit-run-tests-main)
