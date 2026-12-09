@@ -843,27 +843,46 @@ strings it came from (one, or all of them under
   "Start the next queued input of SESSION as a turn, keeping the user's draft.
 Under `efrit-agent-queue-merge' the whole queue goes as one turn.  The
 queued lines already show in the conversation; their waiting marks
-are dropped.  Returns non-nil when a turn started."
-  (when-let* ((taken (efrit-agent--dequeue-for-turn session))
-              (input (car taken))
-              (buffer (efrit-repl-session-buffer session)))
-    (when (buffer-live-p buffer)
+are dropped.  Returns non-nil when a turn started.
+
+This runs off a short timer after a turn ends.  When another turn
+started in between (the user, or a harness, sent one at once) the
+queue is left alone: it drains when that turn ends.  Dequeuing first
+and failing to start lost the input (2026-12-09 live drive: a timer's
+text, queued during a cancelled turn, vanished and its ⏲ note landed
+on the user's next turn)."
+  (let ((buffer (efrit-repl-session-buffer session)))
+    (when (and (buffer-live-p buffer)
+               (efrit-repl-session-queue session)
+               (not (with-current-buffer buffer (efrit-agent--session-busy-p))))
       (with-current-buffer buffer
-        (let ((draft (efrit-agent--get-input)))
-          (dolist (part (cdr taken))
-            (efrit-agent--unmark-queued-message part))
-          (prog1 (if (efrit-agent--timer-text-p input)
-                     ;; a timer's text, queued while a turn ran: its turn
-                     ;; is the unattended one, not the one that just ended
-                     (efrit-agent--start-unattended-turn (efrit-repl-session-id session) input t)
-                   (efrit-agent--repl-send input))
-            ;; The turn start does not touch the input, but keep the
-            ;; contract explicit: what the user was typing stays.
-            (when (and draft (not (equal draft (efrit-agent--get-input))))
-              (efrit-agent--clear-input)
-              (save-excursion (goto-char (point-max)) (insert draft)))
-            (message "Efrit: sending queued input (%d more waiting)"
-                     (length (efrit-repl-session-queue session)))))))))
+        (let* ((before (efrit-repl-session-queue session))
+               (taken (efrit-agent--dequeue-for-turn session))
+               (input (car taken))
+               (draft (efrit-agent--get-input))
+               (started nil))
+          (unwind-protect
+              (progn
+                (dolist (part (cdr taken))
+                  (efrit-agent--unmark-queued-message part))
+                (setq started
+                      (if (efrit-agent--timer-text-p input)
+                          ;; a timer's text, queued while a turn ran: its turn
+                          ;; is the unattended one, not the one that just ended
+                          (efrit-agent--start-unattended-turn (efrit-repl-session-id session) input t)
+                        (efrit-agent--repl-send input)))
+                ;; The turn start does not touch the input, but keep the
+                ;; contract explicit: what the user was typing stays.
+                (when (and draft (not (equal draft (efrit-agent--get-input))))
+                  (efrit-agent--clear-input)
+                  (save-excursion (goto-char (point-max)) (insert draft)))
+                (when started
+                  (message "Efrit: sending queued input (%d more waiting)"
+                           (length (efrit-repl-session-queue session)))))
+            ;; not started: the queue is what it was, nothing is lost
+            (unless started
+              (efrit-repl-session-set-queue session before)))
+          started)))))
 
 (defun efrit-agent-queue-show ()
   "List the inputs waiting for the turn to end, with a way to drop one."

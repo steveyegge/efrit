@@ -60,6 +60,49 @@
       (should (alist-get 'size first-file))
       (should (alist-get 'mtime first-file)))))
 
+(ert-deftest test-project-files-path-inside-the-project-lists-that-subtree ()
+  "`path' under the project root narrows the listing to that subtree.
+On a git checkout the project's own list (project.el) is cut to the
+subtree; elsewhere the subtree is walked.  Own fixture: a project
+with files in two directories, a git repository when git is here."
+  (let* ((root (file-name-as-directory (file-truename (make-temp-file "efrit-pf-in-" t))))
+         (efrit-project-root root))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "sub" root))
+          (make-directory (expand-file-name "other" root))
+          (with-temp-file (expand-file-name "sub/one.txt" root) (insert "1"))
+          (with-temp-file (expand-file-name "sub/two.el" root) (insert "2"))
+          (with-temp-file (expand-file-name "other/three.txt" root) (insert "3"))
+          (with-temp-file (expand-file-name "top.txt" root) (insert "0"))
+          (when (executable-find "git")
+            (let ((default-directory root))
+              (call-process "git" nil nil nil "init" "-q")
+              (call-process "git" nil nil nil "add" "-A")))
+          (let* ((response (efrit-tool-project-files `((path . ,(expand-file-name "sub" root)))))
+                 (files (test-project-files--get-files response))
+                 (names (sort (mapcar (lambda (f) (file-name-nondirectory (alist-get 'path f)))
+                                      (append files nil))
+                              #'string<)))
+            (should (test-project-files--success-p response))
+            (should (equal '("one.txt" "two.el") names))))
+      (delete-directory root t))))
+
+(ert-deftest test-project-files-path-outside-the-project-is-walked ()
+  "`path' outside the project lists that directory, not the project
+\(2026-12-09 live drive: path /usr/share came back as the project root)."
+  (let* ((dir (file-name-as-directory (make-temp-file "efrit-pf-out-" t))))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "one.txt" dir) (insert "1"))
+          (with-temp-file (expand-file-name "two.el" dir) (insert "2"))
+          (let* ((response (efrit-tool-project-files `((path . ,dir))))
+                 (files (test-project-files--get-files response))
+                 (names (mapcar (lambda (f) (file-name-nondirectory (alist-get 'path f))) (append files nil))))
+            (should (test-project-files--success-p response))
+            (should (equal '("one.txt" "two.el") (sort names #'string<)))))
+      (delete-directory dir t))))
+
 (ert-deftest test-project-files-file-metadata ()
   "Test that file metadata is correct."
   (let* ((response (efrit-tool-project-files '()))

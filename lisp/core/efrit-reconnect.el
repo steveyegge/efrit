@@ -75,8 +75,16 @@ nil: never ask, keep retrying with the last backoff."
   :type 'integer
   :group 'efrit-reconnect)
 
+(defconst efrit-reconnect-probe-failure-text "No response from the endpoint (probe)"
+  "What a dead probe reports as the failure of the attempt it stands for.
+It must read as transient to `efrit-reconnect-transient-p', or the
+retry budget stops counting down: with it unlisted, a probe that found
+the endpoint down after the first retry pause ended the whole
+process, no retry, no question, the turn hung until the user cancelled
+\(2026-12-09 live drive, step 3 part 2).")
+
 (defconst efrit-reconnect--transport-regexps
-  '("connection stalled" "No response within" "timed out" "timeout"
+  '("connection stalled" "No response within" "No response from the endpoint" "timed out" "timeout"
     "Name or service not known" "Could not resolve" "DNS" "connection refused"
     "Connection reset" "connection broken" "Network is unreachable" "Temporary failure"
     "failed to connect" "exited abnormally" "curl: (\\(?:6\\|7\\|28\\|35\\|52\\|55\\|56\\))"
@@ -248,7 +256,7 @@ and no question is asked."
                                ;; count the dead probe as a failed attempt so the
                                ;; budget runs down even when nothing is sent
                                (efrit-reconnect-handle-failure
-                                session-id "No response from the endpoint (probe)"
+                                session-id efrit-reconnect-probe-failure-text
                                 (efrit-reconnect--get session-id :retry)
                                 (efrit-reconnect--get session-id :ask))))))))))
 

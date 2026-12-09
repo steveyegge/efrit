@@ -24,6 +24,7 @@
 ;;; Code:
 
 (require 'eieio)
+(require 'efrit-tool-utils)
 
 ;;; Base class with common validation
 
@@ -133,10 +134,9 @@ Subclasses should override to export their fields."
                   "*")
    :recursive (if (hash-table-p tool-input)
                   (let ((val (gethash "recursive" tool-input 'no-value)))
-                    (cond
-                     ((eq val 'no-value) t)       ; Key doesn't exist, default to recursive
-                     ((eq val :json-false) nil)   ; JSON false → nil
-                     (t val)))                    ; Use the explicit value (t or nil)
+                    (if (eq val 'no-value)
+                        t                        ; absent: recursive
+                      (efrit-json-bool val)))    ; :false, :json-false, "false" are all no
                 t)))
 
 (cl-defmethod efrit-glob-files-input-get-pattern ((input efrit-glob-files-input))

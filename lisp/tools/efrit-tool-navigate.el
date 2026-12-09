@@ -251,7 +251,7 @@ whole tree to depth 20 instead."
                    (ancestors (cl-loop for n = (treesit-node-parent node) then (treesit-node-parent n)
                                        for i from 0 while (and n (< i up))
                                        collect (efrit-tool-navigate--node-alist n)))
-                   (children (unless (eq (alist-get 'children args) :json-false)
+                   (children (when (efrit-json-bool (if (assq 'children args) (alist-get 'children args) t))
                                (mapcar (lambda (c) (efrit-tool-navigate--node-alist c t))
                                        (treesit-node-children node t)))))
               (efrit-tool-success

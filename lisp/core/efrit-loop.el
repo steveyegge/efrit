@@ -259,6 +259,28 @@ Worded so `efrit-reconnect-transient-p' matches it: a gateway that
 dropped the stream mid-way answers this way, and the request is worth
 sending again (superchat's `empty' failure kind, 0.33.0).")
 
+(defconst efrit-loop-empty-response-limit 3
+  "Consecutive empty responses to one session's request before the turn ends.
+The first two are retried as failures in transit (a gateway that drops
+a stream recovers on the next try); the third identical empty answer
+to the identical request is the model's answer, and the turn ends with
+it said.  The 2026-12-09 live drive re-sent a look-back request four
+times over two minutes, each answered empty from cache, until the
+harness cancelled.")
+
+(defvar efrit-loop--empty-responses (make-hash-table :test 'equal)
+  "Session id -> consecutive empty responses to its current request.")
+
+(defun efrit-loop--note-empty-response (session-id)
+  "Count an empty response for SESSION-ID; non-nil when the limit is reached."
+  (let ((n (1+ (gethash session-id efrit-loop--empty-responses 0))))
+    (puthash session-id n efrit-loop--empty-responses)
+    (>= n efrit-loop-empty-response-limit)))
+
+(defun efrit-loop--forget-empty-responses (session-id)
+  "A real answer came for SESSION-ID (or its turn ended): the count starts over."
+  (remhash session-id efrit-loop--empty-responses))
+
 (defun efrit-loop--empty-response-p (response)
   "Non-nil when RESPONSE is well-formed but carries nothing at all.
 A cancelled or partial stream is not empty: what arrived is kept."
@@ -282,11 +304,25 @@ empty response counts as a failure in transit (0.33.0)."
      session
      messages
      (lambda (response error)
-       (when (and (not error) (efrit-loop--empty-response-p response))
-         (efrit-log 'warn "%s %s: empty response; treated as a transport failure"
-                    (efrit-loop-adapter-name adapter)
-                    (funcall (efrit-loop-adapter-id-fn adapter) session))
-         (setq error efrit-loop-empty-response-error response nil))
+       (let ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session)))
+         (cond
+          ((and (not error) (efrit-loop--empty-response-p response))
+           (if (efrit-loop--note-empty-response session-id)
+               ;; the same request answered empty again: ending the turn
+               ;; beats a third identical try (it is not in transit)
+               (progn
+                 (efrit-log 'warn "%s %s: empty response again; the turn ends"
+                            (efrit-loop-adapter-name adapter) session-id)
+                 (efrit-loop--forget-empty-responses session-id)
+                 ;; worded to miss `efrit-reconnect-transient-p': not "empty
+                 ;; response", not "connection ended"
+                 (setq error (format "the model returned nothing %d times in a row for the same request; the turn ends instead of a third try"
+                                     efrit-loop-empty-response-limit)
+                       response nil))
+             (efrit-log 'warn "%s %s: empty response; treated as a transport failure"
+                        (efrit-loop-adapter-name adapter) session-id)
+             (setq error efrit-loop-empty-response-error response nil)))
+          ((not error) (efrit-loop--forget-empty-responses session-id))))
        (if error
            (let ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session)))
              (unless (and (require 'efrit-reconnect nil t)

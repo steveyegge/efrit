@@ -40,11 +40,43 @@
   :type 'boolean
   :group 'efrit-diagnostics-baseline)
 
-(defcustom efrit-diagnostics-baseline-wait 0.6
-  "Seconds given to the checker after an edit before diagnostics are read.
-Flymake runs on an idle timer; without the wait the read sees the old state."
+(defcustom efrit-diagnostics-baseline-wait 3.0
+  "Most seconds given to the checker after an edit before diagnostics are read.
+The checker is started at once and the read happens as soon as its
+backends have reported, so a buffer without a checker costs nothing
+and a fast one costs what it takes.  The ceiling covers a backend that
+runs a subprocess: Flymake's elisp byte-compile starts a whole Emacs,
+and on a Mac that took longer than the fixed 0.6 s this used to wait
+(2026-12-09: the live drive's `nme' typo came back without its note)."
   :type 'number
   :group 'efrit-diagnostics-baseline)
+
+(defconst efrit-diagnostics-baseline-poll 0.1
+  "Seconds between looks at whether the checker's backends are still running.")
+
+(declare-function flymake-running-backends "flymake")
+(declare-function flycheck-running-p "flycheck")
+
+(defun efrit-diagnostics-baseline--checker-running-p ()
+  "Non-nil while a Flymake or Flycheck backend of the current buffer is still running."
+  (or (and (bound-and-true-p flymake-mode) (fboundp 'flymake-running-backends)
+           (ignore-errors (flymake-running-backends)))
+      (and (bound-and-true-p flycheck-mode) (fboundp 'flycheck-running-p)
+           (ignore-errors (flycheck-running-p)))))
+
+(defun efrit-diagnostics-baseline--await-checker ()
+  "Start the current buffer's checker and wait for its backends, up to the ceiling.
+A `sit-for' per poll lets the subprocess sentinels and Flymake's
+report run; the first poll always happens, so a backend that reports
+on a timer rather than a process gets its moment too."
+  (when (bound-and-true-p flymake-mode) (ignore-errors (flymake-start)))
+  (when (and (bound-and-true-p flycheck-mode) (fboundp 'flycheck-buffer))
+    (ignore-errors (flycheck-buffer)))
+  (let ((deadline (+ (float-time) efrit-diagnostics-baseline-wait)))
+    (sit-for efrit-diagnostics-baseline-poll)
+    (while (and (efrit-diagnostics-baseline--checker-running-p)
+                (< (float-time) deadline))
+      (sit-for efrit-diagnostics-baseline-poll))))
 
 (defcustom efrit-diagnostics-baseline-max 12
   "Most new diagnostics listed in one result."
@@ -124,13 +156,11 @@ A file with no baseline (created this turn) compares against nothing."
           (when (and buffer-file-name (not (buffer-modified-p))
                      (not (verify-visited-file-modtime)))
             (revert-buffer t t t)))
-        ;; the checker is on an idle timer: give it its moment
+        ;; the checker runs on an idle timer and reports when its
+        ;; backends are done: start it now and wait for them
         (when (> efrit-diagnostics-baseline-wait 0)
           (with-current-buffer buf
-            (when (bound-and-true-p flymake-mode) (ignore-errors (flymake-start)))
-            (when (and (bound-and-true-p flycheck-mode) (fboundp 'flycheck-buffer))
-              (ignore-errors (flycheck-buffer))))
-          (sit-for efrit-diagnostics-baseline-wait))
+            (efrit-diagnostics-baseline--await-checker)))
         (let* ((base (gethash key efrit-diagnostics-baseline--per-turn))
                (now (efrit-diagnostics-baseline--read buf))
                (new (cl-remove-if (lambda (d) (member (car d) base)) now)))

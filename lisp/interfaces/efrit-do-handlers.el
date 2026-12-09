@@ -753,7 +753,7 @@ session whose tool call is executing (ef-dcn)."
         (format "\n[Error: %s]" (cdr validation))
       (let* ((question (efrit-request-user-input-input-get-question input))
              (options (efrit-request-user-input-input-get-options input))
-             (multi (let ((v (gethash "multi" tool-input))) (and v (not (eq v :json-false)))))
+             (multi (efrit-json-bool (gethash "multi" tool-input)))
              (repl-session (bound-and-true-p efrit-repl-loop--tool-session))
              (session (and (not repl-session) (efrit-session-active))))
         (cond

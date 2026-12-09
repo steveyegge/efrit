@@ -31,6 +31,30 @@
   (should (= 5 (efrit-reconnect-backoff 1)))
   (should (= 90 (efrit-reconnect-backoff 9))))
 
+(ert-deftest test-reconnect-dead-probes-spend-the-budget-and-ask ()
+  "With the endpoint down from the start, each retry pause ends in a dead
+probe, each dead probe counts as an attempt, and past the budget the
+question is asked with no request ever re-sent.  The dead probe's own
+failure text went unclassified and the process stopped dead after the
+first pause (2026-12-09 live drive)."
+  (should (efrit-reconnect-transient-p efrit-reconnect-probe-failure-text))
+  (let* ((id "rc-dead")
+         (efrit-reconnect-backoff-seconds '(0.05))
+         (efrit-reconnect-max-retries 2)
+         (efrit-reconnect-probe-function (lambda (cb) (funcall cb nil)))
+         (retries 0) (asked 0)
+         (retry (lambda () (cl-incf retries)))
+         (ask (lambda () (cl-incf asked))))
+    (unwind-protect
+        (progn
+          (efrit-reconnect-reset id)
+          (should (efrit-reconnect-handle-failure id "connection stalled" retry ask))
+          (test-rc--drain 0.5)
+          (should (= 0 retries))
+          (should (= 1 asked))
+          (should (= 3 (efrit-reconnect-attempts id))))
+      (efrit-reconnect-reset id))))
+
 (ert-deftest test-reconnect-retries-then-asks-then-waits ()
   "Two failures → two retries after the probe says up; past the budget the
 ask thunk runs; `keep waiting' polls and retries when the probe comes back;

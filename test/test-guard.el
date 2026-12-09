@@ -80,6 +80,24 @@ counts by name; a read is not an edit."
     (efrit-guard-reset id)
     (should (equal "No tool calls." (efrit-guard-digest id)))))
 
+(ert-deftest test-guard-nonzero-exit-is-a-failure ()
+  "run_program reports a program that ran and exited non-zero as an ok
+result; to the loop detector that call failed, and three of the same
+line are one repeat (2026-12-09 live: `false' x3 counted as successes)."
+  (let ((id "guard-exit"))
+    (efrit-guard-reset id)
+    (dotimes (_ 3)
+      (efrit-guard-note-call id "run_program" (test-guard--input "program" "false")
+                             "\n[Ran: false]\n[Exit: 1]\n[Duration: 0.01s]\n[Output: \nProcess efrit-run exited abnormally with code 1\n]" nil))
+    (efrit-guard-note-call id "run_program" (test-guard--input "program" "true")
+                           "\n[Ran: true]\n[Exit: 0]\n[Duration: 0.01s]\n[Output: ]" nil)
+    (let ((s (efrit-guard-signals id)))
+      (should (= 4 (plist-get s :calls)))
+      (should (= 3 (plist-get s :errors)))
+      (should (= 2 (plist-get s :repeats))))
+    (should (string-match-p "run_program 4 (3 failed)" (efrit-guard-digest id)))
+    (efrit-guard-reset id)))
+
 (ert-deftest test-guard-going-round-needs-min-calls-then-one-signal ()
   "Under `efrit-guard-min-calls' nothing is going round; past it, one
 repeated failure, `efrit-guard-errors' failures, or `efrit-guard-churn'

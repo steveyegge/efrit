@@ -78,6 +78,7 @@
 (declare-function efrit-submit "efrit-agent-input")
 (declare-function efrit-agent-repl-session "efrit-agent-input")
 (declare-function efrit-agent-cancel "efrit-agent")
+(declare-function efrit-agent-tab-line-label-default "efrit-agent-tab-line" (buffer))
 (declare-function efrit-agent-display "efrit-agent-core")
 (declare-function efrit-agent--clear-input "efrit-agent-core")
 (declare-function efrit-agent--get-input "efrit-agent-core")
@@ -2541,14 +2542,21 @@ was failing every time.)"
                    (and first (string-match-p "clarifying" first) t) (null second)))))))
   (efrit-testdrive--step 12 "The dashboard lists this agent buffer with its project, status and branch"
     (require 'efrit-agent-dashboard)
-    (let* ((rows (efrit-agent-dashboard--entries))
-           (mine (assq (efrit-testdrive--agent-buffer) rows))
-           (cols (and mine (cadr mine))))
+    ;; the row: mark, buffer pill, folder, project, branch, dirty, status
+    ;; pill, queue, model, last (0.12.0 added the mark and the pills;
+    ;; the pills carry the text, an SVG on top of it)
+    (let* ((buf (efrit-testdrive--agent-buffer))
+           (rows (efrit-agent-dashboard--entries))
+           (mine (assq buf rows))
+           (cols (and mine (cadr mine)))
+           (text (lambda (i) (and cols (substring-no-properties (aref cols i))))))
       (efrit-testdrive--check
-       (and cols (equal (aref cols 0) (buffer-name (efrit-testdrive--agent-buffer)))
-            (string-match-p "efrit-testdrive" (aref cols 1))
-            (member (aref cols 4) '("idle" "working" "waiting")))
-       (format "%d buffer(s); mine: %S" (length rows) cols))))
+       (and cols
+            (equal (funcall text 1) (efrit-agent-tab-line-label-default buf))
+            (string-match-p "efrit-testdrive" (funcall text 3))
+            (member (funcall text 6) '("idle" "working" "waiting")))
+       (format "%d buffer(s); mine: name %S project %S branch %S status %S"
+               (length rows) (funcall text 1) (funcall text 3) (funcall text 4) (funcall text 6)))))
   (efrit-testdrive--step 12 "Magit hunks: the context carries a provenance line and the patch"
     (if (not (and (require 'magit nil t) (efrit-vcs-git-p efrit-testdrive--root)))
         (cons 'SKIP "magit not installed, or the project is not a Git tree")

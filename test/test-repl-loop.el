@@ -352,6 +352,32 @@ goes on with the real answer (0.33.0)."
         (should (cl-every (lambda (e) (string-prefix-p "empty response" e)) retries))
         (should (equal "real answer" (efrit-repl-session-last-answer session)))))))
 
+(ert-deftest test-repl-loop-empty-response-three-times-ends-the-turn ()
+  "The same request answered empty `efrit-loop-empty-response-limit' times in
+a row ends the turn as an API error instead of another retry: the live
+drive of 2026-12-09 re-sent a look-back four times over two minutes.
+The error text must not read as transient to efrit-reconnect."
+  (require 'efrit-reconnect)
+  (let ((session (efrit-repl-session-create)) (reason nil) (retries nil) (final nil))
+    (cl-letf (((symbol-function 'efrit-reconnect-handle-failure)
+               (lambda (_id error retry _ask)
+                 (if (efrit-reconnect-transient-p error)
+                     (progn (push error retries) (funcall retry) t)
+                   (setq final error)
+                   nil))))
+      (test-repl-loop--with-mocks
+          (list (test-repl-loop--make-response (vector) "end_turn")
+                (test-repl-loop--make-response (vector) "end_turn")
+                (test-repl-loop--make-response (vector) "end_turn")
+                (test-repl-loop--make-response (vector (test-repl-loop--make-text "never sent")) "end_turn"))
+          "ok"
+        (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+        (should (equal reason "api-error"))
+        (should (= (1- efrit-loop-empty-response-limit) (length retries)))
+        (should (string-match-p "returned nothing 3 times" final))
+        (should-not (efrit-reconnect-transient-p final))
+        (should-not (equal "never sent" (efrit-repl-session-last-answer session)))))))
+
 (ert-deftest test-repl-loop-api-error-fails-turn ()
   "An API error ends the turn with the api-error reason."
   (let ((session (efrit-repl-session-create))

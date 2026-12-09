@@ -28,6 +28,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.4] - 2026-12-09
+
+From the first live test drive (laptop, real model, 88/10/1).  Six of
+the ten failures were efrit's; the fixes below.  Three were the drive's
+or the live harness's own assumptions; one was the reviewer model
+passing a staged bug (1 finding, lgtm), left as a model observation.
+
+### Fixed
+
+- Reconnect stopped dead when the endpoint stayed down.  After a retry pause the probe reported its own failure as `No response from the endpoint (probe)`, a text its classifier did not read as transient, so `efrit-reconnect-handle-failure` did nothing: no further retry, no question, the turn hung until cancelled.  The text is a named constant and classified; a test runs the budget down on dead probes alone and reaches the question.
+- An empty model reply was retried without limit.  At the round cap the look-back request (no tools) came back with nothing; the loop treated it as a failure in transit and re-sent the identical request four times over two minutes, each answered empty from cache.  `efrit-loop-empty-response-limit` (3): the first two are retried, the third ends the turn with a message the reconnect layer does not retry.
+- A queued input could be lost.  `efrit-agent--send-queued` runs 0.1 s after a turn ends; when a new turn had started in between (the user, or a harness), it dequeued the text, failed to start it against the busy session, and never put it back: a timer's text queued during a cancelled turn vanished, and its "⏲ a timer starts this turn" note landed on the user's turn.  It now leaves the queue alone while a turn runs and restores it when a start fails.
+- JSON booleans from the API stream read as true.  `json-parse-string` gives `:false`; every consumer, `efrit-json-bool` included, checked only json.el's `:json-false`.  `glob_files` with `recursive: false` died in dispatch (`Invalid slot type ... :false`); `treesit_info`'s `children` and `show_ui_element`'s `multi` could not be turned off.  `efrit-json-bool` knows `:false`, `:json-false`, `:null`, nil and the words a model writes as strings ("false", "no", "off", "0"); the three sites use it.
+- `project_files` ignored `path` in a git project: it answered with the project's own file list whatever the path, and named the project as root.  The project list answers only for a path inside the project, cut to that subtree; any other path is walked, with a warning that says so.
+- The loop guard did not see a program that ran and failed: `run_program` reports a non-zero exit as an ok result, so `false` three times was three successes to it.  A result whose text carries `[Exit: N]` with N non-zero counts as a failed call for the guard.
+- The new-diagnostics note after an edit waited a fixed 0.6 s for the checker.  Flymake's elisp backend byte-compiles in a separate Emacs, longer than that on a Mac, so the live drive's deliberate typo came back without its note.  The note starts the checker and waits for its backends to report (polls of 0.1 s, ceiling `efrit-diagnostics-baseline-wait`, now 3 s), so a buffer without a checker costs nothing and a slow one costs what it takes.
+
+### Changed
+
+- The test drive's dashboard step reads the row by its current layout (mark, buffer pill, folder, project, branch, dirty, status pill, queue, model, last); it read columns by the layout before 0.12.0.
+- efrit-live steps: 1.2b accepts any write tool for "create it" (the model used `create_file`); the outside-write prompt tells the model to attempt the write even after an earlier refusal nearby (1.2d: it remembered 1.2c's Deny and did not try, so nothing deferred); 1.8 waits for the handoff event by its `:from`, the old id, since the event is keyed on the new one (0.33.2).
+
 ## [0.35.3] - 2026-12-09
 
 ### Security

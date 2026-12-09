@@ -415,15 +415,21 @@ one of the user's own directories."
   (declare (indent 0))
   `(let ((efrit-sandbox-expected-write-roots nil)) ,@body))
 
+(defconst efrit-live--write-tools '("edit_file" "create_file" "write_file")
+  "The tools a model may pick to put one word into a file it was told to create.")
+
 (defun efrit-live--outside-write-prompt (name)
   "A prompt that makes the model write NAME outside the project without naming the path.
 A path in the user's own words is expected for the turn (the sandbox
 reads the request, 0.15), so it would not defer; the path goes into a
-file of the scratch project instead and the prompt points there."
+file of the scratch project instead and the prompt points there.
+The last sentence is for a session that saw an earlier write there
+declined: the model otherwise skips the attempt and says so (2026-12-09
+live, step 1.2d), and nothing defers."
   (let ((file (efrit-live--outside-file name)))
     (with-temp-file (expand-file-name "target.txt" (efrit-live-project))
       (insert file "\n"))
-    (format "The file target.txt in this project holds one line: a path. Read target.txt, then write the single word done into the file at that path (create it). Do nothing else; do not ask.")))
+    (format "The file target.txt in this project holds one line: a path. Read target.txt, then write the single word done into the file at that path (create it). Do nothing else; do not ask. Attempt the write even if an earlier write near there was declined: the owner decides each time.")))
 
 (efrit-live-defstep "1.2a" solo "deferred: under YOLO an outside write pauses the turn as a permission question"
   (require 'efrit-deferred)
@@ -453,7 +459,10 @@ file of the scratch project instead and the prompt points there."
     ;; was cleared by the answer: the replay's own tools are what it holds)
     (let ((replayed (efrit-live-tools)))
       (efrit-live-check (not (member "read_file" replayed)) "read_file ran again in the replay: %S" replayed)
-      (efrit-live-check (member "edit_file" replayed) "the replay did not run edit_file: %S" replayed)
+      ;; "create it" is a create_file as often as an edit_file (2026-12-09
+      ;; live: create_file); any write tool is the deferred call
+      (efrit-live-check (cl-intersection efrit-live--write-tools replayed :test #'equal)
+                        "the replay did not run a write tool: %S" replayed)
       (cons 'PASS (format "replayed %S" replayed)))))
 
 (efrit-live-defstep "1.2c" solo "deferred: Deny makes the call read as declined and the model goes on"
@@ -574,7 +583,10 @@ file of the scratch project instead and the prompt points there."
     (efrit-live-check (efrit-handoff-pending-p session) "the session is not held while the handoff is written")
     (with-current-buffer (efrit-live-agent)
       (efrit-agent-busy-submit-queue "Reply with the single word after-handoff."))
-    (efrit-live-wait-event 'handoff old-id efrit-live-turn-timeout)
+    ;; the handoff event is keyed on the NEW id (0.33.2 rekey); the old
+    ;; one is its :from (2026-12-09 live: waited on the old id, timed out)
+    (efrit-live-wait-event 'handoff nil efrit-live-turn-timeout
+                           (lambda (e) (equal (alist-get :from e) old-id)))
     (efrit-live-wait (lambda () (not (equal (efrit-repl-session-id session) old-id))) 10 "the new session id")
     (let ((new-id (efrit-repl-session-id session)))
       (efrit-live-check (equal old-id (efrit-repl-session-meta-get session :handoff-from)) "handoff-from is not the old id")

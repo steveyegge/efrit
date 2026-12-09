@@ -47,6 +47,37 @@ new against it, not what was already wrong; a new turn starts over."
       (when-let* ((b (find-buffer-visiting file))) (kill-buffer b))
       (delete-file file))))
 
+(ert-deftest test-diagnostics-baseline-waits-for-a-slow-backend ()
+  "A backend that reports after a few polls (the elisp byte-compile
+subprocess on a Mac) is waited for, not read too early; the read
+happens as soon as it is done, well under the ceiling (2026-12-09 live
+drive: a fixed 0.6 s missed the `nme' typo)."
+  (let* ((file (make-temp-file "efrit-dbl-slow-" nil ".el" "(defun a ())\n"))
+         (input (make-hash-table :test 'equal))
+         (polls-left 4) (diags nil)
+         (efrit-diagnostics-baseline-wait 3.0)
+         (efrit-diagnostics-baseline--per-turn (make-hash-table :test 'equal)))
+    (puthash "path" file input)
+    (unwind-protect
+        (test-dbl--with-fake-diags diags
+          (cl-letf (((symbol-function 'efrit-resolve-path-simple) (lambda (p &rest _) p))
+                    ((symbol-function 'flymake-start) #'ignore)
+                    ;; running for four polls, then the report lands
+                    ((symbol-function 'flymake-running-backends)
+                     (lambda () (if (> polls-left 0)
+                                    (progn (cl-decf polls-left) t)
+                                  (setq diags '("void-variable nme")) nil))))
+            (with-current-buffer (find-file-noselect file)
+              (setq-local flymake-mode t))
+            (efrit-diagnostics-baseline-before-tool "edit_file" input)
+            (let* ((t0 (float-time))
+                   (r (efrit-diagnostics-baseline-after-tool "edit_file" input "ok"))
+                   (took (- (float-time) t0)))
+              (should (string-match-p "void-variable nme" r))
+              (should (< took 2.0)))))
+      (when-let* ((b (find-buffer-visiting file))) (kill-buffer b))
+      (delete-file file))))
+
 (ert-deftest test-diagnostics-baseline-names-odd-characters ()
   "A written file holding a control, private-use or replacement character
 gets a note naming the lines; tab, newline and form feed are fine;

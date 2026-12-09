@@ -157,20 +157,30 @@ Returns a standard tool response with file listing."
       (unless (file-directory-p root)
         (signal 'file-error (list "Not a directory" root)))
 
-      ;; Get files using appropriate method
-      (let ((project-type (efrit-tool-detect-project-type)))
-        (if-let* ((project-files (and (eq project-type 'git)
+      ;; Get files using appropriate method.  The project's own list
+      ;; (project.el: tracked plus untracked, ignores honoured, no git
+      ;; run here) answers only for a path inside the project, cut to
+      ;; that subtree; a path elsewhere is walked.  The project list
+      ;; used to answer for any path and name the project as root
+      ;; (2026-12-09 live drive: path /usr/share listed the project).
+      (let* ((project-type (efrit-tool-detect-project-type))
+             (root-dir (file-name-as-directory root))
+             (in-project (file-in-directory-p root-dir project-root)))
+        (if-let* ((project-files (and (eq project-type 'git) in-project
                                       (efrit-tool-project-files--project-files
                                        project-root pattern include-hidden))))
-            ;; project.el lists the VC project's files (tracked plus
-            ;; untracked, ignores honoured) without running git here
-            (setq files (mapcar (lambda (f) (expand-file-name f project-root))
-                                project-files))
+            (setq files (cl-remove-if-not
+                         (lambda (f) (file-in-directory-p f root-dir))
+                         (mapcar (lambda (f) (expand-file-name f project-root))
+                                 project-files)))
           ;; Fall back to directory traversal
           (setq files (efrit-tool-project-files--dir-recursive
                        root pattern max-depth include-hidden))
           (when (not (eq project-type 'git))
-            (push ".gitignore not available (not a git repo)" warnings)))
+            (push ".gitignore not available (not a git repo)" warnings))
+          (when (and (eq project-type 'git) (not in-project))
+            (push (format "%s is outside the project; listed by walking it" (abbreviate-file-name root))
+                  warnings)))
 
         ;; Sort by path
         (setq files (sort files #'string<))

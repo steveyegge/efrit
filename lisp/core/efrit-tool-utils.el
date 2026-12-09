@@ -543,11 +543,20 @@ in the first CHECK-BYTES of the file."
 
 ;;; JSON Boolean Handling
 
+(defconst efrit-json-false-strings '("false" "no" "off" "0")
+  "What a model writes when it sends a boolean as a string.")
+
 (defun efrit-json-bool (value)
-  "Normalize a JSON boolean VALUE to Elisp boolean.
-JSON decoders may represent `false` as `:json-false' or `nil'.
-This function returns t only for truthy, non-:json-false values."
-  (and value (not (eq value :json-false))))
+  "Normalize a JSON boolean VALUE to an Elisp boolean.
+`json-parse-string' (the API stream) gives `:false' and `:null',
+json.el gives `:json-false' and nil; the model sometimes sends the
+word as a string (\"recursive\": \"false\", 2026-12-09 live drive,
+which the glob_files slot type then refused as `:false').  All of
+those are nil here; anything else is t."
+  (cond
+   ((memq value '(nil :false :json-false :null)) nil)
+   ((stringp value) (not (member (downcase (string-trim value)) efrit-json-false-strings)))
+   (t t)))
 
 ;;; Timestamp Formatting
 

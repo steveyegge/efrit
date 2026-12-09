@@ -151,10 +151,23 @@ differs; other numbers (an exit status, a count) stay."
       "[ \t]+" " "
       (replace-regexp-in-string efrit-guard--signature-noise "" line)))))
 
+(defconst efrit-guard--nonzero-exit-regexp "^\\[Exit: \\([1-9][0-9]*\\)\\]"
+  "A program that ran and exited non-zero, as run_program reports it.")
+
+(defun efrit-guard--failed-p (text failed)
+  "Non-nil when a call failed: FAILED (the result's status) or TEXT reports a non-zero exit.
+The tool ran, so its result is ok; the program did not do what was
+asked, so for the loop detector it is a failure (2026-12-09 live
+drive: `false' three times was three successes to the guard)."
+  (or failed
+      (and (stringp text) (string-match-p efrit-guard--nonzero-exit-regexp text) t)))
+
 (defun efrit-guard-note-call (session-id tool input text failed)
   "Count one call of TOOL with INPUT for SESSION-ID; TEXT is its result, FAILED whether it failed.
-Returns the record."
+A result whose text reports a non-zero exit status counts as failed
+too, see `efrit-guard--failed-p'.  Returns the record."
   (let* ((rec (efrit-guard-record session-id))
+         (failed (efrit-guard--failed-p text failed))
          (target (efrit-guard--target input))
          (file (efrit-guard--file tool input))
          (cell (or (assoc tool (efrit-guard-record-tools rec))
