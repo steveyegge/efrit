@@ -11,8 +11,9 @@ VERSION = 0.4.1
 EL_FILES = $(wildcard lisp/*.el lisp/core/*.el lisp/support/*.el lisp/interfaces/*.el lisp/tools/*.el)
 ELC_FILES = $(EL_FILES:.el=.elc)
 
-# Test files
-TEST_FILES = $(wildcard test/test-*.el)
+# Test files.  TEST_FILES is the test-unit knob (see there), empty by
+# default so the runner picks the ERT suites itself; a wildcard here
+# made make hand it every test/test-*.el, scripts included (2026-12-09).
 TEST_SCRIPTS = $(wildcard test/*.sh bin/*.sh)
 
 # Documentation files
@@ -479,7 +480,7 @@ config:
 	@echo "  Version: $(VERSION)"
 	@echo "  Emacs: $(EMACS)"
 	@echo "  Source files: $(words $(EL_FILES)) files"
-	@echo "  Test files: $(words $(TEST_FILES)) files"
+	@echo "  Test files: $(words $(wildcard test/test-*.el)) files"
 	@echo "  Site lisp: $(EMACS_SITE_LISP)"
 	@echo "  Structure: Professional elisp project layout"
 

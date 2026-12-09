@@ -72,11 +72,20 @@
 EMACS-DIRECTORY is its `user-emacs-directory': a throwaway, so the
 grants, transcripts, sessions and timers a suite records never land
 in the user's own `~/.emacs.d' (`efrit-data-directory' and the
-session store are derived from it when efrit loads)."
+session store are derived from it when efrit loads).
+
+The suite's `temporary-file-directory' is the truename of the real
+one.  Fixtures are built with `make-temp-file' and compared against
+what the sandbox hands back, and the sandbox canonicalizes; on macOS
+the temporary directory sits under /var, a symlink to /private/var,
+and 26 tests in six suites failed on that alone (2026-12-09).  A
+suite that wants a symlink builds its own."
   (append (list (or (getenv "EFRIT_TEST_EMACS")
                     (expand-file-name invocation-name invocation-directory))
                 "-Q" "--batch"
-                "--eval" (format "(setq user-emacs-directory %S)" (file-name-as-directory emacs-directory)))
+                "--eval" "(setq temporary-file-directory (file-truename temporary-file-directory))"
+                "--eval" (format "(setq user-emacs-directory %S)"
+                                 (file-name-as-directory (file-truename emacs-directory))))
           (cl-mapcan (lambda (d) (list "-L" (expand-file-name d efrit-run-tests--repo)))
                      efrit-run-tests--load-path)
           (list "-l" "ert" "-l" file "-f" "ert-run-tests-batch-and-exit")))

@@ -115,10 +115,20 @@ ARGS: count (default 1, most `efrit-last-error-keep')."
 
 ;;;; Observing an evaluation
 
+(defconst efrit-eval-observe-ignored-buffers
+  '("*Native-compile-Log*" "*Async-native-compile-log*")
+  "Buffers Emacs itself writes to while code loads; not an evaluation's doing.
+Native compilation logs there whenever a newly loaded function gets a
+trampoline (2026-12-09: a defined tool's first call reported
+\"buffers changed: *Native-compile-Log*\").  `*Warnings*' stays
+reported: a warning raised by what was evaluated is the model's
+business.")
+
 (defun efrit-eval-observe (thunk)
   "Call THUNK; return (VALUE MESSAGES CHANGED-BUFFERS).
 MESSAGES are the `*Messages*' lines written during the call,
-CHANGED-BUFFERS the names of buffers whose text changed."
+CHANGED-BUFFERS the names of buffers whose text changed, less
+`*Messages*', hidden buffers and `efrit-eval-observe-ignored-buffers'."
   (let* ((msgbuf (messages-buffer))
          (msg-start (with-current-buffer msgbuf (point-max)))
          (ticks (mapcar (lambda (b) (cons b (buffer-chars-modified-tick b))) (buffer-list)))
@@ -130,7 +140,8 @@ CHANGED-BUFFERS the names of buffers whose text changed."
                            when (and (buffer-live-p b)
                                      (/= tick (buffer-chars-modified-tick b))
                                      (not (eq b msgbuf))
-                                     (not (string-prefix-p " " (buffer-name b))))
+                                     (not (string-prefix-p " " (buffer-name b)))
+                                     (not (member (buffer-name b) efrit-eval-observe-ignored-buffers)))
                            collect (buffer-name b))))
     (list value messages changed)))
 

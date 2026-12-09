@@ -219,6 +219,37 @@ the checkout."
       (should-error (efrit-sandbox-check 'write "~/.ssh/config") :type 'efrit-sandbox-denied)
       (should-not (gethash root efrit-sandbox--project-grants)))))
 
+(ert-deftest test-sb-always-deny-holds-through-a-symlink ()
+  "A protected name that is a symlink to an unprotected place stays denied.
+~/.ssh/config kept in a dotfiles checkout resolves to .../files/ssh_config,
+which no deny regexp matches; the sandbox checks canonical paths, so a
+write to it went through (2026-12-09, found by this suite on a Mac
+whose ~/.ssh/config is such a link).  The fixture is its own home."
+  (test-sb--in-project
+    (let* ((home (file-name-as-directory (make-temp-file "efrit-sb-home-" t)))
+           (dotfiles (expand-file-name "dotfiles/ssh_config" home))
+           (link (expand-file-name ".ssh/config" home))
+           (efrit-sandbox-request-function (lambda (_) 'project)))
+      (make-directory (file-name-directory dotfiles) t)
+      (make-directory (file-name-directory link) t)
+      (with-temp-file dotfiles (insert "Host *\n"))
+      (make-symbolic-link dotfiles link)
+      (unwind-protect
+          (progn
+            ;; the resolved path is the dotfiles file, and only the name says .ssh
+            (should (equal (efrit-sandbox-canonical link) (file-truename dotfiles)))
+            (should (efrit-sandbox--always-denied-name-p link))
+            (should-not (efrit-sandbox--always-denied-p (efrit-sandbox-canonical link)))
+            (should-error (efrit-sandbox-check 'write link) :type 'efrit-sandbox-denied)
+            (should-error (efrit-sandbox-check 'read link) :type 'efrit-sandbox-denied)
+            (should-not (efrit-sandbox-allowed-p 'read link))
+            (should-not (efrit-sandbox-expected-p 'read link root))
+            ;; and it never becomes an expected read by being listed
+            (let ((efrit-sandbox-expected-read-files (list link)))
+              (should-not (member (efrit-sandbox-canonical link)
+                                  (efrit-sandbox--expected-files efrit-sandbox-expected-read-files)))))
+        (delete-directory home t)))))
+
 (ert-deftest test-sb-remote-root-is-a-different-scope ()
   (test-sb--in-project
     (efrit-sandbox-grant 'write root 'session)
@@ -1264,7 +1295,9 @@ truename covers it (2026-10-15: mkdir old/files under ~/autodist ->
     (ignore-errors (efrit-sandbox-eval-form '(+ 1 1)))
     (should-not efrit-sandbox-eval--active)
     (should-not (rassq #'efrit-sandbox-eval--handler file-name-handler-alist))
-    (should (with-temp-buffer (insert-file-contents "/etc/hostname" nil 0 1) t))))
+    ;; a read outside the project, after the eval: /etc/hosts exists on
+    ;; every Unix (macOS has no /etc/hostname, 2026-12-09)
+    (should (with-temp-buffer (insert-file-contents "/etc/hosts" nil 0 1) t))))
 
 (provide 'test-sandbox)
 ;;; test-sandbox.el ends here

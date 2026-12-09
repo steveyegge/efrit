@@ -28,6 +28,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.3] - 2026-12-09
+
+### Security
+
+- A protected name that is a symlink to an unprotected place was not denied.  The sandbox checks `efrit-sandbox-always-deny` against canonical paths, and `~/.ssh/config` kept in a dotfiles checkout resolves to `.../files/ssh_config`, which no regexp matches: a write to `~/.ssh/config` went through to a grant prompt.  Every check now tests the name as given as well as its truename (`efrit-sandbox--always-denied-name-p`): `efrit-sandbox-check`, `efrit-sandbox-allowed-p`, `efrit-sandbox-expected-p`, the buffer check and the expected-read list.  Found by the test suite on a Mac whose `~/.ssh/config` is such a link.  The other direction (writing `files/ssh_config` by that name) is a repository edit and stays one.
+
+### Fixed
+
+- `efrit-doctor` reported "Cannot connect" for a reachable endpoint in an Emacs that had not opened a network connection yet: the TLS probe called `gnutls-boot-parameters` before `gnutls.el` was loaded (it is Lisp, loaded by the first stream, not by Emacs), and the void-function error landed in the connect handler.  Doctor requires `gnutls`.
+- eval's "buffers changed" line named `*Native-compile-Log*` on a native-compiling Emacs whenever a newly loaded function got a trampoline; the native-compilation logs are left out (`efrit-eval-observe-ignored-buffers`).  `*Warnings*` stays reported.
+- Package review's diff was empty under zsh: `efrit-package-review--diff` passed `-x *.elc` and the other exclusions to `diff-no-select`, which joins the switches into a shell command and quotes only the file names, so the user's shell saw a glob.  zsh refuses an unmatched glob and the whole "diff" was `no matches found: *.elc`; bash kept it literal by luck.  The patterns are shell-quoted.
+- `test-review`'s standing-instructions test read the developer's own `~/.claude/CLAUDE.md` (29 KB of it pushed the fixture's line past the cut); it binds `efrit-instructions-user-files` to nil.  `test-instructions`' total-cap test assumed short section headings; the headings carry the file's full path, and macOS temp paths are long enough to stub both sections.  Bodies 4000, cap 7000.
+- `make test-unit` on macOS: 26 tests in six suites (sandbox, permissions UI, review confidence, TRAMP paths, VCS, SVG header) failed because the temporary directory sits under `/var`, a symlink to `/private/var`.  Fixtures are built there with `make-temp-file` and compared with what the sandbox hands back, and the sandbox canonicalizes.  The runner now gives every suite the truename of the temporary directory; a suite that wants a symlink builds its own (`test-sandbox.el` does).
+- `make test-unit` ran every `test/test-*.el`, the four scripts without an `ert-deftest` included (`test-real-integration.el` calls the API at load, `test-todo-execution-workflow.el` loads a file that no longer exists, both reported as crashed suites): the Makefile defined `TEST_FILES` as a wildcard above the target's `TEST_FILES ?=`, so the runner's own selection never ran under make.  The wildcard is gone; `make test-unit TEST_FILES="test/test-api.el"` limits the run as documented.
+- `test-svg-header`: the header click test asked for a button by x alone, which is ambiguous once a long directory name makes the folder button on row 1 span the model button's x on row 0; it passes the row, as a real click does.
+
 ## [0.35.2] - 2026-12-09
 
 ### Fixed

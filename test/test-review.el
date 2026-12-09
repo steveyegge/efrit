@@ -721,7 +721,11 @@ advice, not a loop: the turn goes on and the third, acceptable batch runs."
   "The reviewer sees the user's AGENTS.md/CLAUDE.md block before the
 request, so an action those files call for on every turn is not
 rejected as unasked (2026-10-01: the work-log edit)."
-  (let ((dir (file-name-as-directory (make-temp-file "efrit-review-instr-" t))))
+  (require 'efrit-instructions)
+  ;; the developer's own ~/.claude/CLAUDE.md is not part of this test:
+  ;; 29 KB of it pushed the fixture's line past the cut (2026-12-09)
+  (let ((dir (file-name-as-directory (make-temp-file "efrit-review-instr-" t)))
+        (efrit-instructions-user-files nil))
     (unwind-protect
         (progn
           (with-temp-file (expand-file-name "CLAUDE.md" dir)

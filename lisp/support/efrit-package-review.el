@@ -150,10 +150,16 @@ be PKG-DIR yet; look in PKG-DIR first, with the usual names."
   "Unified diff from OLD-DIR to NEW-DIR as a string, through the `diff' library.
 Paths are shown relative to each tree, so the reviewer can name a file
 to open without the temp directory prefix.  Compiled and binary files
-are left out: noise in a review."
-  (let* ((switches (list "-ruN" "--minimal"
-                         "-x" "*.elc" "-x" "*.eln" "-x" "*.info"
-                         "-x" "*.png" "-x" "*.jpg" "-x" "*.gif" "-x" "*.gz"))
+are left out: noise in a review.
+
+`diff-no-select' joins the switches into one shell command and quotes
+only the file names, so each exclusion pattern is quoted here: bare,
+`*.elc' is a glob for the user's shell, and zsh (macOS) refuses an
+unmatched one outright (2026-12-09: \"no matches found: *.elc\" was
+the whole diff)."
+  (let* ((switches (cons "-ruN --minimal"
+                         (mapcar (lambda (pattern) (concat "-x " (shell-quote-argument pattern)))
+                                 '("*.elc" "*.eln" "*.info" "*.png" "*.jpg" "*.gif" "*.gz"))))
          (buf (diff-no-select (directory-file-name old-dir) (directory-file-name new-dir)
                               switches t (generate-new-buffer " *efrit-package-diff*"))))
     (unwind-protect

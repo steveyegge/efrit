@@ -307,12 +307,15 @@ first message creates the agent's session instead of refusing."
              (directory (car (rassq 'directory efrit-agent-settings--header-targets)))
              (mid (lambda (ext) (/ (+ (car ext) (cadr ext)) 2.0))))
         (should (numberp canvas))
-        ;; canvas units: each pill's middle is itself
-        (should (eq 'approval (efrit-agent-settings-header-target-at (funcall mid approval))))
-        (should (eq 'model (efrit-agent-settings-header-target-at (funcall mid model))))
-        ;; shown at twice the width: a screen x of 2*mid still lands on it
-        (should (eq 'approval (efrit-agent-settings-header-target-at (* 2 (funcall mid approval)) (* 2 canvas))))
-        (should (eq 'model (efrit-agent-settings-header-target-at (* 2 (funcall mid model)) (* 2 canvas))))
+        ;; canvas units: each pill's middle is itself.  The row goes
+        ;; with the x, as a real click's does: a long directory name
+        ;; makes the folder button on row 1 span the model's x on row 0
+        ;; (macOS temp dirs under /private/var/folders, 2026-12-09).
+        (should (eq 'approval (efrit-agent-settings-header-target-at (funcall mid approval) canvas 5 40)))
+        (should (eq 'model (efrit-agent-settings-header-target-at (funcall mid model) canvas 5 40)))
+        ;; shown at twice the size: a screen x of 2*mid still lands on it
+        (should (eq 'approval (efrit-agent-settings-header-target-at (* 2 (funcall mid approval)) (* 2 canvas) 10 80)))
+        (should (eq 'model (efrit-agent-settings-header-target-at (* 2 (funcall mid model)) (* 2 canvas) 10 80)))
         ;; without scaling, that screen x would miss or hit the wrong pill
         (should-not (eq 'approval (efrit-agent-settings-header-target-at (* 2 (funcall mid approval)))))
         ;; the row: the model button is on row 0, the folder button on
@@ -321,7 +324,7 @@ first message creates the agent's session instead of refusing."
         ;; opened the model menu), the folder's x on the top row is not
         ;; the folder.  A 40 px tall image: y 5 is row 0, y 35 row 1.
         (should (eq 'model (efrit-agent-settings-header-target-at (funcall mid model) canvas 5 40)))
-        (should-not (efrit-agent-settings-header-target-at (funcall mid model) canvas 35 40))
+        (should-not (eq 'model (efrit-agent-settings-header-target-at (funcall mid model) canvas 35 40)))
         (should (eq 'directory (efrit-agent-settings-header-target-at (funcall mid directory) canvas 35 40)))
         (should-not (eq 'directory (efrit-agent-settings-header-target-at (funcall mid directory) canvas 5 40)))
         ;; each button is a rounded box drawn before its row's text and a

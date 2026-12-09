@@ -682,6 +682,17 @@ An always-ask LINE is covered only by an exact (command . LINE) grant."
   (and (stringp target)
        (cl-some (lambda (re) (string-match-p re target)) efrit-sandbox-always-deny)))
 
+(defun efrit-sandbox--always-denied-name-p (target)
+  "Non-nil when TARGET matches `efrit-sandbox-always-deny' as named or as resolved.
+The checks on canonical paths see the truename, and a symlink out of
+a protected directory (~/.ssh/config kept in a dotfiles checkout)
+resolves to a path the regexps do not match.  The name the model
+used still says what it is after, so both spellings are tested
+\(2026-12-09: a write to ~/.ssh/config was not refused)."
+  (and (stringp target)
+       (or (efrit-sandbox--always-denied-p (expand-file-name target))
+           (efrit-sandbox--always-denied-p (efrit-sandbox-canonical target)))))
+
 (defun efrit-sandbox--canonical-target (cap target)
   "TARGET in the form grants are matched against: paths canonical, shell lines trimmed."
   (cond
@@ -693,9 +704,10 @@ An always-ask LINE is covered only by an exact (command . LINE) grant."
   "Non-nil if CAP on TARGET is covered by the scope for ROOT, without asking.
 For `shell', TARGET is the command line (or t for \"any command\")."
   (let* ((root (or root (efrit-sandbox-project-root)))
+         (denied (and (not (eq cap 'shell)) (efrit-sandbox--always-denied-name-p target)))
          (target (efrit-sandbox--canonical-target cap target)))
     (cond
-     ((and (not (eq cap 'shell)) (efrit-sandbox--always-denied-p target)) nil)
+     (denied nil)
      ;; a remote file: the host policy first.  `allow' needs no grant,
      ;; `deny' accepts none; `ask' and `once' fall through to the
      ;; explicit grants below (never to the project defaults)
@@ -759,7 +771,7 @@ an explicit grant (checked by `efrit-sandbox-check-buffer')."
      ;; (allow = free, anything else = a buffer grant is asked for)
      (let ((target (efrit-sandbox-buffer-target buffer)))
        (and (stringp target)
-            (not (efrit-sandbox--always-denied-p target))
+            (not (efrit-sandbox--always-denied-name-p target))
             (if (efrit-sandbox-remote-p target)
                 (eq (efrit-sandbox-remote-policy target 'read) 'allow)
               (efrit-sandbox--under-p target root))))
@@ -1159,13 +1171,16 @@ their own (mailcap, mime.types); the directories those live in
   :group 'efrit-sandbox)
 
 (defun efrit-sandbox--expected-files (option)
-  "The files OPTION (names or thunks) names, canonical, minus the always-denied."
-  (cl-remove-if #'efrit-sandbox--always-denied-p
-                (delq nil
-                      (mapcar (lambda (f) (and (stringp f) (efrit-sandbox-canonical f)))
-                              (cl-loop for x in option
-                                       for v = (if (functionp x) (ignore-errors (funcall x)) x)
-                                       if (listp v) append v else collect v)))))
+  "The files OPTION (names or thunks) names, canonical, minus the always-denied.
+A name is denied by what it says (~/.ssh/config) as well as by what it
+resolves to, see `efrit-sandbox--always-denied-name-p'."
+  (delq nil
+        (mapcar (lambda (f) (and (stringp f)
+                                 (not (efrit-sandbox--always-denied-name-p f))
+                                 (efrit-sandbox-canonical f)))
+                (cl-loop for x in option
+                         for v = (if (functionp x) (ignore-errors (funcall x)) x)
+                         if (listp v) append v else collect v))))
 
 (defun efrit-sandbox--housekeeping-directories ()
   "Where Emacs and its packages keep their own state, as a list of directories.
@@ -1378,9 +1393,11 @@ and the Emacs-does-it refusal does not apply."
 (defun efrit-sandbox-expected-p (cap target root)
   "Why CAP on TARGET is an expected request for ROOT, or nil when it is unusual.
 The reason is a short string for the transcript note."
-  (let ((target (efrit-sandbox--canonical-target cap target)))
+  (let ((denied (and (stringp target) (not (eq cap 'shell))
+                     (efrit-sandbox--always-denied-name-p target)))
+        (target (efrit-sandbox--canonical-target cap target)))
     (cond
-     ((and (stringp target) (efrit-sandbox--always-denied-p target)) nil)
+     (denied nil)
      ((and (stringp target) (efrit-sandbox-remote-p target)) nil)
      ;; the user named it in this turn's input: it is the work
      ((efrit-sandbox--mentioned-p cap target) "named in your request")
@@ -1587,7 +1604,9 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
                 (list (efrit-sandbox-request-create
                        :cap cap :target ctarget :tool tool
                        :detail (efrit-sandbox-shell-emacs-refusal ctarget)))))
-       ((and (not (eq cap 'shell)) (efrit-sandbox--always-denied-p ctarget))
+       ((and (not (eq cap 'shell))
+             (or (efrit-sandbox--always-denied-p ctarget)
+                 (efrit-sandbox--always-denied-name-p target)))
         (efrit-log 'warn "sandbox: %s on %s is always denied" cap ctarget)
         (signal 'efrit-sandbox-denied
                 (list (efrit-sandbox-request-create

@@ -66,7 +66,11 @@
 (declare-function efrit-sandbox-ui-prompt "efrit-sandbox-ui")
 (declare-function efrit-sandbox-store-file "efrit-sandbox-store")
 (declare-function efrit-sandbox-store-ensure-loaded "efrit-sandbox-store")
-(declare-function gnutls-boot-parameters "gnutls")
+;; `gnutls-boot-parameters' is Lisp in gnutls.el, loaded by the first
+;; network stream, not by Emacs itself: in a session that has not
+;; connected yet (or a batch one) the endpoint probe called it void and
+;; reported "Cannot connect" (2026-12-09, macOS test run).
+(require 'gnutls)
 
 (defvar efrit-api-auth-scheme)
 (defvar efrit-api-base-url)

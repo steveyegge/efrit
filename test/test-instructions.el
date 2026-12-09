@@ -143,15 +143,20 @@ scoped so nothing outside `top' is read."
       (should (< (length text) 600)))))
 
 (ert-deftest test-instr-total-cap-drops-least-specific-first ()
+  "Two 4000-character bodies under a 7000 cap: one section must go, and
+it is the less specific one.  Each section's heading carries the file's
+full path; the bodies are large enough that a long temporary directory
+(macOS: /private/var/folders/...) cannot tip the project section over
+the cap as well (2026-12-09, with 400 and 700)."
   (test-instr--with-tree
-    (test-instr--write (expand-file-name "AGENTS.md" org) (concat "ORG " (make-string 400 ?o)))
-    (test-instr--write (expand-file-name "CLAUDE.md" proj) (concat "PROJ " (make-string 400 ?p)))
-    (let* ((efrit-instructions-max-total-size 700)
+    (test-instr--write (expand-file-name "AGENTS.md" org) (concat "ORG " (make-string 4000 ?o)))
+    (test-instr--write (expand-file-name "CLAUDE.md" proj) (concat "PROJ " (make-string 4000 ?p)))
+    (let* ((efrit-instructions-max-total-size 7000)
            (text (efrit-instructions-text proj)))
       ;; the org section became a stub; the project section survived whole
       (should (string-match-p "\\[omitted: instructions block exceeds" text))
-      (should (string-match-p (make-string 400 ?p) text))
-      (should-not (string-match-p (make-string 400 ?o) text)))))
+      (should (string-match-p (make-string 4000 ?p) text))
+      (should-not (string-match-p (make-string 4000 ?o) text)))))
 
 (ert-deftest test-instr-prompt-includes-block ()
   "The command system prompt carries the assembled block."
