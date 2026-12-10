@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.7] - 2026-12-10
+
+Fourth live drive (laptop, 0.35.6): 95 PASS, 3 FAIL, 1 SKIP.  The
+missing diagnostics note, three drives running, is explained.
+
+### Fixed
+
+- **No new-diagnostics note on Emacs 30+ outside `trusted-content`.**  Since Emacs 30, `flymake--run-backend` refuses a backend on untrusted content, disables it and prints one line ("Disabling elisp-flymake-byte-compile in greet.el (untrusted content)"); the buffer shows nothing and efrit's note after an edit had nothing to report.  The drive's throwaway project is never trusted, so its deliberate typo never produced a diagnostic, whatever the wait.  `efrit-doctor` now warns when the project is not trusted content and says what to add to `trusted-content`; the note's record and debug line carry the disabled backends and `trusted-content-p`; the drive's step 11 trusts the drive's own project for the step.
+- The 1.5b live step (look-back under YOLO) is SKIP, not FAIL, when the model finishes under the iteration cap: no look-back ran, so there was no verdict to judge.
+
 ## [0.35.6] - 2026-12-10
 
 Third live drive (laptop, 0.35.5): 94 PASS, 4 FAIL, 1 SKIP, and the

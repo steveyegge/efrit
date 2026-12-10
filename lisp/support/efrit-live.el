@@ -548,11 +548,17 @@ live, step 1.2d), and nothing defers."
           (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (alist-get :stop-reason ev))
           (let ((verdicts (mapcar (lambda (e) (alist-get :verdict e)) (efrit-live-events 'look-back-verdict (efrit-live-session-id))))
                 (continued (length (efrit-live-events 'look-back-continued (efrit-live-session-id)))))
-            (efrit-live-check verdicts "no judge verdict under YOLO")
-            (efrit-live-check (= continued (cl-count 'continue verdicts))
-                              "continued %d times for verdicts %S" continued verdicts)
             (efrit-live-set-level 'verify)
-            (cons 'PASS (format "verdicts %S" verdicts))))
+            ;; a model that stays under the cap (fewer calls than asked,
+            ;; or several per round) gives the judge nothing to judge;
+            ;; that is the model's choice, not a failure (2026-12-10 live)
+            (if (and (null verdicts) (null (efrit-live-events 'look-back-start (efrit-live-session-id))))
+                (cons 'SKIP (format "no look-back: the model stayed under the cap with %d tool call(s)"
+                                    (length (efrit-live-tools))))
+              (efrit-live-check verdicts "no judge verdict under YOLO")
+              (efrit-live-check (= continued (cl-count 'continue verdicts))
+                                "continued %d times for verdicts %S" continued verdicts)
+              (cons 'PASS (format "verdicts %S" verdicts)))))
       (efrit-limits-reset-session))))
 
 (efrit-live-defstep "1.6" solo "guard: repeated failures get one PROCESS CHECK redirect"

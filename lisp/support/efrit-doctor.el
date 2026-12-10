@@ -479,7 +479,32 @@ carries a cache_control block, which is the caching probe."
                               "Anything outside the default scope is silently denied.  (require 'efrit-sandbox-ui) installs the prompt."
                               "Install prompt"
                               (lambda () (require 'efrit-sandbox-ui)
-                                (setq efrit-sandbox-request-function #'efrit-sandbox-ui-prompt))))))))
+                                (setq efrit-sandbox-request-function #'efrit-sandbox-ui-prompt))))
+        (efrit-doctor--check-trusted-content root)))))
+
+(declare-function trusted-content-p "files")
+
+(defun efrit-doctor--project-trusted-p (root)
+  "Non-nil when a file under ROOT counts as trusted content, or `n/a' before Emacs 30.
+Judged as `trusted-content-p' would judge a buffer visiting such a file."
+  (if (not (fboundp 'trusted-content-p))
+      'n/a
+    (with-temp-buffer
+      (let ((buffer-file-truename (file-truename (expand-file-name "efrit-doctor-probe.el" root))))
+        (and (trusted-content-p) t)))))
+
+(defun efrit-doctor--check-trusted-content (root)
+  "Warn when Emacs will not run Flymake's elisp backends on ROOT's files.
+Since Emacs 30 `flymake--run-backend' refuses a backend on untrusted
+content (`trusted-content-p'), disables it, and says so once in the
+echo area; the buffer shows no diagnostic, and efrit's new-diagnostics
+note after an edit has nothing to report.  Three live drives read that
+as a slow checker (2026-12-09/10)."
+  (when (eq nil (efrit-doctor--project-trusted-p root))
+    (efrit-doctor--warn (format "Not trusted content: %s" (abbreviate-file-name root))
+                        (concat "Emacs 30+ runs Flymake's elisp backends (byte-compile, checkdoc) only on files under `trusted-content', and disables them elsewhere with a one-line message.  "
+                                "Edits to .el files here come back without the new-diagnostics note and get_diagnostics sees nothing from Flymake.  "
+                                "If you trust this project, add its directory (with a trailing slash) to `trusted-content'."))))
 
 (defun efrit-doctor--check-review ()
   (efrit-doctor--layer "Review"

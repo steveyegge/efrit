@@ -153,8 +153,16 @@ on a moved line is not new)."
 The debug line says the same, but `*efrit-log*' rolls over in minutes
 under a test drive and the line was gone when it was wanted (2026-12-10).")
 
+(declare-function flymake-disabled-backends "flymake")
+(declare-function trusted-content-p "files")
+
 (defun efrit-diagnostics-baseline--checker-facts (buf)
-  "A plist of BUF's checker: which one, its backends, whether it still runs."
+  "A plist of BUF's checker: which one, its backends, which are disabled, whether it still runs.
+`:trusted' is `trusted-content-p' for BUF on an Emacs that has it
+\(30+): Flymake runs its elisp backends only on trusted content and
+disables them otherwise, with a message and nothing in the buffer.
+Three live drives read \"no diagnostics\" before that was seen
+\(2026-12-09/10: a throwaway project is not in `trusted-content')."
   (with-current-buffer buf
     (list :checker (cond ((bound-and-true-p flymake-mode) 'flymake)
                          ((bound-and-true-p flycheck-mode) 'flycheck)
@@ -163,6 +171,9 @@ under a test drive and the line was gone when it was wanted (2026-12-10).")
                            (bound-and-true-p flymake-diagnostic-functions))
                           ((bound-and-true-p flycheck-mode)
                            (bound-and-true-p flycheck-checker)))
+          :disabled (and (bound-and-true-p flymake-mode) (fboundp 'flymake-disabled-backends)
+                         (ignore-errors (flymake-disabled-backends)))
+          :trusted (if (fboundp 'trusted-content-p) (and (trusted-content-p) t) 'n/a)
           :running (efrit-diagnostics-baseline--checker-running-p))))
 
 (defun efrit-diagnostics-baseline-note (file)
@@ -197,9 +208,10 @@ A file with no baseline (created this turn) compares against nothing."
                               :new (mapcar #'cdr new))
                         facts))
           (when (fboundp 'efrit-log)
-            (efrit-log 'debug "diagnostics baseline: %s waited %.1fs; checker %s %S, still running %S, %d diagnostic(s), %d in the baseline, %d new"
+            (efrit-log 'debug "diagnostics baseline: %s waited %.1fs; checker %s %S, disabled %S, trusted %S, still running %S, %d diagnostic(s), %d in the baseline, %d new"
                        (file-name-nondirectory file) waited
-                       (plist-get facts :checker) (plist-get facts :backends) (plist-get facts :running)
+                       (plist-get facts :checker) (plist-get facts :backends)
+                       (plist-get facts :disabled) (plist-get facts :trusted) (plist-get facts :running)
                        (length now) (length (remq 'none base)) (length new)))
           (when new
             (format "\n[new diagnostics in %s since your first edit this turn (%d): %s%s]"

@@ -222,5 +222,27 @@ reported as unknown."
           ;; never leak the key value
           (should-not (string-match-p "not-a-key" (buffer-string))))))))
 
+(ert-deftest test-doctor-warns-when-the-project-is-not-trusted-content ()
+  "Emacs 30+ runs Flymake's elisp backends only under `trusted-content';
+a project outside it gets a warning that names the fix, and a project
+inside it gets none (the live drive's missing diagnostics note, 2026-12-10)."
+  (let ((root (file-name-as-directory (make-temp-file "efrit-doctor-trust-" t))))
+    (unwind-protect
+        (if (not (fboundp 'trusted-content-p))
+            (should (eq 'n/a (efrit-doctor--project-trusted-p root)))
+          (let ((trusted-content nil))
+            (should (eq nil (efrit-doctor--project-trusted-p root)))
+            (let ((efrit-doctor--findings nil))
+              (efrit-doctor--check-trusted-content root)
+              (message "doctor rows: %S" (mapcar #'cadr efrit-doctor--findings))
+              (should (cl-some (lambda (r) (and (eq (car r) 'warn) (string-match-p "Not trusted content" (cadr r))))
+                               efrit-doctor--findings))))
+          (let ((trusted-content (list (abbreviate-file-name (file-truename root)))))
+            (should (eq t (efrit-doctor--project-trusted-p root)))
+            (let ((efrit-doctor--findings nil))
+              (efrit-doctor--check-trusted-content root)
+              (should-not efrit-doctor--findings))))
+      (delete-directory root t))))
+
 (provide 'test-doctor)
 ;;; test-doctor.el ends here

@@ -58,6 +58,7 @@
 (defvar efrit-agent-buffer-name)
 (defvar efrit-default-model)
 (defvar efrit-diagnostics-baseline-last)
+(defvar trusted-content)                ; files.el, Emacs 30+
 (defvar efrit-api-streaming)
 (defvar efrit-agent-auto-show)
 (defvar efrit-agent--conversation-end)
@@ -2424,8 +2425,18 @@ was failing every time.)"
                  (length (alist-get 'frames e)) (alist-get 'recording (alist-get 'result r)))))))
   (efrit-testdrive--step 11 "The model asked to break greet.el gets the new diagnostic back in the edit result"
     (require 'efrit-diagnostics-baseline)
+    ;; Emacs 30+ runs Flymake's elisp backends only on trusted content
+    ;; and disables them otherwise ("Disabling elisp-flymake-byte-compile
+    ;; in greet.el (untrusted content)"), so a throwaway project never
+    ;; gets a diagnostic.  The drive's own files are trusted for the
+    ;; step: the binding covers the model's turn, which this step waits
+    ;; for.  Three drives read "no diagnostics" before this was seen.
     (let ((buf (find-file-noselect (efrit-testdrive--file "greet.el")))
-          (before (efrit-testdrive--file-text "greet.el")))
+          (before (efrit-testdrive--file-text "greet.el"))
+          ;; `trusted-content-p' compares abbreviated truenames, prefix
+          ;; on a trailing slash
+          (trusted-content (cons (abbreviate-file-name (file-name-as-directory (file-truename efrit-testdrive--root)))
+                                 (and (boundp 'trusted-content) (listp trusted-content) trusted-content))))
       (unwind-protect
           (progn
             (with-current-buffer buf
