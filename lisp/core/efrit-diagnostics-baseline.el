@@ -147,6 +147,24 @@ on a moved line is not new)."
       (error (when (fboundp 'efrit-log)
                (efrit-log 'warn "diagnostics baseline: %s" (error-message-string err)))))))
 
+(defvar efrit-diagnostics-baseline-last nil
+  "What the last note computed, for a report that outlives the log:
+\(:file :waited :checker :backends :running :diagnostics :baseline :new).
+The debug line says the same, but `*efrit-log*' rolls over in minutes
+under a test drive and the line was gone when it was wanted (2026-12-10).")
+
+(defun efrit-diagnostics-baseline--checker-facts (buf)
+  "A plist of BUF's checker: which one, its backends, whether it still runs."
+  (with-current-buffer buf
+    (list :checker (cond ((bound-and-true-p flymake-mode) 'flymake)
+                         ((bound-and-true-p flycheck-mode) 'flycheck)
+                         (t 'none))
+          :backends (cond ((bound-and-true-p flymake-mode)
+                           (bound-and-true-p flymake-diagnostic-functions))
+                          ((bound-and-true-p flycheck-mode)
+                           (bound-and-true-p flycheck-checker)))
+          :running (efrit-diagnostics-baseline--checker-running-p))))
+
 (defun efrit-diagnostics-baseline-note (file)
   "The diagnostics of FILE not in this turn's baseline, as a note string, or nil.
 A file with no baseline (created this turn) compares against nothing."
@@ -165,23 +183,24 @@ A file with no baseline (created this turn) compares against nothing."
             (revert-buffer t t t)))
         ;; the checker runs on an idle timer and reports when its
         ;; backends are done: start it now and wait for them
-        (let ((waited (if (> efrit-diagnostics-baseline-wait 0)
-                          (with-current-buffer buf
-                            (efrit-diagnostics-baseline--await-checker))
-                        0)))
-          (when (fboundp 'efrit-log)
-            (efrit-log 'debug "diagnostics baseline: %s waited %.1fs; checker %s, still running %S, %d diagnostic(s), %d in the baseline"
-                       (file-name-nondirectory file) waited
-                       (with-current-buffer buf
-                         (cond ((bound-and-true-p flymake-mode) "flymake")
-                               ((bound-and-true-p flycheck-mode) "flycheck")
-                               (t "none")))
-                       (with-current-buffer buf (efrit-diagnostics-baseline--checker-running-p))
-                       (length (efrit-diagnostics-baseline--read buf))
-                       (length (remq 'none (gethash key efrit-diagnostics-baseline--per-turn))))))
-        (let* ((base (gethash key efrit-diagnostics-baseline--per-turn))
+        (let* ((waited (if (> efrit-diagnostics-baseline-wait 0)
+                           (with-current-buffer buf
+                             (efrit-diagnostics-baseline--await-checker))
+                         0))
+               (base (gethash key efrit-diagnostics-baseline--per-turn))
                (now (efrit-diagnostics-baseline--read buf))
-               (new (cl-remove-if (lambda (d) (member (car d) base)) now)))
+               (new (cl-remove-if (lambda (d) (member (car d) base)) now))
+               (facts (efrit-diagnostics-baseline--checker-facts buf)))
+          (setq efrit-diagnostics-baseline-last
+                (append (list :file file :waited waited
+                              :diagnostics (mapcar #'cdr now) :baseline (remq 'none base)
+                              :new (mapcar #'cdr new))
+                        facts))
+          (when (fboundp 'efrit-log)
+            (efrit-log 'debug "diagnostics baseline: %s waited %.1fs; checker %s %S, still running %S, %d diagnostic(s), %d in the baseline, %d new"
+                       (file-name-nondirectory file) waited
+                       (plist-get facts :checker) (plist-get facts :backends) (plist-get facts :running)
+                       (length now) (length (remq 'none base)) (length new)))
           (when new
             (format "\n[new diagnostics in %s since your first edit this turn (%d): %s%s]"
                     (file-name-nondirectory file) (length new)

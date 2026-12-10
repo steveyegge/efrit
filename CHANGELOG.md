@@ -37,6 +37,7 @@ queue step that locked Emacs for two hours passed in under a minute.
 
 - The test drive's reconnect fake took the last message with `last`; the adapter hands the request's messages as a vector, so the answering call signalled and both parts of the step ended in `elisp-error`.  `seq-elt`.
 - efrit-live step 1.1 tells the model the file exists and not to ask which; a turn that still pauses on a question is reported as that question, not judged on the previous turn's answer (the check quoted section 13's reply).
+- The diagnostics note keeps what it computed in `efrit-diagnostics-baseline-last` (file, seconds waited, checker and its backends, diagnostics read, baseline, new), and the drive's step 11 prints it with `byte-compile-warnings` when the note is missing: `*efrit-log*` rolls over in minutes under a drive and the debug line was gone every time it was wanted.
 
 ## [0.35.5] - 2026-12-09
 

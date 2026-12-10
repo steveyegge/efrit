@@ -57,6 +57,7 @@
 (defvar efrit-project-root)
 (defvar efrit-agent-buffer-name)
 (defvar efrit-default-model)
+(defvar efrit-diagnostics-baseline-last)
 (defvar efrit-api-streaming)
 (defvar efrit-agent-auto-show)
 (defvar efrit-agent--conversation-end)
@@ -2439,8 +2440,13 @@ was failing every time.)"
                    (noted (cl-some (lambda (r) (and (stringp r) (string-match-p "new diagnostics in greet.el" r))) results)))
               (efrit-testdrive--check
                (and ev noted)
-               (format "%s; edit results with a diagnostics note: %s of %d" (efrit-testdrive--turn-note ev)
-                       (if noted "yes" "none") (length results)))))
+               ;; what the note saw is in the report: the log rolled over
+               ;; before it could be read (three drives, 2026-12-09/10)
+               (format "%s; edit results with a diagnostics note: %s of %d; the last note computed: %S; byte-compile-warnings %S"
+                       (efrit-testdrive--turn-note ev)
+                       (if noted "yes" "none") (length results)
+                       efrit-diagnostics-baseline-last
+                       (bound-and-true-p byte-compile-warnings)))))
         (with-temp-file (efrit-testdrive--file "greet.el") (insert before))
         (with-current-buffer buf (revert-buffer t t t))))))
 
