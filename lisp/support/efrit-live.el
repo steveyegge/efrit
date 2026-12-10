@@ -382,8 +382,14 @@ Returns the `turn-complete' event (its `:stop-reason' says which)."
   ;; which read tool the model picks is its business (2026-12-09 live:
   ;; file_info + project_files answered the question without read_file);
   ;; the step is about the Sources line naming one of the turn's results
-  (efrit-live-turn "What is in a.txt, and how many lines does it have? Answer in one sentence.")
-  (let ((tools (efrit-live-tools)))
+  (let ((ev (efrit-live-turn "Read the file a.txt in this project (it exists; do not ask which) and answer in one sentence: what it contains and how many lines it has."))
+        (tools (efrit-live-tools)))
+    ;; a turn paused on a question has no answer and no Sources line;
+    ;; say so, rather than judging the previous turn's answer (2026-12-10
+    ;; live: the model asked, and the check quoted section 13's reply)
+    (efrit-live-check (not (equal (alist-get :stop-reason ev) "waiting-for-user"))
+                      "the model asked instead of answering: %S; tools %S"
+                      (car (efrit-repl-session-pending-question (efrit-live-session))) tools)
     (efrit-live-check tools "the model answered with no tool at all")
     (let ((sources (efrit-live-events 'sources (efrit-live-session-id))))
       (efrit-live-check sources "no sources event; tools %S; answer: %s" tools

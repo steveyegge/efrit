@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.6] - 2026-12-10
+
+Third live drive (laptop, 0.35.5): 94 PASS, 4 FAIL, 1 SKIP, and the
+queue step that locked Emacs for two hours passed in under a minute.
+
+### Changed
+
+- The test drive's reconnect fake took the last message with `last`; the adapter hands the request's messages as a vector, so the answering call signalled and both parts of the step ended in `elisp-error`.  `seq-elt`.
+- efrit-live step 1.1 tells the model the file exists and not to ask which; a turn that still pauses on a question is reported as that question, not judged on the previous turn's answer (the check quoted section 13's reply).
+
 ## [0.35.5] - 2026-12-09
 
 From the second live test drive (laptop, real model, 93/5/1).  One

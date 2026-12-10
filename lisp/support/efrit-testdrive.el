@@ -1136,8 +1136,11 @@ was failing every time.)"
            ;; the fake answers with the capitalized word the latest user
            ;; line asks for (HOTEL in part 1, INDIA in part 2); a fake that
            ;; always said HOTEL failed part 2 on the reply (2026-12-09 drive)
+           ;; MESSAGES is the request's vector (the adapter's messages-fn),
+           ;; so `last' does not apply (2026-12-10 drive: elisp-error)
            (word-asked (lambda (messages)
-                         (let ((text (format "%S" (car (last messages)))))
+                         (let ((text (format "%S" (and (> (length messages) 0)
+                                                       (seq-elt messages (1- (length messages)))))))
                            (if (string-match "the word \\([A-Z]+\\)" text) (match-string 1 text) "HOTEL"))))
            (fake (lambda (_session messages callback)
                    (cl-incf calls)
