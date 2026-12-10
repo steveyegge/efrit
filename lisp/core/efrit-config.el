@@ -18,7 +18,7 @@
 
 ;;; Version Management
 
-(defconst efrit-version "0.35.4"
+(defconst efrit-version "0.35.5"
   "Version number of Efrit.
 This is the canonical version used throughout the project.
 Update this when releasing new versions.")
@@ -175,8 +175,12 @@ Set to 0 to disable this specific limit."
 
 ;;; Model Configuration
 
-(defcustom efrit-default-model "claude-sonnet-4-5-20250929"
-  "Default Claude model for all efrit operations."
+(defcustom efrit-default-model "claude-sonnet-5-5"
+  "Default Claude model for all efrit operations.
+A Messages API model id.  Gateways often take short aliases too
+\(\"sonnet\"); set one here when yours lists it (`efrit-select-model'
+shows what the endpoint offers), not for api.anthropic.com, which
+knows only the full ids."
   :type 'string
   :group 'efrit)
 

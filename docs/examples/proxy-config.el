@@ -40,8 +40,8 @@ Cache it if minting is slow; re-mint on a 401."
   ;; 'bearer sends Authorization: Bearer TOKEN and skips the sk- format check.
   (efrit-api-auth-scheme 'bearer)
   (efrit-api-key #'my-gateway-key)
-  ;; Gateways often use their own model ids.
-  (efrit-default-model "claude-sonnet-4-5")
+  ;; Gateways often use their own model ids, or short aliases ("sonnet").
+  (efrit-default-model "claude-sonnet-5-5")
   ;; Optional extra headers, e.g. for attribution/telemetry.
   (efrit-api-custom-headers '(("x-example-client" . "efrit")))
   ;; Flip to nil if the gateway rejects cache_control blocks

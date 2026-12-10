@@ -121,14 +121,15 @@ Returns the question ID for tracking responses."
         (efrit-agent--cancel-question-menu-timer)
         (setq efrit-agent--question-menu-timer
               (run-at-time 0 nil (lambda ()
-                                   (setq efrit-agent--question-menu-timer nil)
-                                   (when (buffer-live-p buf)
-                                     (with-current-buffer buf
-                                       ;; Answered meanwhile (from Lisp, a
-                                       ;; fast typist)?  Then no menu.
-                                       (when efrit-agent--pending-question
-                                         (efrit-agent--open-question-menu
-                                          question options efrit-agent--pending-question-multi)))))))))
+                                   (efrit-log-errors-with-backtrace "question menu timer"
+                                     (setq efrit-agent--question-menu-timer nil)
+                                     (when (buffer-live-p buf)
+                                       (with-current-buffer buf
+                                         ;; Answered meanwhile (from Lisp, a
+                                         ;; fast typist)?  Then no menu.
+                                         (when efrit-agent--pending-question
+                                           (efrit-agent--open-question-menu
+                                            question options efrit-agent--pending-question-multi))))))))))
     q-id))
 
 (defun efrit-agent--cancel-question-menu-timer ()
@@ -1189,10 +1190,11 @@ SESSION is the REPL session, STOP-REASON indicates why the turn ended."
           (when (efrit-agent-question-menu-available-p)
             (let ((buf buffer) (q (car parsed)) (opts (cdr parsed)))
               (run-at-time 0 nil (lambda ()
-                                   (when (and (buffer-live-p buf)
-                                              (buffer-local-value 'efrit-agent--pending-question buf))
-                                     (with-current-buffer buf
-                                       (efrit-agent--open-question-menu q opts)))))))))))
+                                   (efrit-log-errors-with-backtrace "prose-choice menu timer"
+                                     (when (and (buffer-live-p buf)
+                                                (buffer-local-value 'efrit-agent--pending-question buf))
+                                       (with-current-buffer buf
+                                         (efrit-agent--open-question-menu q opts))))))))))))
   ;; Reset prompt if we were waiting -- but keep the Answer: prompt when
   ;; the turn paused on request_user_input (ef-dcn).  This callback runs
   ;; from the API response handler, whose current buffer is NOT the agent

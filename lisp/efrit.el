@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Maintainer: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.35.4
+;; Version: 0.35.5
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience, ai, assistant, claude
 ;; URL: https://github.com/steveyegge/efrit
@@ -174,7 +174,7 @@ Use M-x efrit-help for more information."
       (insert "Configuration:\n\n")
       (insert "  Set ANTHROPIC_API_KEY environment variable, or:\n")
       (insert "  (setq efrit-api-key 'ANTHROPIC_API_KEY)  ; env var\n")
-      (insert "  (setq efrit-default-model \"claude-sonnet-4-5-20250929\")\n\n")
+      (insert "  (setq efrit-default-model \"claude-sonnet-5-5\")\n\n")
 
       (insert "For more information, see README.md and ARCHITECTURE.md\n")
       (goto-char (point-min))

@@ -708,8 +708,9 @@ The async API is now recommended for all use cases. Use `efrit-do-sync` only if 
 ## Configuration
 
 ```elisp
-;; Model selection (default: claude-sonnet-4-5-20250929)
-(setq efrit-default-model "claude-sonnet-4-5-20250929")
+;; Model selection (default: claude-sonnet-5-5).  A gateway may take
+;; a short alias such as "sonnet"; api.anthropic.com wants the full id.
+(setq efrit-default-model "claude-sonnet-5-5")
 
 ;; Max tokens per response
 (setq efrit-max-tokens 8192)

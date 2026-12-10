@@ -11,6 +11,8 @@
 
 ;;; Code:
 
+(require 'cl-lib)
+
 (defcustom efrit-log-level 'info
   "Minimum log level to record.
 Levels in order: debug, info, warn, error, none"
@@ -188,6 +190,67 @@ FORMAT-STRING and ARGS are as in efrit-log."
 (defun efrit-log-section (section-name)
   "Add a section separator to log output."
   (efrit-log 'info "=== %s ===" section-name))
+
+;;; Errors with their frames
+
+(defcustom efrit-log-backtrace-max-frames 24
+  "How many frames `efrit-log-backtrace-frames' keeps."
+  :type 'integer
+  :group 'efrit)
+
+(defun efrit-log-backtrace-frames (&optional after)
+  "The current backtrace as strings, innermost first.
+With AFTER, a function symbol on the stack, the frames down to AFTER's
+own are dropped, and so is the anonymous frame that called it: what
+remains starts at the caller's caller.  A handler that runs at the
+signal passes its own name and gets the frames from the signalling
+call outward.  Each evaluated call is printed with its arguments,
+cut at 200 columns; `efrit-log-backtrace-max-frames' caps the list."
+  (let ((out nil) (n 0) (skipping (and after t)) (drop-closure nil))
+    (mapbacktrace
+     (lambda (evald func args _flags)
+       (cond
+        (skipping
+         (when (eq func after) (setq skipping nil drop-closure t)))
+        ((and drop-closure (not (symbolp func)))
+         (setq drop-closure nil))
+        ((and (< n efrit-log-backtrace-max-frames)
+              (not (memq func '(efrit-log-backtrace-frames mapbacktrace signal handler-bind-1))))
+         (setq drop-closure nil)
+         (cl-incf n)
+         (push (if (and evald args)
+                   (truncate-string-to-width (format "%S" (cons func args)) 200 nil nil "…")
+                 (format "%S" (if (symbolp func) func (type-of func))))
+               out)))))
+    (nreverse out)))
+
+(defun efrit-log--error-with-frames (what err)
+  "Log ERR as WHAT at warn level with the frames from the signalling call outward.
+Called at the signal, from the handler `efrit-log-errors-with-backtrace' binds."
+  (efrit-log 'warn "%s: %s\n    %s" what (error-message-string err)
+             (mapconcat #'identity (efrit-log-backtrace-frames 'efrit-log--error-with-frames) "\n    ")))
+
+(defmacro efrit-log-errors-with-backtrace (what &rest body)
+  "Run BODY; an error that escapes it is logged as WHAT with its frames, then goes on.
+For code that runs off the command loop: a timer, a process sentinel,
+an event subscriber.  Emacs prints \"Error running timer: ...\" for
+those with no frames, and the log held nothing better (2026-12-09
+live drive: a `stringp nil' twice in a timer, source unknown).  The
+frames are taken at the signal, before the stack unwinds, so an
+inner `condition-case' or `ignore-errors' that handles the error
+shadows this and nothing is logged.  The frames need `handler-bind'
+\(Emacs 30); compiled on an older Emacs the error is logged without
+them.  WHAT is evaluated only when an error is logged."
+  (declare (indent 1) (debug (form body)))
+  (if (fboundp 'handler-bind)
+      `(handler-bind
+           ((error (lambda (err) (efrit-log--error-with-frames ,what err))))
+         ,@body)
+    `(condition-case err
+         (progn ,@body)
+       (error
+        (efrit-log 'warn "%s: %s" ,what (error-message-string err))
+        (signal (car err) (cdr err))))))
 
 ;;; Buffer management
 

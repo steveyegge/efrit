@@ -365,8 +365,11 @@ meanwhile."
           efrit-choice--on-answer on-answer)
     (efrit-choice--define-menu)
     (add-hook 'transient-post-exit-hook #'efrit-choice--deliver)
-    (run-at-time 0 nil (lambda () (condition-case err (call-interactively #'efrit-choice-menu)
-                                    (error (efrit-log 'warn "choice: %s" (error-message-string err))))))
+    (run-at-time 0 nil (lambda ()
+                         (condition-case nil
+                             (efrit-log-errors-with-backtrace "choice: the menu failed to open"
+                               (call-interactively #'efrit-choice-menu))
+                           (error nil))))
     t)))
 
 (defun efrit-choice-close ()

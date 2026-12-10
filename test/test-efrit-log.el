@@ -182,5 +182,38 @@
       (should (string-match-p "100%" (buffer-string))))
     (kill-buffer efrit-log-buffer)))
 
+;;; Errors with their frames
+
+(defun test-log--fail-deep (x)
+  "A named frame between the macro and the signal."
+  (string-width x))
+
+(ert-deftest test-log-errors-with-backtrace-logs-the-frames-and-resignals ()
+  "An error that escapes BODY is logged with the function that signalled it,
+then goes on to the caller.  An error BODY handles itself is not logged."
+  (let ((efrit-log-level 'debug)
+        (efrit-log-echo-level 'none)
+        (efrit-log-buffer "*efrit-test-log*"))
+    (when (get-buffer efrit-log-buffer)
+      (kill-buffer efrit-log-buffer))
+    (should-error (efrit-log-errors-with-backtrace "the opener"
+                    (test-log--fail-deep nil))
+                  :type 'wrong-type-argument)
+    (with-current-buffer efrit-log-buffer
+      (message "logged:\n%s" (buffer-string))
+      (should (string-match-p "WARN: the opener: Wrong type argument: stringp, nil" (buffer-string)))
+      (when (fboundp 'handler-bind)
+        ;; the first frame is the call that signalled, the next its caller
+        (should (string-match-p "stringp, nil\n    (string-width nil)\n    (test-log--fail-deep nil)"
+                                (buffer-string)))))
+    (kill-buffer efrit-log-buffer)
+    ;; handled inside: nothing logged
+    (should (eq 'handled (efrit-log-errors-with-backtrace "quiet"
+                           (condition-case nil (test-log--fail-deep nil) (error 'handled)))))
+    (should-not (and (get-buffer efrit-log-buffer)
+                     (with-current-buffer efrit-log-buffer
+                       (string-match-p "quiet" (buffer-string)))))
+    (when (get-buffer efrit-log-buffer) (kill-buffer efrit-log-buffer))))
+
 (provide 'test-efrit-log)
 ;;; test-efrit-log.el ends here

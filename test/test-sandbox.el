@@ -1010,6 +1010,45 @@ asked for ten).  The form's own walk still asks."
           (fmakunbound 'test-sb-hook-mode)
           (delete-directory outside t))))))
 
+(ert-deftest test-sb-eval-timers-during-the-forms-wait-are-not-the-form ()
+  "A timer that fires while the form sleeps runs on the eval's dynamic
+extent, but it is Emacs's code: a buffer switch it makes must not ask.
+The form's own switch after the sleep still asks (2026-12-09: a
+pre-redisplay hook of the user's entered a remote TRAMP buffer during
+the model's `sleep-for', the prompt opened from inside redisplay, and
+Emacs locked for two hours)."
+  (test-sb--in-project
+    (test-sb--with-buffers
+      (let* ((outside (make-temp-file "efrit-sb-wait-" t))
+             (a (test-sb--file-buffer (expand-file-name "a.txt" outside) "A"))
+             (asked nil)
+             (fired nil)
+             (efrit-sandbox-request-function (lambda (_req) (setq asked t) nil))
+             (timer nil))
+        (unwind-protect
+            (progn
+              (efrit-sandbox-grant 'elisp t 'session)
+              (setq timer (run-at-time 0.05 nil
+                                       (lambda ()
+                                         (with-current-buffer a
+                                           (setq fired (list buffer-file-name
+                                                             efrit-sandbox-eval--active))))))
+              (should (eq 'slept (efrit-sandbox-eval-form '(progn (sleep-for 0.3) 'slept))))
+              (should fired)
+              (message "timer during the wait saw: %S" fired)
+              (should (equal (car fired) (buffer-file-name a)))
+              (should-not (cadr fired))
+              (should-not asked)
+              ;; the form's own switch, after its own sleep, asks as before
+              (should-error (efrit-sandbox-eval-form
+                             `(progn (sleep-for 0.01)
+                                     (with-current-buffer ,(buffer-name a) (ignore buffer-file-name))))
+                            :type 'efrit-sandbox-denied)
+              (should asked))
+          (when timer (cancel-timer timer))
+          (kill-buffer a)
+          (delete-directory outside t))))))
+
 (define-globalized-minor-mode test-sb-global-pretty-mode prettify-symbols-mode
   (lambda () (prettify-symbols-mode 1)))
 

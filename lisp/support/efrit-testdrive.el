@@ -1133,14 +1133,20 @@ was failing every time.)"
            (efrit-reconnect-probe-function (lambda (cb) (funcall cb up)))
            (notes nil)
            (listener (lambda (e) (when (eq (alist-get :kind e) 'reconnect) (push (alist-get :text e) notes))))
-           (fake (lambda (_session _messages callback)
+           ;; the fake answers with the capitalized word the latest user
+           ;; line asks for (HOTEL in part 1, INDIA in part 2); a fake that
+           ;; always said HOTEL failed part 2 on the reply (2026-12-09 drive)
+           (word-asked (lambda (messages)
+                         (let ((text (format "%S" (car (last messages)))))
+                           (if (string-match "the word \\([A-Z]+\\)" text) (match-string 1 text) "HOTEL"))))
+           (fake (lambda (_session messages callback)
                    (cl-incf calls)
                    (if (<= calls fail-first)
                        (run-at-time 0 nil callback nil
                                     "the model's next turn failed.\nNo response within 300s (the connection stalled; the transfer was dropped)")
                      (run-at-time 0 nil callback
                                   (let ((r (make-hash-table :test 'equal)) (c (make-hash-table :test 'equal)))
-                                    (puthash "type" "text" c) (puthash "text" "HOTEL" c)
+                                    (puthash "type" "text" c) (puthash "text" (funcall word-asked messages) c)
                                     (puthash "content" (vector c) r) (puthash "stop_reason" "end_turn" r)
                                     (puthash "role" "assistant" r) r)
                                   nil)))))

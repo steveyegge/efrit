@@ -319,7 +319,7 @@ the input as a fresh turn only if it was not one of the options."
        (efrit-repl-session-set-status session 'working)
        (efrit-publish 'status `((:session-id . ,(efrit-repl-session-id session)) (:status . working)))
        (efrit-publish 'thinking-start `((:session-id . ,(efrit-repl-session-id session))
-                                        (:label . (if (eq outcome 'wait) "waiting for the connection..." "retrying..."))))
+                                        (:label . ,(if (eq outcome 'wait) "waiting for the connection..." "retrying..."))))
        t)
       (_
        (efrit-publish 'turn-complete `((:session-id . ,(efrit-repl-session-id session))

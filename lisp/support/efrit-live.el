@@ -379,14 +379,19 @@ Returns the `turn-complete' event (its `:stop-reason' says which)."
 (declare-function efrit-provenance-strip "efrit-provenance" (text))
 
 (efrit-live-defstep "1.1" solo "provenance: a tool-backed answer ends with a Sources line the note names"
+  ;; which read tool the model picks is its business (2026-12-09 live:
+  ;; file_info + project_files answered the question without read_file);
+  ;; the step is about the Sources line naming one of the turn's results
   (efrit-live-turn "What is in a.txt, and how many lines does it have? Answer in one sentence.")
-  (efrit-live-check (member "read_file" (efrit-live-tools)) "no read_file in the turn: tools %S" (efrit-live-tools))
-  (let ((sources (efrit-live-events 'sources (efrit-live-session-id))))
-    (efrit-live-check sources "no sources event; answer: %s" (truncate-string-to-width (efrit-live-last-answer) 120 nil nil "…"))
-    (let ((refs (alist-get :refs (car sources))))
-      (efrit-live-check (cl-some (lambda (r) (equal (plist-get r :tool) "read_file")) refs)
-                        "the Sources line names no read_file result: %S" refs)
-      (cons 'PASS (format "%d ref(s), %d dropped" (length refs) (alist-get :dropped (car sources)))))))
+  (let ((tools (efrit-live-tools)))
+    (efrit-live-check tools "the model answered with no tool at all")
+    (let ((sources (efrit-live-events 'sources (efrit-live-session-id))))
+      (efrit-live-check sources "no sources event; tools %S; answer: %s" tools
+                        (truncate-string-to-width (efrit-live-last-answer) 120 nil nil "…"))
+      (let ((refs (alist-get :refs (car sources))))
+        (efrit-live-check (cl-some (lambda (r) (member (plist-get r :tool) tools)) refs)
+                          "the Sources line names none of the turn's tools %S: %S" tools refs)
+        (cons 'PASS (format "tools %S, %d ref(s), %d dropped" tools (length refs) (alist-get :dropped (car sources))))))))
 
 (efrit-live-defstep "1.1b" solo "provenance: an answer with no tool has no Sources line"
   (efrit-live-turn "What is 2+2? Answer with the number only.")

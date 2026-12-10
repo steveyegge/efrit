@@ -104,6 +104,30 @@ an answer of abort clears the state."
       (efrit-unsubscribe 'note sub)
       (efrit-reconnect-reset id))))
 
+(ert-deftest test-reconnect-answer-through-the-repl-publishes-a-string-label ()
+  "`efrit-repl-loop-resume-after-reconnect-answer' tells the UI what it waits
+for; the label must be a string, not the form that computes one (2026-12-09
+live drive: `efrit-agent--on-thinking-start' failed on the quoted `if')."
+  (let* ((session (efrit-repl-session-create default-directory))
+         (id (efrit-repl-session-id session))
+         (efrit-reconnect-wait-poll-seconds 60)
+         (efrit-reconnect-probe-function (lambda (cb) (funcall cb nil)))
+         (labels nil)
+         (sub (lambda (e) (when (equal (alist-get :session-id e) id)
+                            (push (alist-get :label e) labels)))))
+    (efrit-subscribe 'thinking-start sub)
+    (unwind-protect
+        (progn
+          (efrit-reconnect-reset id)
+          (should (eq t (efrit-repl-loop-resume-after-reconnect-answer session "Keep waiting")))
+          (should (equal labels '("waiting for the connection...")))
+          (should (eq t (efrit-repl-loop-resume-after-reconnect-answer session "Retry now")))
+          (should (equal (car labels) "retrying..."))
+          (should (cl-every #'stringp labels))
+          (message "thinking-start labels: %S" labels))
+      (efrit-unsubscribe 'thinking-start sub)
+      (efrit-reconnect-reset id))))
+
 (ert-deftest test-reconnect-loop-keeps-the-turn-and-resends ()
   "Through the REPL loop: an api-call-fn that fails twice in transit then
 answers sees three calls with the same messages, the turn ends normally,

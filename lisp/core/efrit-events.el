@@ -549,11 +549,12 @@ event alist."
     (efrit-log 'debug "event %s %s" type (efrit-events--brief data))
     (dolist (fn (append (cdr (assq type efrit-events--subscribers))
                         (cdr (assq t efrit-events--subscribers))))
-      (condition-case err
-          (funcall fn event)
-        (error
-         (efrit-log 'warn "efrit event subscriber %S failed on %s: %s"
-                    fn type (error-message-string err)))))
+      ;; the frames are logged at the signal (Emacs 30+); the handler
+      ;; below only keeps one subscriber's failure from the others
+      (condition-case nil
+          (efrit-log-errors-with-backtrace (format "efrit event subscriber %S failed on %s" fn type)
+            (funcall fn event))
+        (error nil)))
     (efrit-events--track-idle event)
     event))
 

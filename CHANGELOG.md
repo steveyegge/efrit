@@ -28,6 +28,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.5] - 2026-12-09
+
+From the second live test drive (laptop, real model, 93/5/1).  One
+step locked Emacs for two hours; the fix and what it taught are the
+first entry.
+
+### Fixed
+
+- **A form's own wait is not the form.**  `efrit-sandbox-eval-form` let-binds `efrit-sandbox-eval--active` around the whole evaluation, and a `(sleep-for N)` in the model's form runs the user's timers and redisplay hooks on that extent.  A pre-redisplay hook of the user's configuration entered a remote TRAMP buffer; the buffer guard judged it as the model's sweep over remote buffers and signalled a refusal, from inside redisplay, on every redisplay for the length of the sleep: "Error running timer", `redisplay--pre-redisplay-functions:` errors, and an Emacs that answered nothing for two hours.  Two defenses.  The wait primitives (`sleep-for`, `sit-for`, `accept-process-output`, `read-event`, `read-char`, `redisplay`) are advised to clear the active flag for their duration: nothing of the form's runs while it waits, so nothing is lost (`efrit-sandbox-eval--guard-wait`).  And the buffer guard's list of Emacs's own switchers now includes `redisplay--pre-redisplay-functions` and `timer-event-handler`, which enter buffers themselves before any hook runs, for a wait the advice does not wrap.  A test fires a timer into a form's `sleep-for`; each defense passes it alone.
+- The connectivity question's answer crashed the agent buffer's spinner: `efrit-repl-loop-resume-after-reconnect-answer` published `thinking-start` with the `if` form that chooses the label instead of the label (a missing comma in a backquote).  `efrit-agent--on-thinking-start` failed with `stringp` on every Keep-waiting or Retry answer.  Test through the REPL path.
+- The new-diagnostics note after an edit polled the checker with `sit-for`, which returns at once while keyboard or mouse input is pending: with the user active the polls spun for the whole ceiling without reading the checker's process, and the note was missing again (both drive runs).  The polls are `accept-process-output`, which runs the sentinels and timers whatever the keyboard does; the ceiling is 5 s; a debug line says how long it waited, which checker it found and how many diagnostics it read.
+
+### Added
+
+- `efrit-log-errors-with-backtrace`: around code that runs off the command loop (a timer, an event subscriber), an error that escapes is logged with the frames from the signalling call outward, taken at the signal with `handler-bind` (Emacs 30+; on 29 the error is logged without frames), then goes on as before.  The drive's `Error running timer: (wrong-type-argument stringp nil)` twice after a deferred-permission answer has no frames anywhere; the question-menu timers, the chooser's opener and `efrit-publish`'s subscriber calls carry the macro now, so the next one names its function.
+
+### Changed
+
+- The shipped default model is `claude-sonnet-5-5` (`efrit-default-model`, the fallback list, README, the setup snippet, the proxy example).  A gateway alias such as `sonnet` is a per-configuration choice: the model menu lists what the endpoint offers.
+- The test drive's reconnect step: the fake model answers with the word the latest user line asks for, so part 2 ("INDIA") is judged on its own reply rather than part 1's "HOTEL".
+- efrit-live step 1.1 accepts any tool-backed turn (the model answered with `file_info` and `project_files`, not `read_file`); the check is that the Sources line names one of the turn's tools.
+
 ## [0.35.4] - 2026-12-09
 
 From the first live test drive (laptop, real model, 88/10/1).  Six of

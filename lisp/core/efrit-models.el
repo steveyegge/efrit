@@ -54,8 +54,8 @@
   :prefix "efrit-models-")
 
 (defcustom efrit-models-fallback
-  '("claude-sonnet-4-5" "claude-opus-4-1" "claude-sonnet-4-20250514"
-    "claude-3-7-sonnet-latest" "claude-3-5-haiku-latest")
+  '("claude-sonnet-5-5" "claude-sonnet-5" "claude-opus-5-5" "claude-haiku-4-5"
+    "claude-sonnet-4-5" "claude-opus-4-1")
   "Model ids offered when the endpoint has no /v1/models.
 Anthropic's public ids; gateways frequently use different ones, so
 this is only a starting point for `efrit-select-model'."

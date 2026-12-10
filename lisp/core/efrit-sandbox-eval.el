@@ -822,7 +822,17 @@ own code never calls them."
                                             ;; the user's file buffers (2026-10-22)
                                             ding pulse-faces pulse-momentary-highlight-region
                                             flash-echo-area-bell-function flash-face-bell-function
-                                            redisplay force-mode-line-update)))
+                                            redisplay force-mode-line-update
+                                            ;; redisplay enters each window's buffer itself
+                                            ;; before it runs `pre-redisplay-functions', and
+                                            ;; a timer's function is applied, not hooked:
+                                            ;; neither reaches `run-hooks'.  The wait advice
+                                            ;; (`efrit-sandbox-eval--guard-wait') stands the
+                                            ;; guards down during the form's own waits; this
+                                            ;; covers a wait that advice does not wrap
+                                            ;; (2026-12-09: a two-hour lock from a user hook
+                                            ;; entering a TRAMP buffer during `sleep-for')
+                                            redisplay--pre-redisplay-functions timer-event-handler)))
                       (setq found func))))
     found))
 
@@ -978,6 +988,28 @@ variable second, so both are checked."
             (signal 'efrit-sandbox-denied (list req)))))))
   (apply orig args))
 
+;;;; Waits: the guards stand down while the form sleeps
+
+(defconst efrit-sandbox-eval--wait-fns
+  '(sleep-for sit-for accept-process-output read-event read-char redisplay)
+  "Primitives that pause the form and run Emacs meanwhile.
+While they wait, timers, process filters and redisplay hooks run on
+the eval's dynamic extent; none of that is the form's code.")
+
+(defun efrit-sandbox-eval--guard-wait (orig &rest args)
+  "Around a wait primitive inside an eval: the guards are off for its duration.
+`efrit-sandbox-eval--active' is let-bound around the whole form, so an
+idle timer or a pre-redisplay hook that fired during the form's
+`sleep-for' was judged as the model: a hook of the user's own entered
+a remote TRAMP buffer, the buffer guard raised a request for it, the
+prompt opened from inside redisplay, and Emacs locked for two hours
+\(2026-12-09 live drive).  Nothing the form itself does runs during
+its own wait, so nothing is lost by standing down."
+  (if efrit-sandbox-eval--active
+      (let ((efrit-sandbox-eval--active nil))
+        (apply orig args))
+    (apply orig args)))
+
 (defun efrit-sandbox-eval--guard-advice (name orig &rest args)
   "Around an advice installer NAME: refuse it during an eval.
 Advising any function from eval_sexp can defeat the sandbox; stubbing
@@ -1059,7 +1091,10 @@ forbidden symbol `advice-add' does internally."
         (put wrapper 'function-documentation
              (format "The eval sandbox's advice-installer guard around `%s'." fn)))
       (unless (advice-member-p wrapper fn)
-        (advice-add fn :around wrapper)))))
+        (advice-add fn :around wrapper))))
+  (dolist (fn efrit-sandbox-eval--wait-fns)
+    (unless (advice-member-p #'efrit-sandbox-eval--guard-wait fn)
+      (advice-add fn :around #'efrit-sandbox-eval--guard-wait))))
 
 (defcustom efrit-sandbox-eval-detail-max-chars 1200
   "Longest form shown in the sandbox prompt; longer ones are cut with a note."
