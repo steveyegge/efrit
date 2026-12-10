@@ -259,6 +259,15 @@ Worded so `efrit-reconnect-transient-p' matches it: a gateway that
 dropped the stream mid-way answers this way, and the request is worth
 sending again (superchat's `empty' failure kind, 0.33.0).")
 
+(defconst efrit-loop-refusal-error
+  "the route refused this request before generating anything (stop_reason refusal): its content filter judged the conversation, not efrit. Rephrase the request, or start a new session; the same request would be refused again"
+  "The error text a pre-generation refusal is turned into.
+Worded to miss `efrit-reconnect-transient-p': the same request gets
+the same answer, so it is not retried.  `efrit-api' already retries
+once with the system prompt inlined for routes that refuse any
+request carrying one (`efrit-api-inline-system-on-refusal'); this is
+the refusal that remains after that.")
+
 (defconst efrit-loop-empty-response-limit 3
   "Consecutive empty responses to one session's request before the turn ends.
 The first two are retried as failures in transit (a gateway that drops
@@ -306,6 +315,18 @@ empty response counts as a failure in transit (0.33.0)."
      (lambda (response error)
        (let ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session)))
          (cond
+          ;; A refusal before generation (stop_reason "refusal", no
+          ;; content, back in a second) is the route's content filter
+          ;; judging the conversation; the same request gets the same
+          ;; answer, so it is not retried as an empty reply was (2026-12-10
+          ;; live, phase 2: three identical refusals and a 180 s wait for
+          ;; nothing).  The message names it; "refused" misses the
+          ;; reconnect classifier.
+          ((and (not error) (efrit-api--refused-p response))
+           (efrit-log 'warn "%s %s: the route refused the request before generating (stop_reason refusal); the turn ends"
+                      (efrit-loop-adapter-name adapter) session-id)
+           (efrit-loop--forget-empty-responses session-id)
+           (setq error efrit-loop-refusal-error response nil))
           ((and (not error) (efrit-loop--empty-response-p response))
            (if (efrit-loop--note-empty-response session-id)
                ;; the same request answered empty again: ending the turn

@@ -167,9 +167,14 @@ CONTENT is a vector of content blocks."
   (efrit-loop-execute-tools session efrit-do-async--adapter content))
 
 (defun efrit-do-async--on-api-error (session error)
-  "Handle API ERROR for SESSION."
+  "Handle API ERROR for SESSION: the engine's api-error exit.
+It skips `efrit-loop--finish', which publishes turn-complete, so the
+event is published here (as `efrit-repl-loop--on-api-error' does)."
   (let ((session-id (efrit-session-id session)))
     (efrit-log 'error "Session %s: API error: %s" session-id error)
+    (efrit-publish 'turn-complete `((:session-id . ,session-id)
+                                    (:stop-reason . "api-error")
+                                    (:error-message . ,(format "%s" error))))
     (efrit-publish 'thinking-stop `((:session-id . ,(efrit-session-id session))))
 
     ;; Fire error event

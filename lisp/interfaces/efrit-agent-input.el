@@ -403,7 +403,7 @@ Shows context about what input is expected."
 
 (defvar-local efrit-agent-input-prompt-function nil
   "When non-nil, a function of no arguments returning this buffer's idle input prompt.
-Nil: "> ".  A buffer that shows another Emacs's session names the
+Nil: `> '.  A buffer that shows another Emacs's session names the
 host in its prompt (efrit-sync) and keeps it after a question.")
 
 (defun efrit-agent--reset-input-prompt ()

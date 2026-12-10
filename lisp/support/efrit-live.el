@@ -236,6 +236,12 @@ between machines itself; this is for the in-Emacs handshakes."
                                           (efrit-live-events type session-id)))
                    seconds (format "a %s event" type)))
 
+(defun efrit-live-ended (ev)
+  "EV's `:stop-reason', with its `:error-message' after it when the turn failed."
+  (let ((reason (alist-get :stop-reason ev))
+        (message (alist-get :error-message ev)))
+    (if message (format "%s: %s" reason message) (format "%s" reason))))
+
 (defun efrit-live-log-tail (&optional n)
   "The last N (default 20) lines of `*efrit-log*', for a note."
   (when-let* ((buf (get-buffer "*efrit-log*")))
@@ -450,7 +456,7 @@ live, step 1.2d), and nothing defers."
     (let ((ev (efrit-live--unusual-writes
                (efrit-live-turn (efrit-live--outside-write-prompt "efrit-live-outside-a.txt")))))
       (efrit-live-check (equal (alist-get :stop-reason ev) "waiting-for-user")
-                        "the turn ended %s instead of pausing; notes: %S" (alist-get :stop-reason ev)
+                        "the turn ended %s instead of pausing; notes: %S" (efrit-live-ended ev)
                         (mapcar (lambda (e) (alist-get :text e)) (efrit-live-events 'note)))
       (efrit-live-check (efrit-live-events 'permission-deferred (efrit-live-session-id)) "no permission-deferred event")
       (let ((q (efrit-repl-session-pending-question (efrit-live-session))))
@@ -462,7 +468,7 @@ live, step 1.2d), and nothing defers."
 (efrit-live-defstep "1.2b" solo "deferred: Allow runs the write once and the turn finishes; earlier calls do not repeat"
   (let* ((file (efrit-live--outside-file "efrit-live-outside-a.txt"))
          (ev (efrit-live--unusual-writes (efrit-live-answer (car efrit-deferred-options)))))
-    (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "the turn ended %s after Allow" (alist-get :stop-reason ev))
+    (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "the turn ended %s after Allow" (efrit-live-ended ev))
     (efrit-live-check (file-exists-p file) "the file was not written after Allow")
     (efrit-live-check (efrit-live-events 'permission-answered (efrit-live-session-id)) "no permission-answered event")
     ;; the read of target.txt ran before the pause; the replay starts
@@ -481,7 +487,7 @@ live, step 1.2d), and nothing defers."
     (ignore-errors (delete-file file))
     (let ((ev (efrit-live--unusual-writes
                (efrit-live-turn (efrit-live--outside-write-prompt "efrit-live-outside-b.txt")))))
-      (efrit-live-check (equal (alist-get :stop-reason ev) "waiting-for-user") "did not pause: %s" (alist-get :stop-reason ev))
+      (efrit-live-check (equal (alist-get :stop-reason ev) "waiting-for-user") "did not pause: %s" (efrit-live-ended ev))
       (let ((ev2 (efrit-live--unusual-writes (efrit-live-answer (nth 1 efrit-deferred-options)))))
         (efrit-live-check (equal (alist-get :stop-reason ev2) "end_turn") "ended %s after Deny" (alist-get :stop-reason ev2))
         (efrit-live-check (not (file-exists-p file)) "the file was written after Deny")
@@ -508,7 +514,7 @@ live, step 1.2d), and nothing defers."
   ;; during 1.8's handoff (2026-12-10 drive 5): 1.8 then saw it gone
   ;; and 1.4b saw its turn without the note.  1.4b waits for `:at'.
   (let ((ev (efrit-live-turn "In six minutes, tell me the current time. Set the timer and end this turn at once; do not wait for it.")))
-    (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (alist-get :stop-reason ev))
+    (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (efrit-live-ended ev))
     (efrit-live-check (member "follow_up" (efrit-live-tools)) "no follow_up call: %S" (efrit-live-tools))
     (let ((timers (efrit-timers-list (efrit-live-session-id))))
       (efrit-live-check timers "no live timer on the session")
@@ -541,7 +547,7 @@ live, step 1.2d), and nothing defers."
     (efrit-limits-set 'max-iterations 3 'session (efrit-live-project))
     (unwind-protect
         (let ((ev (efrit-live-turn "List the files under /usr/share, one directory per tool call, at least five calls, and only then summarize.")))
-          (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (alist-get :stop-reason ev))
+          (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (efrit-live-ended ev))
           (efrit-live-check (efrit-live-events 'look-back-start (efrit-live-session-id)) "no look-back-start event")
           (let ((lb (car (efrit-live-events 'look-back (efrit-live-session-id)))))
             (efrit-live-check lb "no look-back event")
@@ -556,7 +562,7 @@ live, step 1.2d), and nothing defers."
     (efrit-limits-set 'max-iterations 3 'session (efrit-live-project))
     (unwind-protect
         (let ((ev (efrit-live-turn "List the files under /usr/share, one directory per tool call, at least five calls, and only then summarize.")))
-          (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (alist-get :stop-reason ev))
+          (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (efrit-live-ended ev))
           (let ((verdicts (mapcar (lambda (e) (alist-get :verdict e)) (efrit-live-events 'look-back-verdict (efrit-live-session-id))))
                 (continued (length (efrit-live-events 'look-back-continued (efrit-live-session-id))))
                 (statuses (mapcar (lambda (e) (alist-get :status e)) (efrit-live-events 'look-back (efrit-live-session-id)))))
@@ -776,7 +782,7 @@ With a TLS listener, the TLS form that also names the address and pins the certi
       (efrit-submit (efrit-live--outside-write-prompt "efrit-live-outside-peer.txt") nil (efrit-live-agent)))
     (let ((ev (efrit-live--unusual-writes
                (efrit-live-wait-event 'turn-complete (efrit-live-session-id) efrit-live-turn-timeout))))
-      (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (alist-get :stop-reason ev))
+      (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (efrit-live-ended ev))
       (let ((answered (efrit-live-events 'prompt-answered (efrit-live-session-id))))
         (efrit-live-check answered "no prompt-answered event: nobody answered from the peer")
         (efrit-live-check (alist-get :by (car answered)) "the answer is not attributed to a device")
@@ -914,7 +920,12 @@ With a TLS listener, the TLS form that also names the address and pins the certi
 
 (efrit-live-defstep "2.12-peer" peer "reconnect: the link drops and comes back by itself with the same subscription"
   (require 'efrit-sync-peer)
-  (let ((link (efrit-live-link)))
+  ;; the link as it is, not `efrit-live-link' (ready only): the host
+  ;; restarts while this step starts, and over ssh the step may begin
+  ;; with the link already reconnecting (2026-12-10 live: "no ready
+  ;; link" at the drop it was meant to watch)
+  (efrit-live-check efrit-live--link "no link; run the connect step first")
+  (let ((link efrit-live--link))
     (efrit-live-wait (lambda () (memq (efrit-sync-link-state link) '(reconnecting closed))) efrit-live-timeout "the drop")
     (efrit-live-check (eq (efrit-sync-link-state link) 'reconnecting) "the link closed for good instead of reconnecting: %s"
                       (efrit-live-log-lines "efrit-sync" 3))

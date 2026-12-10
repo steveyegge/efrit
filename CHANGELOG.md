@@ -28,6 +28,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.11] - 2026-12-10
+
+Live phase 2, third run: pairing, connect, session list, subscribe,
+watch and drive pass; the approval step (2.8) and the reconnect step
+(2.12) found the items below.
+
+### Fixed
+
+- `efrit-agent-input.el` did not load on Emacs 30.1: the docstring of `efrit-agent-input-prompt-function` quoted the prompt as `"> "` with bare double quotes, which ends the string, so `defvar-local` got five arguments.  Emacs 32 tolerates the extra ones; 30 refuses the file at eager macro-expansion, and with it every `(require 'efrit-agent)`.  Found by the Linux peer's first `efrit-agent-mode`.  A reader-level check over every file finds no other over-long `defvar`/`defconst`/`defvar-local`.
+- A response with `stop_reason` `refusal` and no content (the route's content filter judged the conversation before generating; back in a second, `out=0`) was treated as an empty reply and so as a transport failure: retried twice, then ended as "the model returned nothing 3 times".  The same request gets the same answer.  The loop now ends the turn at once with a message that names the refusal and says to rephrase or start a new session; `efrit-reconnect` does not retry it.  Test `test-repl-loop-refusal-ends-the-turn-at-once`.
+- A turn that ended in an API error published no `turn-complete` event (only the cancelled-request path did).  Subscribers that wait for the end of a turn (the test drive, efrit-gnus's batch driver, efrit-live) waited out their timeout: the live 2.8 host step sat 180 s after a 25 s refusal.  Both adapters (`efrit-repl-loop--on-api-error`, `efrit-do-async--on-api-error`) now publish `turn-complete` with `:stop-reason "api-error"` and `:error-message`.  The elisp-error finish, whose event the engine publishes, goes through `efrit-repl-loop--fail-turn` and publishes no second one.  Test `test-repl-loop-api-error-fails-turn` checks the event.
+- Live step 2.12-peer failed with "no ready link" when the host restarted before the peer step started (the step took the link through `efrit-live-link`, which requires `ready`).  It now takes the link as it is and waits for the drop or the reconnect from there.
+
+### Changed
+
+- Live harness: step messages that report how a turn ended append the turn's `:error-message` (`efrit-live-ended`), so a refused or failed turn reads "api-error: the route refused this request ..." in the report instead of "api-error".
+
 ## [0.35.10] - 2026-12-10
 
 Live phase 2 began: the laptop hosts, a bare peer Emacs on a Linux

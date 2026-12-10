@@ -378,16 +378,51 @@ The error text must not read as transient to efrit-reconnect."
         (should-not (efrit-reconnect-transient-p final))
         (should-not (equal "never sent" (efrit-repl-session-last-answer session)))))))
 
+(ert-deftest test-repl-loop-refusal-ends-the-turn-at-once ()
+  "A response with stop_reason refusal and no content is the route's
+content filter, not transit: no retry, the turn ends as an API error
+whose text names the refusal (2026-12-10 live, phase 2: three identical
+refusals, then a 180 s wait for a prompt that could not come)."
+  (require 'efrit-reconnect)
+  (let ((session (efrit-repl-session-create)) (reason nil) (retries nil) (final nil))
+    (cl-letf (((symbol-function 'efrit-reconnect-handle-failure)
+               (lambda (_id error retry _ask)
+                 (if (efrit-reconnect-transient-p error)
+                     (progn (push error retries) (funcall retry) t)
+                   (setq final error)
+                   nil))))
+      (test-repl-loop--with-mocks
+          (list (test-repl-loop--make-response (vector) "refusal")
+                (test-repl-loop--make-response (vector (test-repl-loop--make-text "never sent")) "end_turn"))
+          "ok"
+        (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+        (should (equal reason "api-error"))
+        (should (= 0 (length retries)))
+        (should (string-match-p "stop_reason refusal" final))
+        (should-not (efrit-reconnect-transient-p final))
+        (should-not (equal "never sent" (efrit-repl-session-last-answer session)))))))
+
 (ert-deftest test-repl-loop-api-error-fails-turn ()
-  "An API error ends the turn with the api-error reason."
-  (let ((session (efrit-repl-session-create))
-        (turn-reason nil))
-    (test-repl-loop--with-mocks (list) "unused"
-      ;; Empty queue makes the stubbed API call report an error
-      (efrit-repl-continue session "hello"
-                           (lambda (_s reason) (setq turn-reason reason)))
-      (should (equal turn-reason "api-error"))
-      (should-not (efrit-repl-loop-active-p session)))))
+  "An API error ends the turn with the api-error reason, and publishes
+one turn-complete that carries the error (subscribers waited for it
+in vain before 0.35.11)."
+  (let* ((session (efrit-repl-session-create))
+         (turn-reason nil)
+         (seen nil)
+         (listener (lambda (e) (when (equal (alist-get :session-id e) (efrit-repl-session-id session))
+                                 (push e seen)))))
+    (efrit-subscribe 'turn-complete listener)
+    (unwind-protect
+        (test-repl-loop--with-mocks (list) "unused"
+          ;; Empty queue makes the stubbed API call report an error
+          (efrit-repl-continue session "hello"
+                               (lambda (_s reason) (setq turn-reason reason)))
+          (should (equal turn-reason "api-error"))
+          (should-not (efrit-repl-loop-active-p session))
+          (should (= 1 (length seen)))
+          (should (equal "api-error" (alist-get :stop-reason (car seen))))
+          (should (stringp (alist-get :error-message (car seen)))))
+      (efrit-unsubscribe 'turn-complete listener))))
 
 (ert-deftest test-repl-loop-session-complete-ends-turn ()
   "A session_complete tool result ends the turn with its reason."

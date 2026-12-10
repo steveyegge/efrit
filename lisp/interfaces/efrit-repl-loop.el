@@ -412,24 +412,37 @@ SESSION's code (`efrit-repl-loop--with-session')."
         (setf (efrit-repl-session-buffer session) nil)))))
 
 (defun efrit-repl-loop--on-api-error (session error)
-  "Handle API ERROR for REPL SESSION.
+  "Handle API ERROR for REPL SESSION: the engine's api-error exit.
 A cancelled streaming request arrives here as \"interrupted\" and is
-a user action, not a failure."
+a user action, not a failure.  This path skips `efrit-loop--finish',
+which is what publishes turn-complete; subscribers (the test drive,
+efrit-gnus's batch driver, efrit-live) must still hear that the turn
+ended.  The failed turn published none until 0.35.11: a route
+refusal left the live harness waiting out its timeout for an end that
+had come."
   (if (equal error "interrupted")
       (progn
         (efrit-log 'info "REPL session %s: request cancelled by user"
                    (efrit-repl-session-id session))
-        ;; This path skips `efrit-loop--finish', which is what publishes
-        ;; turn-complete; subscribers (the test drive, efrit-gnus's
-        ;; batch driver) must still hear that the turn ended
         (efrit-publish 'turn-complete
                        `((:session-id . ,(efrit-repl-session-id session))
                          (:stop-reason . "interrupted")))
         (efrit-repl-loop--end-turn session "interrupted"))
-    (efrit-log 'error "REPL session %s: API error: %s"
-               (efrit-repl-session-id session) error)
-    (efrit-repl-loop--display-error session (efrit-repl-loop--explain-api-error error))
-    (efrit-repl-loop--end-turn session "api-error")))
+    (efrit-publish 'turn-complete
+                   `((:session-id . ,(efrit-repl-session-id session))
+                     (:stop-reason . "api-error")
+                     (:error-message . ,(format "%s" error))))
+    (efrit-repl-loop--fail-turn session error)))
+
+(defun efrit-repl-loop--fail-turn (session error)
+  "End REPL SESSION's turn as failed with ERROR shown in its buffer.
+The turn-complete event is the caller's: the engine published it
+before an elisp-error finish, `efrit-repl-loop--on-api-error' does
+for an API error."
+  (efrit-log 'error "REPL session %s: API error: %s"
+             (efrit-repl-session-id session) error)
+  (efrit-repl-loop--display-error session (efrit-repl-loop--explain-api-error error))
+  (efrit-repl-loop--end-turn session "api-error"))
 
 (defun efrit-repl-loop--explain-api-error (error)
   "Return ERROR as a string, with a next step appended when we know one."
@@ -453,7 +466,7 @@ non-nil, is shown in the agent buffer."
     ;; message (already labeled as an efrit bug, ef-jz6) is displayed
     ;; and the turn ends as failed.
     ("elisp-error"
-     (efrit-repl-loop--on-api-error session error-message))
+     (efrit-repl-loop--fail-turn session error-message))
     ;; "unknown" means Claude finished but with unrecognized
     ;; stop_reason; downstream treats it as idle, not failed.
     ("unknown-stop-reason"
