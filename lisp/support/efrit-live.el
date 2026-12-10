@@ -674,6 +674,7 @@ live, step 1.2d), and nothing defers."
 (declare-function efrit-sync-tls-pairing-code "efrit-sync-tls" (code host))
 (declare-function efrit-sync-tls-certificate-fingerprint "efrit-sync-tls")
 (declare-function efrit-sync-connect "efrit-sync-peer" (host &optional pairing-code))
+(declare-function efrit-sync-peer-refresh-sessions "efrit-sync-peer" (link))
 (declare-function efrit-sync-subscribe "efrit-sync-peer" (link session-id))
 (declare-function efrit-sync-peer-close "efrit-sync-peer" (link reason))
 (declare-function efrit-sync-peer-links "efrit-sync-peer")
@@ -869,9 +870,19 @@ With a TLS listener, the TLS form that also names the address and pins the certi
 
 (efrit-live-defstep "2.4-peer" peer "sessions: the host lists efrit-live-session; subscribe and reach synchronized"
   (efrit-live-check efrit-live-session "efrit-live-session is not set")
-  (let ((link (efrit-live-link)))
-    (efrit-live-wait (lambda () (efrit-sync-link-sessions link)) efrit-live-timeout "the session list")
-    (efrit-live-check (cl-find efrit-live-session (efrit-sync-link-sessions link) :key (lambda (m) (alist-get 'id m)) :test #'equal)
+  (let ((link (efrit-live-link))
+        (listed (lambda (link) (cl-find efrit-live-session (efrit-sync-link-sessions link)
+                                        :key (lambda (m) (alist-get 'id m)) :test #'equal))))
+    ;; the host announces a session opened after the connect
+    ;; (`session-opened', 0.35.10); the step asks once more and waits
+    ;; for the id rather than for any list: the first run saw the
+    ;; list from connect time, without the agent 2.4-host had just
+    ;; made (2026-12-10 live)
+    (efrit-sync-peer-refresh-sessions link)
+    (condition-case nil
+        (efrit-live-wait (lambda () (funcall listed link)) efrit-live-timeout "the host's list to name the session")
+      (efrit-live-fail nil))
+    (efrit-live-check (funcall listed link)
                       "the host's list lacks %s: %S" efrit-live-session (mapcar (lambda (m) (alist-get 'id m)) (efrit-sync-link-sessions link)))
     (setq efrit-live--peer-buffer (save-window-excursion (efrit-sync-subscribe link efrit-live-session)))
     (efrit-live-wait (lambda () (with-current-buffer efrit-live--peer-buffer (string-search "synchronized" (buffer-string))))

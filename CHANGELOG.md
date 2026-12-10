@@ -28,6 +28,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.10] - 2026-12-10
+
+Live phase 2 began: the laptop hosts, a bare peer Emacs on a Linux
+box connects through a reverse ssh tunnel to the host's socket (the
+box cannot ssh to the laptop), pairs, and is granted its scopes.  The
+first finding is below; the phase stopped there.
+
+### Fixed
+
+- **A peer's session list did not follow the host.**  The peer asked for the list once, at connect; an agent opened on the host after that (or closed) stayed out of the list until a reconnect, and `efrit-sync-sessions` offered the old ones.  Live: the host's scratch agent, made after the peer connected, was missing from the peer's list.  The host now sends every peer with `session:read` a fresh `sessions` frame when the set of ids changes: on the new `session-opened` event (published when an agent buffer gets its session, before any turn), on a handoff's rename, and after a session is forgotten (its buffer killed).  Unchanged sets send nothing.  `efrit-sync-peer-refresh-sessions` asks again on demand.  Test over a local socket: open an agent after the connect, see it listed; kill it, see it gone.
+
+### Changed
+
+- efrit-live 2.4-peer asks for the list once more and waits for the host's session id to be in it, instead of judging the first list it has.
+
 ## [0.35.9] - 2026-12-10
 
 Sixth live drive (laptop, 0.35.8): 95 PASS, 2 FAIL, 2 SKIP.  The timer

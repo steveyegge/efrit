@@ -151,6 +151,41 @@ rendered on the peer is marked :remote and never logged by the host."
           (should (string-search "revoked" (car (car (efrit-sync-devices-lines)))))))
       (kill-buffer host-buf))))
 
+(ert-deftest test-sync-host-announces-sessions-opened-and-closed-after-the-connect ()
+  "A peer's session list follows the host: an agent opened after the
+connect appears in it without a request, and a killed one leaves it
+\(2026-12-10 live, phase 2: the peer's list was the one from connect
+time, without the agent the host had just made)."
+  (test-sh--with-host-and-peer
+    (efrit-sync-host-mode 1)
+    (let* ((code (efrit-sync-pairing-new '("session:read")))
+           (link (efrit-sync-connect "local" code))
+           (ids (lambda () (mapcar (lambda (m) (alist-get 'id m)) (efrit-sync-link-sessions link)))))
+      (should (test-sh--pump (lambda () (eq (efrit-sync-link-state link) 'ready))))
+      ;; the first list, asked for at connect: whatever agents exist
+      (accept-process-output nil 0.2)
+      (let ((before (funcall ids))
+            (host-buf (generate-new-buffer "*efrit[late]*"))
+            (sid nil))
+        ;; a new agent after the connect: announced, not asked for
+        (with-current-buffer host-buf
+          (efrit-agent-mode)
+          (efrit-agent--init-regions) (efrit-agent--setup-regions)
+          (setq sid (efrit-repl-session-id (efrit-agent-repl-session host-buf))))
+        (should-not (member sid before))
+        (should (test-sh--pump (lambda () (member sid (funcall ids)))))
+        (message "peer list after open: %S" (funcall ids))
+        ;; closing it: gone from the list after the kill
+        (kill-buffer host-buf)
+        (should (test-sh--pump (lambda () (not (member sid (funcall ids))))))
+        (message "peer list after kill: %S" (funcall ids))
+        ;; the same list again sends nothing: the announced set is current
+        (let ((sent 0))
+          (cl-letf (((symbol-function 'efrit-sync-host--send)
+                     (lambda (&rest _) (cl-incf sent))))
+            (efrit-sync-host--announce-sessions))
+          (should (= 0 sent)))))))
+
 (ert-deftest test-sync-host-denies-out-of-scope-and-unknown-frames ()
   "A device paired with no session:read gets `denied' for session.list;
 an unknown frame type is answered with `unknown' and the link stays up;

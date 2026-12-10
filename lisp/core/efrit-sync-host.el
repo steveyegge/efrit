@@ -670,11 +670,41 @@ who.  A prompt of another session is not this session's to answer."
         (push s out)))
     (nreverse out)))
 
+(defvar efrit-sync-host--announced nil
+  "The session ids the peers were last sent in a `sessions' frame.")
+
+(defun efrit-sync-host--sessions-frame ()
+  "The `sessions' frame: every session a peer may see, with its meta."
+  (let ((sessions (efrit-sync-host-sessions)))
+    (setq efrit-sync-host--announced (mapcar #'efrit-repl-session-id sessions))
+    (efrit-sync-wire-frame "sessions"
+                           "sessions" (vconcat (mapcar #'efrit-sync-host--session-meta sessions)))))
+
 (defun efrit-sync-host--cmd-list (peer _frame)
-  (efrit-sync-host--send
-   peer (efrit-sync-wire-frame "sessions"
-                               "sessions" (vconcat (mapcar #'efrit-sync-host--session-meta
-                                                           (efrit-sync-host-sessions))))))
+  (efrit-sync-host--send peer (efrit-sync-host--sessions-frame)))
+
+(defun efrit-sync-host--announce-sessions ()
+  "Send every peer with session:read the session list when it changed.
+A peer asks for the list once, at connect.  An agent opened or
+closed after that stayed out of its list until it reconnected
+\(2026-12-10 live, phase 2: the host's new scratch agent was missing
+from the peer's list; `efrit-sync-sessions' offered the old ones).
+Called on `session-opened' and after a session is forgotten; sends
+nothing when the set of ids is what the peers already have."
+  (when efrit-sync-host--server
+    (let ((ids (mapcar #'efrit-repl-session-id (efrit-sync-host-sessions))))
+      (unless (equal ids efrit-sync-host--announced)
+        (let ((frame (efrit-sync-host--sessions-frame)))
+          (dolist (peer (efrit-sync-host-peers))
+            (when (efrit-sync-auth-allowed-p (efrit-sync-peer-record peer) "session:read")
+              (efrit-sync-host--send peer frame))))))))
+
+(defun efrit-sync-host--on-session-forgotten (_session-id)
+  "`efrit-session-forget-functions': the list shrank; tell the peers once the buffer is gone.
+The forget runs from `kill-buffer-hook', while the buffer still
+counts; a zero timer looks again after the kill."
+  (when efrit-sync-host--server
+    (run-at-time 0 nil #'efrit-sync-host--announce-sessions)))
 
 ;;;; The event log
 
@@ -739,12 +769,16 @@ log) still hears it."
     (let ((type (alist-get :type event))
           (id (alist-get :session-id event)))
       (pcase type
+        ;; a new agent: the peers' session lists gain it now, not at
+        ;; its first turn
+        ('session-opened (efrit-sync-host--announce-sessions))
         ('session-renamed
          (efrit-sync-host--stream-end id)
          (when-let* ((frame (efrit-sync-event-json event)))
            (efrit-sync-host--fan-out id (efrit-sync-host--log id frame) frame))
          (efrit-sync-host--rename id (alist-get :new-id event))
-         (efrit-sync-host--emit-meta (alist-get :new-id event)))
+         (efrit-sync-host--emit-meta (alist-get :new-id event))
+         (efrit-sync-host--announce-sessions))
         ;; streaming text: accumulate, send whole-message updates on a timer
         ('text-delta (efrit-sync-host--stream-delta id (alist-get :text event)))
         ('text-end (efrit-sync-host--stream-end id))
@@ -868,6 +902,7 @@ Listens on a Unix socket under `efrit-data-directory'/sync/ (mode
                                         :log #'efrit-sync-host--accept))
             (set-file-modes path #o600)
             (efrit-subscribe t #'efrit-sync-host--on-event)
+            (add-hook 'efrit-session-forget-functions #'efrit-sync-host--on-session-forgotten)
             ;; the TLS listener in front of the same socket, when a
             ;; bind address is set (efrit-sync-tls); its failure does
             ;; not stop the ssh side
@@ -884,6 +919,8 @@ Listens on a Unix socket under `efrit-data-directory'/sync/ (mode
          (setq efrit-sync-host-mode nil)
          (message "efrit-sync: cannot host: %s" (error-message-string err))))
     (efrit-unsubscribe t #'efrit-sync-host--on-event)
+    (remove-hook 'efrit-session-forget-functions #'efrit-sync-host--on-session-forgotten)
+    (setq efrit-sync-host--announced nil)
     (when (fboundp 'efrit-sync-tls-stop-listener) (efrit-sync-tls-stop-listener))
     (dolist (peer (copy-sequence efrit-sync-host--peers))
       (efrit-sync-host--bye peer "host-stopped"))

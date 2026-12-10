@@ -1018,7 +1018,12 @@ history marks (`efrit-repl-session-history-mark')."
       (efrit-agent-mode))
     (unless efrit-agent--repl-session
       (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
-      (setf (efrit-repl-session-buffer efrit-agent--repl-session) (current-buffer)))
+      (setf (efrit-repl-session-buffer efrit-agent--repl-session) (current-buffer))
+      ;; a session exists from here on, before any turn: a sync host
+      ;; tells its peers (2026-12-10 live: the peer's list lacked an
+      ;; agent opened after it connected, until that agent's first turn)
+      (efrit-publish 'session-opened `((:session-id . ,(efrit-repl-session-id efrit-agent--repl-session))
+                                       (:buffer . ,(buffer-name)))))
     efrit-agent--repl-session))
 
 ;;;###autoload

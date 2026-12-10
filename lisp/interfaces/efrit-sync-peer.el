@@ -594,6 +594,14 @@ Events marked `:remote' are routed here by `efrit-agent--event-buffer'."
 (setq efrit-sync-peer-buffer-function #'efrit-sync-peer-buffer-for)
 
 ;;;###autoload
+(defun efrit-sync-peer-refresh-sessions (link)
+  "Ask LINK's host for its session list again; the answer updates `efrit-sync-link-sessions'.
+The host sends the list on its own when a session opens or closes
+\(0.35.10); this is for a caller that wants to be sure, and for a
+host that predates that."
+  (when (eq (efrit-sync-link-state link) 'ready)
+    (efrit-sync-peer--send link (efrit-sync-wire-frame "session.list"))))
+
 (defun efrit-sync-sessions (link)
   "Pick one of LINK's sessions and open it here.
 What you can do in it depends on the device's scopes: watch with
