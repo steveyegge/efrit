@@ -503,19 +503,30 @@ live, step 1.2d), and nothing defers."
 (efrit-live-defstep "1.4a" solo "timers: follow_up sets a timer the model does not wait for"
   (require 'efrit-timers)
   (efrit-live-set-level 'verify)
-  (let ((ev (efrit-live-turn "In two minutes, tell me the current time. Set the timer and end this turn at once; do not wait for it.")))
+  ;; Six minutes, not two: 1.5a–1.8 run between this step and 1.4b, two
+  ;; look-backs and a judge among them, and a two-minute timer fired
+  ;; during 1.8's handoff (2026-12-10 drive 5): 1.8 then saw it gone
+  ;; and 1.4b saw its turn without the note.  1.4b waits for `:at'.
+  (let ((ev (efrit-live-turn "In six minutes, tell me the current time. Set the timer and end this turn at once; do not wait for it.")))
     (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (alist-get :stop-reason ev))
     (efrit-live-check (member "follow_up" (efrit-live-tools)) "no follow_up call: %S" (efrit-live-tools))
     (let ((timers (efrit-timers-list (efrit-live-session-id))))
       (efrit-live-check timers "no live timer on the session")
       (efrit-live-publish "1.4-timer" (plist-get (car timers) :id))
-      (cons 'PASS (format "timer #%d" (plist-get (car timers) :id))))))
+      (cons 'PASS (format "timer #%d at %s" (plist-get (car timers) :id)
+                          (format-time-string "%T" (plist-get (car timers) :at)))))))
 
 (efrit-live-defstep "1.4b" solo "timers: the timer fires into a new turn with the unattended note, then a user turn asks as usual"
   (efrit-live-watch)
-  (let ((ev (efrit-live-wait-event 'turn-start (efrit-live-session-id) 240
-                                   (lambda (e) (string-match-p "\\[timer #" (or (alist-get :input e) ""))))))
-    (ignore ev)
+  ;; wait until the timer is due (whatever 1.4a asked for), then a
+  ;; little; the session may have a new id since 1.8's handoff, which
+  ;; moved the timer
+  (let* ((timers (efrit-timers-list (efrit-live-session-id)))
+         (due (and timers (plist-get (car timers) :at)))
+         (seconds (max 60 (+ 90 (if due (- due (float-time)) 0)))))
+    (efrit-live-check timers "no live timer on the session before the wait; it fired early or was lost")
+    (efrit-live-wait-event 'turn-start (efrit-live-session-id) seconds
+                           (lambda (e) (string-match-p "\\[timer #" (or (alist-get :input e) ""))))
     (efrit-live-wait-event 'turn-complete (efrit-live-session-id) efrit-live-turn-timeout)
     (efrit-live-check (efrit-live-notes "a timer starts this turn") "no ⏲ note on the timer's turn")
     ;; the flag must not leak: a user's turn right after is attended
@@ -547,18 +558,26 @@ live, step 1.2d), and nothing defers."
         (let ((ev (efrit-live-turn "List the files under /usr/share, one directory per tool call, at least five calls, and only then summarize.")))
           (efrit-live-check (equal (alist-get :stop-reason ev) "end_turn") "ended %s" (alist-get :stop-reason ev))
           (let ((verdicts (mapcar (lambda (e) (alist-get :verdict e)) (efrit-live-events 'look-back-verdict (efrit-live-session-id))))
-                (continued (length (efrit-live-events 'look-back-continued (efrit-live-session-id)))))
+                (continued (length (efrit-live-events 'look-back-continued (efrit-live-session-id))))
+                (statuses (mapcar (lambda (e) (alist-get :status e)) (efrit-live-events 'look-back (efrit-live-session-id)))))
             (efrit-live-set-level 'verify)
-            ;; a model that stays under the cap (fewer calls than asked,
-            ;; or several per round) gives the judge nothing to judge;
-            ;; that is the model's choice, not a failure (2026-12-10 live)
-            (if (and (null verdicts) (null (efrit-live-events 'look-back-start (efrit-live-session-id))))
-                (cons 'SKIP (format "no look-back: the model stayed under the cap with %d tool call(s)"
-                                    (length (efrit-live-tools))))
-              (efrit-live-check verdicts "no judge verdict under YOLO")
+            (cond
+             ;; a model that stays under the cap (fewer calls than asked,
+             ;; or several per round) gives the judge nothing to judge;
+             ;; that is the model's choice, not a failure (2026-12-10 live)
+             ((and (null verdicts) (null (efrit-live-events 'look-back-start (efrit-live-session-id))))
+              (cons 'SKIP (format "no look-back: the model stayed under the cap with %d tool call(s)"
+                                  (length (efrit-live-tools)))))
+             ;; a look-back that says finished or blocked ends the turn by
+             ;; itself; the judge is asked only for continue or no status
+             ;; (`efrit-loop--handle-look-back'); 2026-12-10 live, twice
+             ((and (null verdicts) (cl-every (lambda (s) (memq s '(finished blocked))) statuses))
+              (cons 'SKIP (format "the look-back ended the turn itself (status %S); nothing for the judge" statuses)))
+             (t
+              (efrit-live-check verdicts "no judge verdict under YOLO; look-back status %S" statuses)
               (efrit-live-check (= continued (cl-count 'continue verdicts))
                                 "continued %d times for verdicts %S" continued verdicts)
-              (cons 'PASS (format "verdicts %S" verdicts)))))
+              (cons 'PASS (format "verdicts %S" verdicts))))))
       (efrit-limits-reset-session))))
 
 (efrit-live-defstep "1.6" solo "guard: repeated failures get one PROCESS CHECK redirect"
@@ -607,7 +626,9 @@ live, step 1.2d), and nothing defers."
     (efrit-live-wait (lambda () (not (equal (efrit-repl-session-id session) old-id))) 10 "the new session id")
     (let ((new-id (efrit-repl-session-id session)))
       (efrit-live-check (equal old-id (efrit-repl-session-meta-get session :handoff-from)) "handoff-from is not the old id")
-      (efrit-live-check (= timers-before (length (efrit-timers-list new-id))) "timers did not follow the new id")
+      (efrit-live-check (= timers-before (length (efrit-timers-list new-id)))
+                        "timers did not follow the new id: %d before, %d on the new id, %d still on the old (a timer that fired during the handoff counts here: 2026-12-10 drive 5)"
+                        timers-before (length (efrit-timers-list new-id)) (length (efrit-timers-list old-id)))
       ;; the queued line goes out by itself
       (efrit-live-wait-event 'turn-complete new-id efrit-live-turn-timeout)
       (efrit-live-check (string-match-p "after-handoff" (efrit-live-last-answer)) "the queued line did not run: %s" (efrit-live-last-answer))

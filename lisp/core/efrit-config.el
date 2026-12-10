@@ -18,7 +18,7 @@
 
 ;;; Version Management
 
-(defconst efrit-version "0.35.7"
+(defconst efrit-version "0.35.8"
   "Version number of Efrit.
 This is the canonical version used throughout the project.
 Update this when releasing new versions.")

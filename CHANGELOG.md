@@ -28,6 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.8] - 2026-12-10
+
+Fifth live drive (laptop, 0.35.7): 94 PASS, 4 FAIL, 1 SKIP; the
+diagnostics note is back (step 11 passes with the project trusted).
+The three live-step failures were the harness's own timing and
+assumptions; efrit itself behaved.
+
+### Changed
+
+- efrit-live 1.4a asks for a six-minute timer, not two: 1.5a–1.8 run in between (two look-backs and a judge among them) and the two-minute timer fired during 1.8's handoff, so 1.8 counted it gone ("timers did not follow the new id") and 1.4b found its turn without the note.  1.4b waits until the timer's `:at' plus a margin, whatever 1.4a asked for; 1.8's message gives the three counts.
+- efrit-live 1.5b is SKIP when the look-back itself said finished or blocked: the turn ends there by design and the judge is not consulted (`efrit-loop--handle-look-back'); it asked for a verdict that could not exist.
+
 ## [0.35.7] - 2026-12-10
 
 Fourth live drive (laptop, 0.35.6): 95 PASS, 3 FAIL, 1 SKIP.  The
