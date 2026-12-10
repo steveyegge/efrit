@@ -583,11 +583,20 @@ live, step 1.2d), and nothing defers."
 (efrit-live-defstep "1.6" solo "guard: repeated failures get one PROCESS CHECK redirect"
   (require 'efrit-guard)
   (let ((efrit-guard-min-calls 3) (efrit-guard-errors 2))
-    (efrit-live-turn "Run the shell command false three times, as three separate calls, and report each exit status.")
-    (let ((redirects (efrit-live-events 'guard-redirect (efrit-live-session-id))))
-      (efrit-live-check redirects "no guard-redirect; tools %S" (efrit-live-tools))
-      (efrit-live-check (= 1 (length redirects)) "%d redirects, expected one" (length redirects))
-      (cons 'PASS (alist-get :counts (car redirects))))))
+    ;; the tool is named: left to itself the model ran `false' once with
+    ;; run_program and then from eval_sexp, whose result is a success
+    ;; however the command ended (2026-12-10 drive 6)
+    (efrit-live-turn "Run the program false three times with the run_program tool, one call each, no other tool, and report each exit status.")
+    (let ((redirects (efrit-live-events 'guard-redirect (efrit-live-session-id)))
+          (runs (cl-count "run_program" (efrit-live-tools) :test #'equal)))
+      (if (and (null redirects) (< runs efrit-guard-min-calls))
+          ;; fewer failing calls than the guard needs: the model's
+          ;; choice, nothing for the guard to redirect
+          (cons 'SKIP (format "the model made %d run_program call(s), the guard needs %d; tools %S"
+                              runs efrit-guard-min-calls (efrit-live-tools)))
+        (efrit-live-check redirects "no guard-redirect after %d run_program calls; tools %S" runs (efrit-live-tools))
+        (efrit-live-check (= 1 (length redirects)) "%d redirects, expected one" (length redirects))
+        (cons 'PASS (alist-get :counts (car redirects)))))))
 
 (efrit-live-defstep "1.7" solo "notes: add, read from the prompt, replace, forget"
   (require 'efrit-notes)

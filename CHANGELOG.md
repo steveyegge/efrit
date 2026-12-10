@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.9] - 2026-12-10
+
+Sixth live drive (laptop, 0.35.8): 95 PASS, 2 FAIL, 2 SKIP.  The timer
+steps pass; what is left is the reviewer model's lgtm and one more
+harness assumption.
+
+### Changed
+
+- efrit-live 1.6 names the tool: "run the program false three times with the run_program tool".  Left to itself the model ran it once with run_program and then from eval_sexp, whose result counts as a success however the command ended, so the guard had one failure to look at.  With fewer run_program calls than the guard's minimum the step is SKIP and says how many.
+
 ## [0.35.8] - 2026-12-10
 
 Fifth live drive (laptop, 0.35.7): 94 PASS, 4 FAIL, 1 SKIP; the
