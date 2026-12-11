@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.19] - 2026-12-11
+
+Phase 1 on the mini, fifth run: 13 PASS, 1 FAIL, 1 SKIP.  The whole
+chain holds on the direct API; the SKIP is the model making two of
+the three calls the guard needs, the FAIL is the harness's.
+
+### Fixed
+
+- Live 1.7 starts with no live notes on the scratch project.  Earlier runs in the same Emacs had left the `make check` → `make test` correction in the notes store; asked to remember `make check`, the model found the contradiction in its prompt and asked which to keep — the right move, which the step read as "no note call".
+
 ## [0.35.18] - 2026-12-11
 
 Phase 1 on the mini, fourth run: 8 PASS, 5 FAIL, 1 SKIP, and the

@@ -715,6 +715,11 @@ live, step 1.2d), and nothing defers."
 (efrit-live-defstep "1.7" solo "notes: add, read from the prompt, replace, forget"
   (require 'efrit-notes)
   (let ((root (efrit-live-project)))
+    ;; the notes of an earlier run on this scratch project would
+    ;; contradict the request (run 4 left "make test" as a correction;
+    ;; in run 5 the model asked which to keep instead of storing)
+    (dolist (note (efrit-notes-live root))
+      (efrit-notes-forget (plist-get note :id) root))
     (efrit-live-turn "Remember, as a fact note, that this project's tests are run with: make check")
     ;; a model that asks instead (Opus 5, 2026-12-11: search_content, then
     ;; request_user_input) leaves the session waiting: say what it asked
