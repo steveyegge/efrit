@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.18] - 2026-12-11
+
+Phase 1 on the mini, fourth run: 8 PASS, 5 FAIL, 1 SKIP, and the
+five were two faults.
+
+### Fixed
+
+- The repetition note landed in the completion message.  The watch counted `session_complete` as part of a routine; a model that ends every turn with it (Opus 5) made `read_file → session_complete` a routine across three sessions, the dispatcher appended "[note: you ran …]" to the session_complete result, the message parser took the note in, and the Sources line was no longer the answer's last line: no provenance.  `efrit-tool-defs-unwatched-tools` leaves out `session_complete` and `request_user_input`, and the dispatcher appends no notice (repeat note, loop warning) to the result of the call that ends the turn — nothing reads it.  Test extended.
+- Live: `efrit-live-turn` cleared its event record before waiting for the session to go idle, so an ending that arrived during that wait — the previous turn's, or the one `efrit-live-ensure-idle` publishes for an abandoned question (0.35.17) — stood for the new turn's, and from 1.5a on every step judged the step before it (1.5a saw the "attended" turn's end, 1.6 the look-back's tools, 1.7 the guard's, 1.8 a session still busy).  The record is cleared at the submit, and the turn's end is the `turn-complete` newer than the `turn-start` that carries the step's text (`efrit-live-wait-turn-end`); 1.4b waits for the timer turn's own end the same way.  Test `test-live-turn-waits-for-its-own-ending`.
+
 ## [0.35.17] - 2026-12-11
 
 Phase 1 on the mini, third run: 11 PASS, 3 FAIL, 1 SKIP.  Two of

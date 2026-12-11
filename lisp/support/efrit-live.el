@@ -341,6 +341,30 @@ after Allow\" on a turn that had done what was asked)."
 (defun efrit-live-session-id ()
   (efrit-repl-session-id (efrit-live-session)))
 
+(defun efrit-live-newer-p (event than)
+  "Non-nil when EVENT was recorded after THAN (both in the live record)."
+  (let ((i (cl-position event efrit-live--events :test #'eq))
+        (j (cl-position than efrit-live--events :test #'eq)))
+    (and i j (< i j))))
+
+(defun efrit-live-turn-start-of (text &optional session-id)
+  "The recorded `turn-start' event whose input begins with TEXT, or nil."
+  (let ((head (truncate-string-to-width text 60)))
+    (cl-find-if (lambda (e) (string-search head (or (alist-get :input e) "")))
+                (efrit-live-events 'turn-start session-id))))
+
+(defun efrit-live-wait-turn-end (start &optional seconds)
+  "Wait for the `turn-complete' of the turn whose `turn-start' is START.
+An ending already in the record, or one of an earlier turn, does not
+count: the record is cleared before each submit, yet the previous
+turn's end, or the end `efrit-live-ensure-idle' publishes for an
+abandoned question, could land between the clear and the submit and
+stand for the new turn's (the mini, run 4 of 2026-12-11: from 1.5a on
+every step judged the turn before it)."
+  (let ((sid (alist-get :session-id start)))
+    (efrit-live-wait-event 'turn-complete sid (or seconds efrit-live-turn-timeout)
+                           (lambda (e) (efrit-live-newer-p e start)))))
+
 (defun efrit-live-turn (text &optional seconds)
   "Send TEXT as a turn of the scratch agent; wait for it to end or pause.
 Returns the `turn-complete' event (its `:stop-reason' says which)."
@@ -350,10 +374,15 @@ Returns the `turn-complete' event (its `:stop-reason' says which)."
     (with-current-buffer buf
       (when (efrit-agent--session-busy-p)
         (efrit-live-wait (lambda () (not (efrit-agent--session-busy-p))) 30 "the previous turn to end")))
+    ;; the record starts at the submit; the waits above may have
+    ;; recorded endings that are not this turn's
+    (setq efrit-live--events nil)
     (unless (efrit-submit text nil buf)
       (efrit-live-fail "the agent buffer refused the turn (busy)"))
     (condition-case nil
-        (efrit-live-wait-event 'turn-complete (efrit-live-session-id) (or seconds efrit-live-turn-timeout))
+        (let ((start (efrit-live-wait (lambda () (efrit-live-turn-start-of text (efrit-live-session-id)))
+                                      30 "the turn to start")))
+          (efrit-live-wait-turn-end start (or seconds efrit-live-turn-timeout)))
       (efrit-live-fail
        (with-current-buffer buf (ignore-errors (efrit-agent-cancel)))
        ;; what the turn had done when it ran out says where it sat: a
@@ -605,9 +634,10 @@ live, step 1.2d), and nothing defers."
          (due (and timers (plist-get (car timers) :at)))
          (seconds (max 60 (+ 90 (if due (- due (float-time)) 0)))))
     (efrit-live-check timers "no live timer on the session before the wait; it fired early or was lost")
-    (efrit-live-wait-event 'turn-start (efrit-live-session-id) seconds
-                           (lambda (e) (string-match-p "\\[timer #" (or (alist-get :input e) ""))))
-    (efrit-live-wait-event 'turn-complete (efrit-live-session-id) efrit-live-turn-timeout)
+    (efrit-live-wait-turn-end
+     (efrit-live-wait-event 'turn-start (efrit-live-session-id) seconds
+                            (lambda (e) (string-match-p "\\[timer #" (or (alist-get :input e) ""))))
+     efrit-live-turn-timeout)
     (efrit-live-check (efrit-live-notes "a timer starts this turn") "no ⏲ note on the timer's turn")
     ;; the flag must not leak: a user's turn right after is attended
     (efrit-live-turn "Reply with the single word attended.")

@@ -165,6 +165,26 @@ text returning a list of responses for that turn, consumed in order."
       (let ((rows (efrit-live-results)))
         (should (string-match-p "1 ref" (alist-get 'note (car rows))))))))
 
+(ert-deftest test-live-turn-waits-for-its-own-ending ()
+  "An ending already in the record when the turn is sent (the previous
+turn's, or the one an abandoned question publishes) is not this turn's:
+`efrit-live-turn' returns the ending that follows its own start (the
+mini, run 4 of 2026-12-11: every step from 1.5a judged the step before)."
+  (skip-unless (executable-find "git"))
+  (test-live--fresh
+    (test-live--with-model
+        (lambda (_text) (list (test-live--response (vector (test-live--text "fresh")) "end_turn")))
+      (efrit-live-watch)
+      (let* ((sid (efrit-live-session-id))
+             (stale `((:type . turn-complete) (:session-id . ,sid) (:stop-reason . "interrupted"))))
+        (push stale efrit-live--events)
+        (let ((ev (efrit-live-turn "Say fresh.")))
+          (should-not (eq ev stale))
+          (should (equal "end_turn" (alist-get :stop-reason ev)))
+          (should (efrit-live-turn-start-of "Say fresh." sid))
+          (should (efrit-live-newer-p ev (efrit-live-turn-start-of "Say fresh." sid)))
+          (should (equal "fresh" (efrit-live-last-answer))))))))
+
 (ert-deftest test-live-step-1-2-deferred-flow-on-a-fake-model ()
   "1.2a pauses on the outside write under YOLO; 1.2b allows and the file
 exists; 1.2c denies; 1.2d: a sentence is a no, the word yes allows."

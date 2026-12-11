@@ -51,6 +51,13 @@
   :type 'integer
   :group 'efrit-tool-defs)
 
+(defconst efrit-tool-defs-unwatched-tools
+  '("define_tool" "undefine_tool" "list_tools" "session_complete" "request_user_input")
+  "Tools the repetition watch does not count.
+The definition tools themselves, and the two that end or pause a
+turn: they close every turn of some models and are no part of a
+routine worth a tool.")
+
 (defconst efrit-tool-defs-file-name "tools.json")
 (defconst efrit-tool-defs-classes '("read" "write" "exec" "net"))
 (defconst efrit-tool-defs-kinds '("elisp" "template"))
@@ -578,9 +585,13 @@ times in a row.  Across sessions: the same calls in
 `efrit-tool-defs-session-threshold' separate sessions of this project
 \(the history file).  Returns the note text when one was made (the
 dispatcher appends it to the result), else nil.  Calls to define_tool
-and the definitions themselves are not watched."
+and the definitions themselves are not watched, nor is the call that
+ends a turn: a model that closes every turn with session_complete
+\(Opus 5) made `read_file → session_complete' a routine across three
+sessions, and the note landed in the completion message after its
+Sources line (2026-12-11 live)."
   (when (and efrit-tool-defs-enabled
-             (not (member tool '("define_tool" "undefine_tool" "list_tools")))
+             (not (member tool efrit-tool-defs-unwatched-tools))
              (not (assoc tool efrit-tool-defs--active)))
     (let* ((id (or session-id (bound-and-true-p efrit-current-session-id)))
            (keys (cons (efrit-tool-defs--call-key tool input) (gethash id efrit-tool-defs--recent))))

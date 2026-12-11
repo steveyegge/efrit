@@ -293,8 +293,15 @@ Applies circuit breaker limits to prevent infinite loops."
                  ;; so once, define_tool can make it one call
                  (repeat-note (and (stringp (cdr loop-check))
                                    (efrit-tool-defs-watch tool-name tool-input)))
-                 (final-result (if repeat-note (concat (cdr loop-check) repeat-note) (cdr loop-check)))
-                 (return-value (if warning
+                 ;; the result of the call that ends the turn is read by
+                 ;; nobody: a notice around it only breaks the message
+                 ;; parse (a repetition note after the completion
+                 ;; message hid its Sources line, 2026-12-11 live)
+                 (ending (equal tool-name "session_complete"))
+                 (final-result (if (and repeat-note (not ending))
+                                   (concat (cdr loop-check) repeat-note)
+                                 (cdr loop-check)))
+                 (return-value (if (and warning (not ending))
                                    (concat "\n" warning "\n" final-result)
                                  final-result)))
             ;; Log tool call to active session's work_log (if session

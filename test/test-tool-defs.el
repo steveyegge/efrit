@@ -215,6 +215,16 @@ different session has its own memory."
             (should-not (efrit-tool-defs-watch "shell_exec" (funcall shell-in "make"))))
           ;; define_tool is never part of a pattern
           (dotimes (_ 6) (should-not (efrit-tool-defs-watch "define_tool" nil)))
+          ;; nor is the call that ends the turn: a model that closes
+          ;; every turn with session_complete made `read_file →
+          ;; session_complete' a routine (the mini, 2026-12-11), and
+          ;; the note landed after the completion message's Sources line
+          (let ((efrit-current-session-id "ender"))
+            (dotimes (_ 4)
+              (should-not (efrit-tool-defs-watch "read_file" nil))
+              (should-not (efrit-tool-defs-watch "session_complete" nil)))
+            (should-not (cl-some (lambda (k) (string-prefix-p "session_complete" (format "%s" k)))
+                                 (gethash "ender" efrit-tool-defs--recent))))
           (efrit-tool-defs-forget "td-test")
           (should-not (gethash "td-test" efrit-tool-defs--recent)))))))
 
