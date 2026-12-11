@@ -3629,7 +3629,12 @@ is refused instead of prompting (see `efrit-testdrive--refuse')."
   (let ((efrit-project-root efrit-testdrive--root)
         (default-directory efrit-testdrive--root)
         (efrit-sandbox-request-function (if unattended #'efrit-testdrive--refuse
-                                          efrit-sandbox-request-function)))
+                                          efrit-sandbox-request-function))
+        ;; the `.dir-locals.el' question ("apply? y, n, !, i, +") is a
+        ;; `read-char-choice', not a y-or-n-p: a package upgrade from
+        ;; the user's own timer raised it under a live step and no
+        ;; timeout could fire beneath it (the mini, 2026-12-10)
+        (enable-local-variables (if unattended :safe enable-local-variables)))
     (unwind-protect
         (condition-case nil
             ;; Unattended: a yes/no question from Emacs itself is a

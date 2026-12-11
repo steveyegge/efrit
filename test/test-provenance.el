@@ -139,5 +139,46 @@ is resolved at end_turn."
           (clrhash efrit-repl-loop--active)
           (efrit-provenance-forget id))))))
 
+(ert-deftest test-provenance-reads-the-sources-line-beside-a-session-complete ()
+  "A model that writes the answer with its Sources line as text and then
+calls session_complete with a bare summary (Opus 5 on the direct API,
+2026-12-10 live 1.1) still gets a `sources' event: the completion
+message has no line, the text block of the same response does."
+  (let* ((session (efrit-repl-session-create))
+         (id (efrit-repl-session-id session))
+         (efrit-review-enabled nil)
+         (sources nil)
+         (hash (lambda (&rest kv) (let ((h (make-hash-table :test 'equal)))
+                                    (while kv (puthash (pop kv) (pop kv) h)) h)))
+         (read (funcall hash "type" "tool_use" "id" "t1" "name" "read_file"
+                        "input" (test-provenance--input "path" "a.el")))
+         (text (funcall hash "type" "text" "text" "a.el says hello.\n\nSources: #1"))
+         (done (funcall hash "type" "tool_use" "id" "t2" "name" "session_complete"
+                        "input" (test-provenance--input "summary" "Read a.el and answered.")))
+         (response (lambda (content stop)
+                     (funcall hash "content" content "stop_reason" stop)))
+         (responses (list (funcall response (vector read) "tool_use")
+                          (funcall response (vector text done) "tool_use"))))
+    (cl-letf (((symbol-function 'efrit-repl-loop--api-call)
+               (lambda (_session _messages callback) (funcall callback (pop responses) nil)))
+              ((symbol-function 'efrit-do--execute-tool-string)
+               (lambda (item)
+                 (if (equal (gethash "name" item) "session_complete")
+                     "[SESSION-COMPLETE: Read a.el and answered.]"
+                   "hello")))
+              ((symbol-function 'efrit-agent-set-status) #'ignore))
+      (let ((l (lambda (e) (push e sources))))
+        (efrit-subscribe 'sources l)
+        (unwind-protect
+            (progn
+              (efrit-repl-continue session "what does a.el say")
+              (should (eq 'idle (efrit-repl-session-status session)))
+              (should (= 1 (length sources)))
+              (should (equal '(1) (mapcar (lambda (r) (plist-get r :id)) (alist-get :refs (car sources)))))
+              (should (equal "read_file" (plist-get (car (alist-get :refs (car sources))) :tool))))
+          (efrit-unsubscribe 'sources l)
+          (clrhash efrit-repl-loop--active)
+          (efrit-provenance-forget id))))))
+
 (provide 'test-provenance)
 ;;; test-provenance.el ends here

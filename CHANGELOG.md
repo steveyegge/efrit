@@ -28,6 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.14] - 2026-12-11
+
+Live phase 1 on the mini (Opus 5, direct API) and phase 2 run 5 on
+the Linux box.  Opus 5 ends every turn by calling `session_complete`,
+which the harness and the provenance step had only half allowed for;
+and a package upgrade from the user's own timer wedged a step for an
+hour on a prompt nobody could answer.
+
+### Fixed
+
+- The Sources line was not read when the model wrote its answer as text and then called `session_complete` with a bare summary: only the completion message was parsed, so a turn that cited its tools correctly got no `sources` event (live 1.1 on the mini).  The text block of the same response is read when the completion message names no sources.  Test `test-provenance-reads-the-sources-line-beside-a-session-complete` (fails before, passes after).
+- efrit-live steps judged a turn done only on `end_turn`; a turn ended through `session_complete` (`session-complete`) counted as a failure ("ended session-complete after Allow", live 1.2b).  `efrit-live-finished-p` accepts both, in the five places that asked.
+- A `.dir-locals.el` question ("apply? y, n, !, i, +" — a `read-char-choice`, not a y-or-n-p) raised by anything running under a live step's wait loop (a package-vc upgrade from the user's own timer, on the mini) sat on top of the step for an hour: the timeout cannot fire beneath a prompt.  `efrit-live-run` and the unattended test drive bind `enable-local-variables` to `:safe` for their duration: safe values apply, unsafe ones are ignored, nothing asks.
+
 ## [0.35.13] - 2026-12-10
 
 The second drive on the mini: 95 PASS, 3 FAIL, 1 SKIP.  Two of the

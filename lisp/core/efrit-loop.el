@@ -1157,8 +1157,13 @@ continues the loop."
      (session-complete-requested
       (efrit-log 'info "%s %s: session_complete signal detected, stopping loop"
                  name session-id)
-      ;; the completion message is the answer: its Sources line counts
-      (efrit-provenance-note-answer session-id nil completion-message)
+      ;; the completion message is the answer: its Sources line counts;
+      ;; a model that writes the answer as text and then calls
+      ;; session_complete with a bare summary (Opus 5 on the direct
+      ;; API, 2026-12-10 live) has the line in the text block of the
+      ;; same response
+      (unless (efrit-provenance-note-answer session-id nil completion-message)
+        (efrit-provenance-note-answer session-id content))
       (efrit-loop--finish session adapter "session-complete"
                           nil completion-message))
      ;; request_user_input pauses the turn; the user's answer arrives
