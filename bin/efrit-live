@@ -71,7 +71,9 @@ finish() {
     [ "$status" = running ] || break
     sleep 1
   done
-  note=$(ev "$machine" "(let ((r (cl-find \"$id\" (reverse (efrit-live-results)) :key (lambda (r) (alist-get 'step r)) :test #'equal))) (format \"%s\" (or (alist-get 'note r) \"\")))" 2>/dev/null || true)
+  # seq-find, not cl-find: cl-find is not autoloaded, and the error was
+  # hidden here, so every background step printed an empty note (runs 3-6)
+  note=$(ev "$machine" "(let ((r (seq-find (lambda (r) (equal (alist-get 'step r) \"$id\")) (reverse (efrit-live-results))))) (format \"%s\" (or (alist-get 'note r) \"\")))" 2>/dev/null || true)
   printf '%-22s %-10s %-5s %s\n' "$id" "$machine" "$status" "$note"
   [ "$status" = PASS ] || [ "$status" = SKIP ]
 }

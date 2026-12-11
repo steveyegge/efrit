@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.15] - 2026-12-11
+
+Phase 2 on the Linux box, run 6: 26 PASS, 1 FAIL, and the FAIL was
+the step's own race.
+
+### Fixed
+
+- Live 2.13-peer-readonly looked the replica up after the host's unshare could have landed, and the peer forgets a replica on `buf.unshared` before it turns the buffer read-only: `bufferp nil` (runs 3 and 6).  2.13-peer keeps the buffer it opened; the read-only step takes that when the table no longer has it.
+- `bin/efrit-live finish` printed an empty note for every background step: its note query used `cl-find`, which is not autoloaded, and the error was hidden.  `seq-find`.
+
 ## [0.35.14] - 2026-12-11
 
 Live phase 1 on the mini (Opus 5, direct API) and phase 2 run 5 on

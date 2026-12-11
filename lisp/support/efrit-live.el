@@ -957,10 +957,18 @@ With a TLS listener, the TLS form that also names the address and pins the certi
     (delete-process ssh)
     (efrit-live-run "2.12-peer")))
 
+(defvar efrit-live--replica nil
+  "The replica buffer 2.13-peer opened, for the steps after it.
+The replica table forgets a buffer on `buf.unshared' before the buffer
+turns read-only, and 2.13-peer-readonly starts in the background with
+the unshare on its way: a lookup then found nothing (bufferp nil, live
+runs 3 and 6).  The buffer itself stays.")
+
 (efrit-live-defstep "2.13-peer" peer "share: open the host's replica; the text and digest match the host's"
   (require 'efrit-sync-share)
   (let* ((link (efrit-live-link))
          (buf (save-window-excursion (efrit-sync-open-buffer link efrit-live-shared-buffer-name))))
+    (setq efrit-live--replica buf)
     (efrit-live-wait (lambda () (with-current-buffer buf (> (buffer-size) 0))) efrit-live-timeout "the snapshot")
     (cons 'PASS (with-current-buffer buf (efrit-crdt-digest)))))
 
@@ -979,9 +987,11 @@ With a TLS listener, the TLS form that also names the address and pins the certi
       (cons 'PASS (format "%s outbox %d" (efrit-crdt-digest) (length efrit-sync-share--outbox))))))
 
 (efrit-live-defstep "2.13-peer-readonly" peer "share: after the host unshares, the replica is read-only"
-  (let ((buf (efrit-sync-share--replica (efrit-live-link) efrit-live-shared-buffer-name)))
+  (let ((buf (or (efrit-sync-share--replica (efrit-live-link) efrit-live-shared-buffer-name)
+                 (and (buffer-live-p efrit-live--replica) efrit-live--replica))))
+    (efrit-live-check buf "no replica buffer; run 2.13-peer first")
     (efrit-live-wait (lambda () (buffer-local-value 'buffer-read-only buf)) efrit-live-timeout "read-only")
-    'PASS))
+    (cons 'PASS (format "%s read-only" (buffer-name buf)))))
 
 (efrit-live-defstep "2.14-peer" peer "handoff: the peer buffer follows the host's new session id"
   (let ((old efrit-live-session))
