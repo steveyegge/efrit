@@ -71,6 +71,23 @@
     (should (equal (nth 1 (efrit-content-item-as-tool-use (aref (gethash "content" resp) 1)))
                    "eval_sexp"))))
 
+(ert-deftest test-stream-thinking-blocks-keep-their-signature-and-empty-ones-are-dropped ()
+  "A thinking block arrives as thinking_delta text and a signature_delta;
+the response keeps both, so the block can go back to the API whole.
+One with no text and no signature (the direct API sent such a block to
+the first drive on the mini, 2026-12-10; replaying it failed every
+later request) is not in the response at all."
+  (test-stream--request "thinking blocks"
+    (should-not err)
+    (should (equal deltas '("Thought " "through.")))
+    (let ((content (gethash "content" resp)))
+      (should (= (length content) 2))
+      (should (equal (gethash "type" (aref content 0)) "thinking"))
+      (should (equal (gethash "thinking" (aref content 0)) "Let me think."))
+      (should (equal (gethash "signature" (aref content 0)) "sig-mock-1"))
+      (should (equal (gethash "type" (aref content 1)) "text"))
+      (should-not (cl-some #'efrit-content-dead-thinking-p (append content nil))))))
+
 (ert-deftest test-stream-error-event-becomes-api-error ()
   (test-stream--request "trigger error"
     (should-not resp)

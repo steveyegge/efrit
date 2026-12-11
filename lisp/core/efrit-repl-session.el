@@ -35,6 +35,7 @@
 (require 'efrit-budget)
 (require 'efrit-usage)
 (require 'efrit-events)
+(require 'efrit-chat-response)   ; efrit-content-replayable-messages
 
 ;;; Customization
 
@@ -364,6 +365,24 @@ says \"it may have had effects\", 0.33.0).")
     (cond ((vectorp c) (append c nil))
           ((and (listp c) (not (stringp c))) c))))
 
+(defun efrit-repl-session-repair-thinking-blocks (session)
+  "Drop from SESSION's API history the thinking blocks the API refuses on replay.
+A thinking block with no text or no signature fails the whole request
+\(\"each thinking block must contain thinking\"), and every request after
+it: 37 in a row on the first drive against the direct API, 2026-12-10,
+after the model returned an empty one.  The stream drops such blocks
+as they arrive (0.35.12); this covers histories made before that and
+sessions reloaded from disk.  An assistant message left with nothing
+is dropped too.  Returns the number of blocks dropped."
+  (when session
+    (pcase-let ((`(,messages . ,dropped)
+                 (efrit-content-replayable-messages (efrit-repl-session-api-messages session))))
+      (when (> dropped 0)
+        (setf (efrit-repl-session-api-messages session) messages)
+        (efrit-log 'info "REPL session %s: dropped %d thinking block(s) without text or signature from the history"
+                   (efrit-repl-session-id session) dropped))
+      dropped)))
+
 (defun efrit-repl-session-repair-tool-results (session)
   "Give every tool_use in SESSION's API history a tool_result right after it.
 The API rejects the whole conversation when an assistant message's
@@ -500,9 +519,12 @@ has none, so ids stay unique in the history."
   "Get API messages from SESSION for sending to Claude.
 Returns the most recent messages, limited by `efrit-repl-max-history'
 turns and by `efrit-repl-context-budget' tokens (see
-`efrit-repl-session-fit-context').  Dangling tool_use blocks are
-answered first (`efrit-repl-session-repair-tool-results')."
+`efrit-repl-session-fit-context').  Thinking blocks the API would
+refuse are dropped first (`efrit-repl-session-repair-thinking-blocks'),
+then dangling tool_use blocks are answered
+\(`efrit-repl-session-repair-tool-results')."
   (when session
+    (efrit-repl-session-repair-thinking-blocks session)
     (efrit-repl-session-repair-tool-results session)
     (efrit-repl-session-fit-context session)
     (let ((all-messages (efrit-repl-session-api-messages session))

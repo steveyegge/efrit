@@ -28,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.12] - 2026-12-10
+
+The first drive against the direct API (a Mac mini, `claude-opus-5`
+on api.anthropic.com; every earlier drive went through a gateway):
+72 PASS, 25 FAIL, 2 SKIP, and 23 of the 25 were one fault.
+
+### Fixed
+
+- **A thinking block in the history failed every request after it.**  The model returned a `thinking` block with empty text and empty signature to a request that had not asked for thinking.  efrit stored the response as it came and sent it back with the next request; the API answered 400, `messages.N.content.0.thinking: each thinking block must contain thinking`, and did so for every request from then on (37 in a row).  Three changes: the stream assembler now folds `signature_delta` into the block (it kept the text and lost the signature, so even a real thinking block could not have gone back); a thinking block without text or without signature is dropped from the assembled response; and `efrit-repl-session-get-api-messages` and `efrit-session-get-api-messages-for-continuation` drop such blocks from histories made earlier or reloaded from disk, and an assistant message left with nothing goes with them (`efrit-content-replayable-messages`).  Tests: the mock stream's `thinking` scenario, `test-repl-session-drops-thinking-blocks-the-api-refuses`.
+- `efrit-vcs-diff-strings` (the edit history, the rewrite preview, `edit_file` results) passed `-u` to `diff-no-select`, which replaces the user's `diff-switches`: with `diff-command` `git` and switches `("diff" "--no-index")` the command was `git -u a b` and the edit history recorded git's usage text.  The user's switches are kept and `-u` is added only when none of them selects unified output; the result starts at the first `--- ` header, so git's `diff --git` and `index` lines are not part of it.
+
 ## [0.35.11] - 2026-12-10
 
 Live phase 2, third run: pairing, connect, session list, subscribe,

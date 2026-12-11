@@ -30,6 +30,7 @@
 (require 'efrit-budget)
 (require 'efrit-session-core)
 (require 'efrit-events)
+(require 'efrit-chat-response)   ; efrit-content-replayable-messages
 
 ;;; Customization
 
@@ -466,9 +467,12 @@ and content. Added as a user message with vector of tool_result blocks."
 
 (defun efrit-session-get-api-messages-for-continuation (session)
   "Get SESSION's api-messages formatted for API continuation.
-Returns a vector of messages suitable for the messages field."
+Returns a vector of messages suitable for the messages field.
+Thinking blocks the API refuses on replay (no text or no signature)
+are left out, as `efrit-repl-session-get-api-messages' does."
   (when session
-    (let ((messages (efrit-session-api-messages session)))
+    (let ((messages (car (efrit-content-replayable-messages
+                          (efrit-session-api-messages session)))))
       (if messages
           (vconcat messages)
         ;; Fallback: just the original command

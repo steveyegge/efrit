@@ -181,6 +181,51 @@ the new one; a current record is left alone."
       (should (equal (list (cons old new)) (progn (puthash "x" old efrit-repl-session--registry)
                                                   (efrit-repl-session-upgrade-all)))))))
 
+(defun test-repl-session--block (&rest pairs)
+  "A content block as the stream assembles it: a hash table with string keys from PAIRS."
+  (let ((h (make-hash-table :test 'equal)))
+    (while pairs (puthash (pop pairs) (pop pairs) h))
+    h))
+
+(ert-deftest test-repl-session-drops-thinking-blocks-the-api-refuses ()
+  "A thinking block with no text or no signature never goes out again: the
+API fails the whole request on it (\"each thinking block must contain
+thinking\"), and did so 37 times in a row on the mini, 2026-12-10.  A
+signed one with text stays; a redacted one stays; an assistant message
+left with nothing is dropped; stream-shaped (hash) and reloaded
+\(alist) blocks alike."
+  (let ((session (efrit-repl-session-create)))
+    (efrit-repl-session-add-user-message session "q1")
+    ;; the mini's shape: both fields present, both empty, then real text
+    (efrit-repl-session-add-assistant-message
+     session (vector (test-repl-session--block "type" "thinking" "thinking" "" "signature" "")
+                     (test-repl-session--block "type" "text" "text" "a1")))
+    (efrit-repl-session-add-user-message session "q2")
+    ;; nothing but a dead block: the message goes
+    (efrit-repl-session-add-assistant-message
+     session (vector (test-repl-session--block "type" "thinking" "thinking" "some text")))
+    (efrit-repl-session-add-user-message session "q3")
+    ;; a reloaded session's alist shape; the good block and the redacted one stay
+    (efrit-repl-session-add-assistant-message
+     session (list '((type . "thinking") (thinking . "") (signature . "x"))
+                   '((type . "thinking") (thinking . "kept") (signature . "sig"))
+                   '((type . "redacted_thinking") (data . "opaque"))
+                   '((type . "text") (text . "a3"))))
+    (should (= 3 (efrit-repl-session-repair-thinking-blocks session)))
+    (let ((msgs (efrit-repl-session-api-messages session)))
+      (should (= 5 (length msgs)))
+      (should (equal '("user" "assistant" "user" "user" "assistant")
+                     (mapcar (lambda (m) (alist-get 'role m)) msgs)))
+      (should (equal '("text") (mapcar (lambda (b) (gethash "type" b))
+                                       (append (alist-get 'content (nth 1 msgs)) nil))))
+      (should (equal '("thinking" "redacted_thinking" "text")
+                     (mapcar (lambda (b) (alist-get 'type b))
+                             (append (alist-get 'content (nth 4 msgs)) nil)))))
+    ;; a second pass finds nothing; the request path runs it
+    (should (= 0 (efrit-repl-session-repair-thinking-blocks session)))
+    (should (= 5 (length (efrit-repl-session-get-api-messages session))))
+    (should (equal "a3" (efrit-repl-session-last-answer session)))))
+
 (ert-deftest test-repl-session-repairs-dangling-tool-use ()
   "A tool_use with no tool_result after it gets an error result before the
 history goes to the API: inserted as a new user message when nothing

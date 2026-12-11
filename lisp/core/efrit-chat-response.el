@@ -117,6 +117,70 @@ Returns: (tool-id tool-name input-hash) or nil if not a tool_use block."
           (gethash "name" item)
           (gethash "input" item))))
 
+;;; Thinking blocks in history
+;;
+;; A response can carry `thinking' blocks (the stream assembles them;
+;; a persisted session reloads them as alists).  The API takes such a
+;; block back only whole: text and signature, unmodified.  One with no
+;; text, or no signature, fails the whole request with
+;; "messages.N.content.M.thinking: each thinking block must contain
+;; thinking" -- and once it sits in the history, every request after
+;; it (the mini's drive of 2026-12-10, 37 requests in a row; the model
+;; had returned an empty thinking block to a request that had not asked
+;; for thinking).  `redacted_thinking' blocks carry `data' and replay
+;; as they are.
+
+(defun efrit-content-block-get (block key)
+  "KEY (a string) of BLOCK: a hash table, or an alist with string or symbol keys."
+  (cond ((hash-table-p block) (gethash key block))
+        ((consp block) (or (cdr (assoc key block))
+                           (cdr (assq (intern key) block))))))
+
+(defun efrit-content-dead-thinking-p (block)
+  "Non-nil when BLOCK is a thinking block the API refuses on replay.
+That is a `thinking' block with no text or no signature."
+  (and (equal (efrit-content-block-get block "type") "thinking")
+       (let ((text (efrit-content-block-get block "thinking"))
+             (signature (efrit-content-block-get block "signature")))
+         (or (not (stringp text)) (string-empty-p text)
+             (not (stringp signature)) (string-empty-p signature)))))
+
+(defun efrit-content-replayable-blocks (content)
+  "CONTENT (a vector or list of blocks) without its dead thinking blocks, as a vector.
+Returns CONTENT itself when nothing is dropped, nil when nothing is left."
+  (let* ((blocks (if (vectorp content) (append content nil) content))
+         (kept (cl-remove-if #'efrit-content-dead-thinking-p blocks)))
+    (cond ((= (length kept) (length blocks)) content)
+          (kept (vconcat kept))
+          (t nil))))
+
+(defun efrit-content-replayable-messages (messages)
+  "MESSAGES (a list of role/content alists) with dead thinking blocks removed.
+An assistant message that held nothing else is dropped: the API
+combines the user messages on either side of it into one turn.
+Returns (MESSAGES . DROPPED-BLOCKS); MESSAGES is the same list when
+nothing changed."
+  (let ((dropped 0) (changed nil) (out nil))
+    (dolist (m messages)
+      (let ((content (efrit-content-block-get m "content")))
+        (if (or (not (equal (efrit-content-block-get m "role") "assistant"))
+                (stringp content) (null content))
+            (push m out)
+          (let ((kept (efrit-content-replayable-blocks content)))
+            (cond ((eq kept content) (push m out))
+                  (t (setq changed t
+                           dropped (+ dropped (- (length content) (length kept))))
+                     (when kept
+                       (push (if (hash-table-p m)
+                                 (let ((copy (copy-hash-table m))) (puthash "content" kept copy) copy)
+                               (mapcar (lambda (cell)
+                                         (if (member (car cell) '(content "content"))
+                                             (cons (car cell) kept)
+                                           cell))
+                                       m))
+                             out))))))))
+    (cons (if changed (nreverse out) messages) dropped)))
+
 ;;; Tool Use Accessors
 
 (defun efrit-tool-use-id (tool-use-item)

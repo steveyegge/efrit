@@ -522,7 +522,7 @@ OLD-LABEL and NEW-LABEL name the sides."
           ;; The library labels with the temp names; we rewrite the
           ;; header lines to the labels asked for.
           (let ((diff-use-labels nil))
-            (with-current-buffer (diff-no-select old-file new-file "-u" t
+            (with-current-buffer (diff-no-select old-file new-file (efrit-vcs--unified-switches) t
                                                  (generate-new-buffer " *efrit-vcs-diff*"))
               (efrit-vcs--await-buffer (current-buffer))
               (prog1 (efrit-vcs--relabel
@@ -531,6 +531,25 @@ OLD-LABEL and NEW-LABEL name the sides."
                 (kill-buffer)))))
       (ignore-errors (delete-file old-file))
       (ignore-errors (delete-file new-file)))))
+
+(defvar diff-switches)
+
+(defun efrit-vcs--unified-switches ()
+  "The user's `diff-switches' with `-u' added unless they select unified output already.
+Switches given to `diff-no-select' replace `diff-switches', so a bare
+\"-u\" threw away the user's own: with `diff-command' \"git\" and
+switches (\"diff\" \"--no-index\") the command became `git -u a b'
+\(the mini's drive, 2026-12-10: \"unknown option: -u\" in the edit
+history)."
+  (let ((switches (cond ((null diff-switches) nil)
+                        ((listp diff-switches) diff-switches)
+                        (t (split-string diff-switches)))))
+    (if (cl-some (lambda (s) (or (member s '("-u" "--unified"))
+                                 (string-prefix-p "-U" s)
+                                 (string-prefix-p "--unified=" s)))
+                 switches)
+        switches
+      (append switches (list "-u")))))
 
 (defun efrit-vcs--relabel (text old-label new-label)
   "TEXT with its ---/+++ header lines naming OLD-LABEL and NEW-LABEL."
@@ -545,12 +564,19 @@ OLD-LABEL and NEW-LABEL name the sides."
                lines "\n")))
 
 (defun efrit-vcs--strip-diff-chrome (text)
-  "TEXT without the command line `diff-no-select' writes first and its trailer."
-  (let ((lines (split-string text "\n")))
-    (setq lines (cl-remove-if (lambda (l) (or (string-prefix-p "diff -u" l)
-                                              (string-prefix-p "Diff finished" l)))
-                              lines))
-    (string-trim-right (mapconcat #'identity lines "\n"))))
+  "TEXT from its first `--- ' header line, without the `Diff finished' trailer.
+What comes before the header is the command line `diff-no-select'
+writes, and whatever the diff program says about itself first (git's
+`diff --git' and `index' lines).  No header means no differences."
+  (let* ((lines (split-string text "\n"))
+         (from (cl-position-if (lambda (l) (string-prefix-p "--- " l)) lines)))
+    (if (null from)
+        ""
+      (string-trim-right
+       (mapconcat #'identity
+                  (cl-remove-if (lambda (l) (string-prefix-p "Diff finished" l))
+                                (nthcdr from lines))
+                  "\n")))))
 
 ;;;; Showing the user
 

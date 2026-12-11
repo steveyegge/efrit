@@ -119,5 +119,30 @@ description; apply with pop restores the tree and removes it."
     (should-not (string-match-p "Diff finished" d)))
   (should (string-empty-p (efrit-vcs-diff-strings "same\n" "same\n"))))
 
+(ert-deftest test-vcs-diff-strings-keeps-the-users-diff-command ()
+  "The user's `diff-switches' go to the diff program with `-u' added once;
+a `git' with (\"diff\" \"--no-index\") then works, and git's own
+header lines are not in the result (the mini, 2026-12-10: `git -u a b',
+\"unknown option: -u\" recorded as the edit history)."
+  (let ((diff-switches '("diff" "--no-index")))
+    (should (equal '("diff" "--no-index" "-u") (efrit-vcs--unified-switches))))
+  (let ((diff-switches "-U3"))
+    (should (equal '("-U3") (efrit-vcs--unified-switches))))
+  (let ((diff-switches nil))
+    (should (equal '("-u") (efrit-vcs--unified-switches))))
+  (should (equal "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-b\n+c"
+                 (efrit-vcs--relabel
+                  (efrit-vcs--strip-diff-chrome
+                   "git diff --no-index -u /tmp/old /tmp/new\ndiff --git a/tmp/old b/tmp/new\nindex 1..2 100644\n--- a/tmp/old\n+++ b/tmp/new\n@@ -1 +1 @@\n-b\n+c\n\nDiff finished.  Thu Dec 10 19:00:00 2026\n")
+                  "a/x" "b/x")))
+  (skip-unless (executable-find "git"))
+  (let ((diff-command "git") (diff-switches '("diff" "--no-index")))
+    (let ((d (efrit-vcs-diff-strings "a\nb\n" "a\nc\n" "a/x" "b/x")))
+      (should (string-match-p "^--- a/x" d))
+      (should (string-match-p "^-b$" d))
+      (should (string-match-p "^\\+c$" d))
+      (should-not (string-match-p "^diff --git" d))
+      (should-not (string-match-p "unknown option" d)))))
+
 (provide 'test-vcs)
 ;;; test-vcs.el ends here

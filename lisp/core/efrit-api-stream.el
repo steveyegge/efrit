@@ -17,7 +17,9 @@
 ;;   filter, calling ON-TEXT with each assistant text delta so the
 ;;   agent buffer can render as tokens arrive;
 ;; - reassembles the final message -- text blocks, tool_use blocks
-;;   with their JSON-accumulated input, stop_reason, usage -- into the
+;;   with their JSON-accumulated input, thinking blocks with their
+;;   signature (a thinking block without text or signature is dropped:
+;;   the API refuses it on replay), stop_reason, usage -- into the
 ;;   same hash-table shape `efrit-api-parse-response' produces, so
 ;;   `efrit-loop-handle-response' and everything downstream are
 ;;   unchanged;
@@ -133,6 +135,12 @@ When nil (or curl is missing) the url-retrieve path is used."
            ("thinking_delta"
             (puthash "thinking" (concat (or (gethash "thinking" blk) "")
                                         (gethash "thinking" delta))
+                     blk))
+           ;; the block's signature comes last, in one or more deltas;
+           ;; the API takes the block back only with it
+           ("signature_delta"
+            (puthash "signature" (concat (or (gethash "signature" blk) "")
+                                         (gethash "signature" delta))
                      blk))))))
     ("content_block_stop"
      (let* ((idx (gethash "index" data))
@@ -206,6 +214,13 @@ When nil (or curl is missing) the url-retrieve path is used."
     ;; cannot run, and the API would want a result for it
     (when (efrit-api-stream-cancelled st)
       (setq blocks (cl-remove-if-not (lambda (b) (equal (gethash "type" (cdr b)) "text")) blocks)))
+    ;; A thinking block with no text or no signature (the stream cut
+    ;; before its signature, or the model sent an empty one) cannot go
+    ;; back to the API; in the history it would fail every later request
+    (let ((dead (cl-count-if (lambda (b) (efrit-content-dead-thinking-p (cdr b))) blocks)))
+      (when (> dead 0)
+        (efrit-log 'debug "stream: dropped %d thinking block(s) without text or signature" dead)
+        (setq blocks (cl-remove-if (lambda (b) (efrit-content-dead-thinking-p (cdr b))) blocks))))
     ;; tool_use blocks that never got content_block_stop: finalize input
     (dolist (b blocks)
       (let ((blk (cdr b)))
