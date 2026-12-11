@@ -182,7 +182,8 @@ Otherwise the live model/caching checks run only with a prefix arg."
                                 (lambda () (dolist (f stale) (delete-file (concat f "c"))))))))
       (if (version<= "28.1" emacs-version)
           (efrit-doctor--ok (format "Emacs %s" emacs-version))
-        (efrit-doctor--fail (format "Emacs %s too old" emacs-version) "28.1 or later is required.")))))
+        (efrit-doctor--fail (format "Emacs %s too old" emacs-version) "28.1 or later is required."))
+      (efrit-doctor--check-diff-command))))
 
 ;;; 2. Variables
 
@@ -505,6 +506,35 @@ as a slow checker (2026-12-09/10)."
                         (concat "Emacs 30+ runs Flymake's elisp backends (byte-compile, checkdoc) only on files under `trusted-content', and disables them elsewhere with a one-line message.  "
                                 "Edits to .el files here come back without the new-diagnostics note and get_diagnostics sees nothing from Flymake.  "
                                 "If you trust this project, add its directory (with a trailing slash) to `trusted-content'."))))
+
+(defvar diff-command)
+(declare-function efrit-vcs--diff-files "efrit-vcs" (old-file new-file command switches))
+(declare-function efrit-vcs--unified-switches "efrit-vcs" ())
+(declare-function efrit-vcs--diff-failed-p "efrit-vcs" (raw))
+(declare-function efrit-vcs--first-output-line "efrit-vcs" (raw))
+
+(defun efrit-doctor--check-diff-command ()
+  "Warn when the user's `diff-command' cannot diff two files.
+efrit's edit history, rewrite preview and edit results go through
+`diff-no-select'.  One Emacs had `diff-command' set to \"git\": every
+such diff was git's usage text (2026-12-10).  efrit falls back to
+plain `diff -u' and logs it once; this says so up front."
+  (require 'efrit-vcs)
+  (let* ((old (make-temp-file "efrit-doctor-old-"))
+         (new (make-temp-file "efrit-doctor-new-"))
+         (raw (unwind-protect
+                  (progn (with-temp-file old (insert "a\n"))
+                         (with-temp-file new (insert "b\n"))
+                         (condition-case err
+                             (efrit-vcs--diff-files old new diff-command (efrit-vcs--unified-switches))
+                           (error (format "\n%s" (error-message-string err)))))
+                (ignore-errors (delete-file old))
+                (ignore-errors (delete-file new)))))
+    (if (efrit-vcs--diff-failed-p raw)
+        (efrit-doctor--warn (format "diff-command %S cannot diff two files" diff-command)
+                            (format "It said: %s.  efrit's edit history, rewrite preview and edit_file results use `diff-no-select'; efrit runs plain `diff -u' instead and logs it once.  Set `diff-command' to a diff program (\"diff\")."
+                                    (efrit-vcs--first-output-line raw)))
+      (efrit-doctor--ok (format "diff-command %S diffs" diff-command)))))
 
 (defun efrit-doctor--check-review ()
   (efrit-doctor--layer "Review"

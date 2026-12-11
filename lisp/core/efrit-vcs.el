@@ -505,32 +505,59 @@ Returns the number of files copied."
 
 ;;;; Plain diffs between two texts (no repository)
 
+(defvar efrit-vcs--diff-command-warned nil
+  "Non-nil after the warning that `diff-command' produced no diff; once per Emacs.")
+
 (defun efrit-vcs-diff-strings (old new &optional old-label new-label)
   "The unified diff of OLD against NEW (strings), via the `diff' library.
-OLD-LABEL and NEW-LABEL name the sides."
+OLD-LABEL and NEW-LABEL name the sides.  The user's `diff-command' and
+`diff-switches' run first; when they produce neither a hunk nor the
+no-differences verdict (a `diff-command' of \"git\" cannot diff two
+files: `git -u -r a b' is a usage error, as one Emacs had it,
+2026-12-10), plain `diff -u' runs instead and the log says so once."
   (let ((old-file (make-temp-file "efrit-old-"))
         (new-file (make-temp-file "efrit-new-")))
     (unwind-protect
         (progn
           (with-temp-file old-file (insert old))
           (with-temp-file new-file (insert new))
-          ;; No --label switches of our own: `diff-no-select' splices
-          ;; switches into the shell line unquoted, and when
-          ;; `diff-use-labels' is t it adds its own --label pair, so a
-          ;; diff that accepts two labels took ours as file names
-          ;; ("diff: notes.txt: No such file", 2026-09-28 live run).
-          ;; The library labels with the temp names; we rewrite the
-          ;; header lines to the labels asked for.
-          (let ((diff-use-labels nil))
-            (with-current-buffer (diff-no-select old-file new-file (efrit-vcs--unified-switches) t
-                                                 (generate-new-buffer " *efrit-vcs-diff*"))
-              (efrit-vcs--await-buffer (current-buffer))
-              (prog1 (efrit-vcs--relabel
-                      (efrit-vcs--strip-diff-chrome (buffer-string))
-                      (or old-label "a") (or new-label "b"))
-                (kill-buffer)))))
+          (let ((raw (efrit-vcs--diff-files old-file new-file diff-command (efrit-vcs--unified-switches))))
+            (when (efrit-vcs--diff-failed-p raw)
+              (unless efrit-vcs--diff-command-warned
+                (setq efrit-vcs--diff-command-warned t)
+                (efrit-log 'warn "diff-command %S with switches %S produced no diff (%s); efrit uses plain `diff -u' instead. Set `diff-command' to a diff program."
+                           diff-command (efrit-vcs--unified-switches) (efrit-vcs--first-output-line raw)))
+              (setq raw (efrit-vcs--diff-files old-file new-file "diff" '("-u"))))
+            (efrit-vcs--relabel (efrit-vcs--strip-diff-chrome raw)
+                                (or old-label "a") (or new-label "b"))))
       (ignore-errors (delete-file old-file))
       (ignore-errors (delete-file new-file)))))
+
+(defun efrit-vcs--diff-files (old-file new-file command switches)
+  "What `diff-no-select' writes for OLD-FILE against NEW-FILE under COMMAND and SWITCHES."
+  ;; No --label switches of our own: `diff-no-select' splices switches
+  ;; into the shell line unquoted, and when `diff-use-labels' is t it
+  ;; adds its own --label pair, so a diff that accepts two labels took
+  ;; ours as file names ("diff: notes.txt: No such file", 2026-09-28
+  ;; live run).  The library labels with the temp names; the caller
+  ;; rewrites the header lines to the labels asked for.
+  (let ((diff-use-labels nil)
+        (diff-command command))
+    (with-current-buffer (diff-no-select old-file new-file switches t
+                                         (generate-new-buffer " *efrit-vcs-diff*"))
+      (efrit-vcs--await-buffer (current-buffer))
+      (prog1 (buffer-string) (kill-buffer)))))
+
+(defun efrit-vcs--diff-failed-p (raw)
+  "Non-nil when RAW, a `diff-no-select' buffer's text, is neither a diff nor a clean no-differences run.
+`diff-sentinel' writes \"(no differences)\" after a zero exit; a diff
+has a `--- ' header line; anything else is the program failing."
+  (not (or (string-match-p "^--- " raw)
+           (string-match-p "^Diff finished (no differences)" raw))))
+
+(defun efrit-vcs--first-output-line (raw)
+  "The program's first line in RAW: the one after the command line `diff-no-select' writes."
+  (or (nth 1 (split-string raw "\n")) ""))
 
 (defvar diff-switches)
 

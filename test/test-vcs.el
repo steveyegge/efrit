@@ -144,5 +144,31 @@ header lines are not in the result (the mini, 2026-12-10: `git -u a b',
       (should-not (string-match-p "^diff --git" d))
       (should-not (string-match-p "unknown option" d)))))
 
+(ert-deftest test-vcs-diff-strings-falls-back-when-diff-command-cannot-diff ()
+  "A `diff-command' that is no diff program (\"git\" with the default
+switches: `git -u -r a b' is a usage error -- one Emacs had exactly
+this, 2026-12-10) still yields the diff: plain `diff -u' runs in its
+place, the log says so once, and an unchanged text still reads as
+no differences."
+  (skip-unless (executable-find "git"))
+  (let ((diff-command "git") (diff-switches '("-u" "-r"))
+        (efrit-vcs--diff-command-warned nil)
+        (warned nil))
+    (cl-letf (((symbol-function 'efrit-log)
+               (lambda (level fmt &rest args)
+                 (when (eq level 'warn) (push (apply #'format fmt args) warned)))))
+      (let ((d (efrit-vcs-diff-strings "a\nb\n" "a\nc\n" "a/x" "b/x")))
+        (should (string-match-p "^--- a/x" d))
+        (should (string-match-p "^-b$" d))
+        (should (string-match-p "^\\+c$" d)))
+      (should (string-empty-p (efrit-vcs-diff-strings "same\n" "same\n")))
+      (should (= 1 (length warned)))
+      (should (string-match-p "unknown option: -u" (car warned)))
+      (should efrit-vcs--diff-command-warned)))
+  ;; the verdict helper on the raw shapes
+  (should-not (efrit-vcs--diff-failed-p "diff -u a b\n\nDiff finished (no differences).  now\n"))
+  (should-not (efrit-vcs--diff-failed-p "diff -u a b\n--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n\nDiff finished.  now\n"))
+  (should (efrit-vcs--diff-failed-p "git -u a b\nunknown option: -u\nusage: git\n\nDiff finished.  now\n")))
+
 (provide 'test-vcs)
 ;;; test-vcs.el ends here

@@ -244,5 +244,23 @@ inside it gets none (the live drive's missing diagnostics note, 2026-12-10)."
               (should-not efrit-doctor--findings))))
       (delete-directory root t))))
 
+(ert-deftest test-doctor-warns-when-diff-command-cannot-diff ()
+  "A `diff-command' that is not a diff program gets a warning naming what
+it said; a working one gets an ok row (one Emacs had \"git\" there,
+2026-12-10, and every edit-history entry was git's usage text)."
+  (skip-unless (executable-find "git"))
+  (skip-unless (executable-find "diff"))
+  (let ((diff-command "git") (diff-switches '("-u" "-r")) (efrit-doctor--findings nil))
+    (efrit-doctor--check-diff-command)
+    (should (cl-some (lambda (r) (and (eq (car r) 'warn)
+                                      (string-match-p "cannot diff two files" (cadr r))
+                                      (string-match-p "unknown option: -u" (caddr r))))
+                     efrit-doctor--findings)))
+  (let ((diff-command "diff") (diff-switches "-u") (efrit-doctor--findings nil))
+    (efrit-doctor--check-diff-command)
+    (should (cl-some (lambda (r) (and (eq (car r) 'ok) (string-match-p "diffs" (cadr r))))
+                     efrit-doctor--findings))
+    (should-not (cl-some (lambda (r) (eq (car r) 'warn)) efrit-doctor--findings))))
+
 (provide 'test-doctor)
 ;;; test-doctor.el ends here

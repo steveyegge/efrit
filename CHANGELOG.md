@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.13] - 2026-12-10
+
+The second drive on the mini: 95 PASS, 3 FAIL, 1 SKIP.  Two of the
+three were `efrit-vcs-diff-strings` returning nothing there.
+
+### Fixed
+
+- A `diff-command` that is not a diff program (that Emacs has `diff-command` `git` with the default switches, so every diff ran `git -u -r a b`: a usage error) left the edit history, the rewrite preview and `edit_file` results empty, and before 0.35.12 filled them with git's usage text.  `efrit-vcs-diff-strings` now tells a failed run from a clean one (a `--- ` header, or `diff-sentinel`'s "(no differences)"), runs plain `diff -u` in its place, and logs the command's first line once.  `efrit-doctor` says so in the Installation layer: "diff-command "git" cannot diff two files".  Tests on the real `git` usage error.
+
 ## [0.35.12] - 2026-12-10
 
 The first drive against the direct API (a Mac mini, `claude-opus-5`
