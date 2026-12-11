@@ -137,6 +137,18 @@ review outage does not stall edits the sandbox already gates."
                         :value-type (choice (const approve) (const reject))))
   :group 'efrit-review)
 
+(defcustom efrit-review-timeout 90
+  "Seconds a review request may take before it counts as failed.
+A reviewer's verdict is a few lines; the request that stalls is the
+transport, not the reviewer (the direct API over `url-retrieve',
+2026-12-11: the turn's own request answered in a second, the review
+call never came back).  `efrit-api-async-timeout' (300) is the limit
+for a turn's request; a review that long holds every write and exec
+call of the turn.  Past this limit `efrit-review-on-failure' decides.
+nil: `efrit-api-async-timeout' applies."
+  :type '(choice (const :tag "The request timeout" nil) integer)
+  :group 'efrit-review)
+
 (defun efrit-review-failure-policy (classes)
   "The failure verdict for a batch whose tool calls have CLASSES.
 `reject' if any class maps to reject in `efrit-review-on-failure'."
@@ -944,7 +956,8 @@ the calls in the reviewer's view and never decide anything."
                                    (:prompt . ,prompt)))
     (condition-case err
         (let ((efrit-api-request-purpose
-               (format "reviewing %d proposed tool call(s) before they run" call-count)))
+               (format "reviewing %d proposed tool call(s) before they run" call-count))
+              (efrit-api-async-timeout (or efrit-review-timeout efrit-api-async-timeout)))
           (efrit-api-request-async
            request
          (lambda (response)

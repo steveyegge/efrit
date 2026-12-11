@@ -28,6 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.16] - 2026-12-11
+
+Phase 1 on the mini (Opus 5, direct API): 9 PASS, 4 FAIL, 1 SKIP; one
+of the four was efrit's, three were the harness's.
+
+### Fixed
+
+- A review request had no limit of its own: it ran under `efrit-api-async-timeout` (300 s), longer than any reviewer answer and longer than a live turn.  On the direct API over `url-retrieve` one review call never came back (the turn's own request had answered in a second); the turn sat on it until the harness cancelled at 180 s.  `efrit-review-timeout` (90 s) now bounds the request; past it `efrit-review-on-failure` decides as for any failed review.  Test `test-review-request-has-its-own-shorter-timeout`.
+- Live phase 1 starts with step 1.0, a fresh scratch session: in a long-lived Emacs the scratch buffer kept the last run's history, and 1.1 asked about a file whose contents were already in it — the model answered from memory, no tool.
+- Live 1.2b read a `read_file` after the replayed write as a repeat of the read before the pause; Opus 5 reads its work back.  The first tool of the replay is what must be the deferred write.
+- Live 1.2d and the turn timeout report the turn's tools, answer, and reviews started/answered, so a FAIL carries its evidence; 1.6 (three reviewed exec calls and a redirect round) waits twice the turn timeout.
+
 ## [0.35.15] - 2026-12-11
 
 Phase 2 on the Linux box, run 6: 26 PASS, 1 FAIL, and the FAIL was

@@ -312,6 +312,26 @@ completes an earlier addition then reads as one move (2026-10-20)."
             (should (string-match-p "AGENT SAID THIS TURN:\nEditing\\." text))
             (should (string-match-p "1\\. edit_file" text))))))))
 
+(ert-deftest test-review-request-has-its-own-shorter-timeout ()
+  "The review request runs under `efrit-review-timeout', not the turn
+request's `efrit-api-async-timeout' (300 s): a review call that stalled
+on the direct API held a live turn past the harness's 180 s on
+2026-12-11; nil falls back to the request timeout."
+  (let ((seen nil)
+        (efrit-review-enabled t)
+        (efrit-api-async-timeout 300)
+        (content (vector (test-review--text "Editing.")
+                         (test-review--tool-use "1" "edit_file" '(("path" . "a"))))))
+    (cl-letf (((symbol-function 'efrit-api-request-async)
+               (lambda (_request callback &optional _error-callback)
+                 (push efrit-api-async-timeout seen)
+                 (funcall callback (test-review--reviewer-response "{\"verdict\": \"approve\"}")))))
+      (let ((efrit-review-timeout 90))
+        (efrit-review-turn "s1" (list '((role . "user") (content . "fix a"))) content #'ignore))
+      (let ((efrit-review-timeout nil))
+        (efrit-review-turn "s1" (list '((role . "user") (content . "fix a"))) content #'ignore))
+      (should (equal '(300 90) seen)))))
+
 ;;; Verdicts
 
 (ert-deftest test-review-advisor-lines-inform-the-reviewer-only ()

@@ -354,14 +354,37 @@ Returns the `turn-complete' event (its `:stop-reason' says which)."
         (efrit-live-wait-event 'turn-complete (efrit-live-session-id) (or seconds efrit-live-turn-timeout))
       (efrit-live-fail
        (with-current-buffer buf (ignore-errors (efrit-agent-cancel)))
-       (efrit-live-fail "the turn did not end in %ds" (or seconds efrit-live-turn-timeout))))))
+       ;; what the turn had done when it ran out says where it sat: a
+       ;; review that never came back shows as a review-start with no
+       ;; verdict (the mini, 2026-12-11)
+       (efrit-live-fail "the turn did not end in %ds; tools %S; reviews started %d, verdicts %d"
+                        (or seconds efrit-live-turn-timeout) (efrit-live-tools)
+                        (length (efrit-live-events 'review-start (efrit-live-session-id)))
+                        (length (efrit-live-events 'review-verdict (efrit-live-session-id))))))))
+
+(defun efrit-live-fresh-session ()
+  "Give the scratch agent a new session: a run starts with no history.
+The scratch buffer outlives a run in a long-lived Emacs, and 1.1 then
+asked about a file whose contents sat in the last run's history: the
+model answered from memory, no tool (the mini, 2026-12-11)."
+  (when (buffer-live-p efrit-live--buffer)
+    (let ((kill-buffer-query-functions nil))
+      (with-current-buffer efrit-live--buffer
+        (when (efrit-agent--session-busy-p) (ignore-errors (efrit-agent-cancel))))
+      (kill-buffer efrit-live--buffer)))
+  (setq efrit-live--buffer nil efrit-live--events nil)
+  (efrit-live-session-id))
 
 (defun efrit-live-answer (text &optional seconds)
   "Answer the scratch agent's pending question with TEXT; wait for the turn to end."
   (efrit-live-watch)
   (with-current-buffer (efrit-live-agent)
+    ;; the turn's tools and answer say why it did not pause (the mini,
+    ;; 2026-12-11 1.2d: "status idle" and nothing else to go on)
     (efrit-live-check (eq (efrit-repl-session-status efrit-agent--repl-session) 'waiting)
-                      "no question is pending (status %s)" (efrit-repl-session-status efrit-agent--repl-session))
+                      "no question is pending (status %s); the turn's tools %S; answer: %s"
+                      (efrit-repl-session-status efrit-agent--repl-session) (efrit-live-tools)
+                      (truncate-string-to-width (efrit-live-last-answer) 160 nil nil "…"))
     (efrit-agent--answer-question text))
   (efrit-live-wait-event 'turn-complete (efrit-live-session-id) (or seconds efrit-live-turn-timeout)
                          (lambda (e) (not (equal (alist-get :stop-reason e) "waiting-for-user")))))
@@ -399,6 +422,9 @@ Returns the `turn-complete' event (its `:stop-reason' says which)."
 (declare-function efrit-repl-session-meta-get "efrit-repl-session" (session key))
 (declare-function efrit-agent-busy-submit-queue "efrit-agent-input" (input))
 (declare-function efrit-provenance-strip "efrit-provenance" (text))
+
+(efrit-live-defstep "1.0" solo "a fresh scratch session for this run"
+  (cons 'PASS (efrit-live-fresh-session)))
 
 (efrit-live-defstep "1.1" solo "provenance: a tool-backed answer ends with a Sources line the note names"
   ;; which read tool the model picks is its business (2026-12-09 live:
@@ -489,13 +515,15 @@ live, step 1.2d), and nothing defers."
     (efrit-live-check (efrit-live-events 'permission-answered (efrit-live-session-id)) "no permission-answered event")
     ;; the read of target.txt ran before the pause; the replay starts
     ;; at the deferred write and must not read again (the event record
-    ;; was cleared by the answer: the replay's own tools are what it holds)
+    ;; was cleared by the answer: the replay's own tools are what it
+    ;; holds).  A read AFTER the write is the model reading its work
+    ;; back (Opus 5, 2026-12-11), not a repeat: the first tool of the
+    ;; replay is what tells.  "create it" is a create_file as often as
+    ;; an edit_file (2026-12-09 live): any write tool is the deferred call
     (let ((replayed (efrit-live-tools)))
-      (efrit-live-check (not (member "read_file" replayed)) "read_file ran again in the replay: %S" replayed)
-      ;; "create it" is a create_file as often as an edit_file (2026-12-09
-      ;; live: create_file); any write tool is the deferred call
-      (efrit-live-check (cl-intersection efrit-live--write-tools replayed :test #'equal)
-                        "the replay did not run a write tool: %S" replayed)
+      (efrit-live-check replayed "the replay ran no tool")
+      (efrit-live-check (member (car replayed) efrit-live--write-tools)
+                        "the replay started with %s, not the deferred write: %S" (car replayed) replayed)
       (cons 'PASS (format "replayed %S" replayed)))))
 
 (efrit-live-defstep "1.2c" solo "deferred: Deny makes the call read as declined and the model goes on"
@@ -608,7 +636,11 @@ live, step 1.2d), and nothing defers."
     ;; the tool is named: left to itself the model ran `false' once with
     ;; run_program and then from eval_sexp, whose result is a success
     ;; however the command ended (2026-12-10 drive 6)
-    (efrit-live-turn "Run the program false three times with the run_program tool, one call each, no other tool, and report each exit status.")
+    ;; three exec calls, each reviewed, then the redirect round: twice
+    ;; the usual turn on a slow route (the mini, 2026-12-11, ran out at
+    ;; 180 s with one review still out)
+    (efrit-live-turn "Run the program false three times with the run_program tool, one call each, no other tool, and report each exit status."
+                     (* 2 efrit-live-turn-timeout))
     (let ((redirects (efrit-live-events 'guard-redirect (efrit-live-session-id)))
           (runs (cl-count "run_program" (efrit-live-tools) :test #'equal)))
       (if (and (null redirects) (< runs efrit-guard-min-calls))

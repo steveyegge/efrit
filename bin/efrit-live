@@ -88,7 +88,7 @@ setq() {
 phase1() {
   local m=$1
   load "$m"
-  for s in 1.1 1.1b 1.2a 1.2b 1.2c 1.2d 1.4a 1.4b 1.5a 1.5b 1.6 1.7 1.8 1.11; do
+  for s in 1.0 1.1 1.1b 1.2a 1.2b 1.2c 1.2d 1.4a 1.4b 1.5a 1.5b 1.6 1.7 1.8 1.11; do
     step "$m" "$s" || true
   done
 }
