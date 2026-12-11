@@ -289,6 +289,7 @@ after Allow\" on a turn that had done what was asked)."
 (declare-function efrit-submit "efrit-agent-input" (shown &optional api-input buffer))
 (declare-function efrit-agent--session-busy-p "efrit-agent-input")
 (declare-function efrit-agent--answer-question "efrit-agent-input" (text))
+(declare-function efrit-repl-loop-abandon-turn "efrit-repl-loop" (session))
 (declare-function efrit-agent-cancel "efrit-agent")
 (declare-function efrit-repl-session-id "efrit-repl-session" (session))
 (declare-function efrit-repl-session-status "efrit-repl-session" (session))
@@ -345,6 +346,7 @@ after Allow\" on a turn that had done what was asked)."
 Returns the `turn-complete' event (its `:stop-reason' says which)."
   (efrit-live-watch)
   (let ((buf (efrit-live-agent)))
+    (efrit-live-ensure-idle)
     (with-current-buffer buf
       (when (efrit-agent--session-busy-p)
         (efrit-live-wait (lambda () (not (efrit-agent--session-busy-p))) 30 "the previous turn to end")))
@@ -399,7 +401,33 @@ model answered from memory, no tool (the mini, 2026-12-11)."
                     (efrit-live-events 'note)))
 
 (defun efrit-live-last-answer ()
-  (or (efrit-repl-session-last-answer (efrit-live-session)) ""))
+  "The scratch session's last answer: its last text, or the completion
+message of the last turn when the model put the answer there (Opus 5
+ends turns through session_complete and may write nothing else,
+2026-12-11: 1.1 showed an empty answer)."
+  (let ((text (or (efrit-repl-session-last-answer (efrit-live-session)) "")))
+    (if (string-empty-p text)
+        (or (alist-get :completion-message
+                       (car (last (efrit-live-events 'turn-complete (efrit-live-session-id)))))
+            "")
+      text)))
+
+(defun efrit-live-pending-question ()
+  "The question the scratch session waits on, or nil."
+  (let ((session (efrit-live-session)))
+    (and (eq (efrit-repl-session-status session) 'waiting)
+         (or (car (efrit-repl-session-pending-question session)) "(a permission or question)"))))
+
+(defun efrit-live-ensure-idle ()
+  "Abandon a question the scratch session still waits on; return its text, or nil.
+A step that expected an answer and got a question leaves the session
+waiting; the next step's input would then be taken as the answer, or
+refused (1.8: \"hand over between turns\", 2026-12-11).  Steps that
+mean to answer use `efrit-live-answer', never this."
+  (when-let* ((question (efrit-live-pending-question)))
+    (efrit-log 'warn "efrit-live: abandoning the pending question before the next turn: %s" question)
+    (efrit-repl-loop-abandon-turn (efrit-live-session))
+    question))
 
 (defun efrit-live-set-level (level)
   (efrit-approval-set level (efrit-live-session)))
@@ -440,8 +468,10 @@ model answered from memory, no tool (the mini, 2026-12-11)."
                       (car (efrit-repl-session-pending-question (efrit-live-session))) tools)
     (efrit-live-check tools "the model answered with no tool at all")
     (let ((sources (efrit-live-events 'sources (efrit-live-session-id))))
-      (efrit-live-check sources "no sources event; tools %S; answer: %s" tools
-                        (truncate-string-to-width (efrit-live-last-answer) 120 nil nil "…"))
+      ;; the answer may sit in session_complete's message rather than in
+      ;; a text block (Opus 5): `efrit-live-last-answer' reads both
+      (efrit-live-check sources "no sources event; tools %S; ended %s; answer: %s" tools (efrit-live-ended ev)
+                        (truncate-string-to-width (efrit-live-last-answer) 200 nil nil "…"))
       (let ((refs (alist-get :refs (car sources))))
         (efrit-live-check (cl-some (lambda (r) (member (plist-get r :tool) tools)) refs)
                           "the Sources line names none of the turn's tools %S: %S" tools refs)
@@ -656,7 +686,10 @@ live, step 1.2d), and nothing defers."
   (require 'efrit-notes)
   (let ((root (efrit-live-project)))
     (efrit-live-turn "Remember, as a fact note, that this project's tests are run with: make check")
-    (efrit-live-check (member "note" (efrit-live-tools)) "no note call: %S" (efrit-live-tools))
+    ;; a model that asks instead (Opus 5, 2026-12-11: search_content, then
+    ;; request_user_input) leaves the session waiting: say what it asked
+    (efrit-live-check (member "note" (efrit-live-tools)) "no note call: %S%s" (efrit-live-tools)
+                      (let ((q (efrit-live-pending-question))) (if q (format "; it asked: %s" q) "")))
     (let ((n (length (efrit-notes-live root))))
       (efrit-live-check (> n 0) "no live note after the turn")
       (efrit-live-turn "What command runs this project's tests? Answer from what you already know, in three words or fewer.")
@@ -675,6 +708,9 @@ live, step 1.2d), and nothing defers."
   (require 'efrit-handoff)
   (require 'efrit-timers)
   (efrit-live-watch)
+  ;; a question left by the step before is not this step's: the handoff
+  ;; refuses a waiting session ("hand over between turns", 2026-12-11)
+  (efrit-live-ensure-idle)
   (let* ((session (efrit-live-session))
          (old-id (efrit-repl-session-id session))
          (timers-before (length (efrit-timers-list old-id))))

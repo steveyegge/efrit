@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.35.17] - 2026-12-11
+
+Phase 1 on the mini, third run: 11 PASS, 3 FAIL, 1 SKIP.  Two of
+the three were one event the harness did not absorb.
+
+### Fixed
+
+- Live: a step whose turn ended in a question the step did not expect (1.7: the model asked instead of calling `note`) left the session waiting, and 1.8's handoff was refused ("hand over between turns").  `efrit-live-turn` and 1.8 abandon such a question first (`efrit-live-ensure-idle`); 1.7's note quotes what the model asked.  Steps that answer on purpose use `efrit-live-answer` as before.
+- Live: `efrit-live-last-answer` reads `session_complete`'s message when the turn had no text (Opus 5 writes the answer there); 1.1's note showed an empty answer.
+
 ## [0.35.16] - 2026-12-11
 
 Phase 1 on the mini (Opus 5, direct API): 9 PASS, 4 FAIL, 1 SKIP; one
