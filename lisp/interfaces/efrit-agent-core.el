@@ -849,12 +849,24 @@ tables (session-local variables, guard, look-back, provenance, review
 rejections, stall rounds, session diff) have nothing to say to a
 resumed session and grew with every buffer opened and closed
 \(0.33.2).  Runs after `efrit-agent--save-session-on-kill' on
-`kill-buffer-hook'."
+`kill-buffer-hook'.
+
+Only the session's own buffer forgets it.  A buffer that renders a
+session it does not own (a sync peer showing a host session under
+`efrit-agent--session-id') leaves the owner's tables and registry
+entry alone: forgetting them dropped a live session's level, review
+switch and deferral while its agent buffer went on using it."
   (when-let* ((session-id (or (and (bound-and-true-p efrit-agent--repl-session)
                                    (fboundp 'efrit-repl-session-id)
                                    (efrit-repl-session-id efrit-agent--repl-session))
                               efrit-agent--session-id)))
-    (efrit-session-forget session-id)))
+    (let ((owner (and (fboundp 'efrit-repl-session-get)
+                      (when-let* ((session (efrit-repl-session-get session-id)))
+                        (efrit-repl-session-buffer session)))))
+      (if (and (buffer-live-p owner) (not (eq owner (current-buffer))))
+          (efrit-log 'debug "agent: %s killed; session %s belongs to %s and is kept"
+                     (buffer-name) session-id (buffer-name owner))
+        (efrit-session-forget session-id)))))
 
 (defun efrit-agent--update-elapsed (buffer)
   "Update the elapsed time display in BUFFER.

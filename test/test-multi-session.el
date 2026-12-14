@@ -271,6 +271,35 @@ answer to.  A buffer with no question leaves any menu alone."
       (dolist (buf (list a b))
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
+(ert-deftest test-ms-killing-a-viewer-buffer-keeps-the-owners-session ()
+  "A buffer that renders a session under `efrit-agent--session-id' without
+owning it (a sync peer in the same Emacs) must not forget the session
+when killed: the owner's buffer still uses it, and its level, review
+switch and deferral read through the registry.  The owner's own kill
+still forgets it."
+  (let* ((efrit-agent-auto-show nil)
+         (kill-buffer-query-functions nil)
+         (owner (test-ms--agent-buffer " *ms-owner*" temporary-file-directory))
+         (session (buffer-local-value 'efrit-agent--repl-session owner))
+         (id (efrit-repl-session-id session))
+         (viewer (get-buffer-create " *ms-viewer*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer viewer
+            (efrit-agent-mode)
+            (setq efrit-agent--session-id id
+                  efrit-agent--repl-session nil))
+          (efrit-approval-set 'YOLO session)
+          (kill-buffer viewer)
+          (should (eq session (efrit-repl-session-get id)))
+          (efrit-with-session id
+            (should (eq 'YOLO (efrit-approval-level)))
+            (should (efrit-prompt-unattended-p)))
+          (kill-buffer owner)
+          (should-not (efrit-repl-session-get id)))
+      (dolist (buf (list owner viewer))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
 (provide 'test-multi-session)
 ;;; test-multi-session.el ends here
 

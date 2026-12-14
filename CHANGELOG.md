@@ -28,6 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.36.3] - 2026-12-14
+
+### Fixed
+- Killing an agent buffer that only renders a session (a sync peer
+  buffer in the same Emacs, under the host session's id) no longer
+  forgets that session.  `efrit-agent--forget-session-on-kill` ran
+  `efrit-session-forget` for the id and dropped the owner's live
+  session from the registry and every per-session table: from then on
+  the owner's level read as unset, the reviewer ran under YOLO, and
+  an unusual sandbox request was refused instead of deferred.  Only
+  the session's own buffer forgets it.  Found by the test drive:
+  section 13 pairs with itself and kills its peer buffer; the section
+  14 deferral steps then failed in the drive and passed alone.
+
 ## [0.36.2] - 2026-12-14
 
 ### Security
