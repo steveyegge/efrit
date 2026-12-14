@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.36.4] - 2026-12-14
+
+### Fixed
+- Live step 1.5b: under YOLO a read the model wanders into outside the
+  project (a symlink out of `/usr/share`) now defers and pauses the
+  turn, as it should; the step denies such a pause, up to three times,
+  and judges the look-back verdicts that came before it.
+
 ## [0.36.3] - 2026-12-14
 
 ### Fixed

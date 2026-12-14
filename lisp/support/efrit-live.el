@@ -693,8 +693,16 @@ live, step 1.2d), and nothing defers."
   (let ((efrit-limits-ask nil))
     (efrit-limits-set 'max-iterations 3 'session (efrit-live-project))
     (unwind-protect
-        (let ((ev (efrit-live-turn "List the files under /usr/share, one directory per tool call, at least five calls, and only then summarize.")))
-          (efrit-live-check (efrit-live-finished-p ev) "ended %s" (efrit-live-ended ev))
+        (let ((ev (efrit-live-turn "List the files under /usr/share, one directory per tool call, at least five calls, and only then summarize."))
+              (denied 0))
+          ;; under YOLO a read the model wanders into (a symlink out of
+          ;; /usr/share) defers and pauses the turn; the absent user would
+          ;; deny it on return, and the judge's verdicts so far stand
+          (while (and (equal (alist-get :stop-reason ev) "waiting-for-user") (< denied 3))
+            (cl-incf denied)
+            (setq ev (efrit-live-answer (nth 1 efrit-deferred-options))))
+          (efrit-live-check (efrit-live-finished-p ev) "ended %s after %d denied permission(s)"
+                            (efrit-live-ended ev) denied)
           (let ((verdicts (mapcar (lambda (e) (alist-get :verdict e)) (efrit-live-events 'look-back-verdict (efrit-live-session-id))))
                 (continued (length (efrit-live-events 'look-back-continued (efrit-live-session-id))))
                 (statuses (mapcar (lambda (e) (alist-get :status e)) (efrit-live-events 'look-back (efrit-live-session-id)))))
