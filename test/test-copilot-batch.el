@@ -115,6 +115,40 @@ is `efrit-approval-default'; a bad name is refused."
     ;; the level is a string in the meta plist: it persists like :worktree
     (should (equal "YOLO" (efrit-repl-session-meta-get a :approval)))))
 
+(ert-deftest test-approval-running-session-beats-the-current-buffer ()
+  "A tool runs from a sentinel in whatever buffer is current.  With a
+manual agent's buffer current while a YOLO session's code runs, the
+gates (unattended prompts, default grants, review, the model) follow
+the running session; the buffer's own level is for its header and
+for the user's set command."
+  (let ((efrit-approval-default 'verify)
+        (efrit-review-enabled t)
+        (efrit-sandbox-default-project-grants '(read))
+        (efrit-current-session-id nil)
+        (yolo (efrit-repl-session-create temporary-file-directory))
+        (manual (efrit-repl-session-create temporary-file-directory)))
+    (efrit-approval-set 'YOLO yolo)
+    (efrit-approval-set 'manual manual)
+    (efrit-repl-session-meta-put yolo :model "model-of-yolo")
+    (with-temp-buffer
+      (setq-local efrit-agent--repl-session manual)
+      ;; outside any session's code: the buffer's agent
+      (should (eq 'manual (efrit-approval-level)))
+      (should (eq 'manual (efrit-approval-buffer-level)))
+      (should-not (efrit-prompt-unattended-p))
+      (efrit-with-session (efrit-repl-session-id yolo)
+        (should (eq 'YOLO (efrit-approval-level)))
+        (should (efrit-prompt-unattended-p))
+        (should (equal '(read write elisp shell net buffer) (efrit-sandbox-effective-default-grants)))
+        (should-not (efrit-review-enabled-p))
+        (should (equal "model-of-yolo" (efrit-session-model)))
+        ;; the header of the buffer in front of the user still says manual
+        (should (eq 'manual (efrit-approval-buffer-level)))
+        ;; and the user's set command acts on that buffer's agent
+        (efrit-approval-set 'auto)
+        (should (eq 'auto (efrit-approval-level manual)))
+        (should (eq 'YOLO (efrit-approval-level yolo)))))))
+
 (ert-deftest test-approval-advisor-checkbox ()
   "The advisor is wanted by default, off when unticked, and never on
 without a decision backend; the reviewer's availability check follows."

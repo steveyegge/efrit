@@ -129,7 +129,7 @@ setting anything here.")
   "The approval level of BUFFER's agent, as text."
   (with-current-buffer (or buffer (current-buffer))
     (or (alist-get 'approval (efrit-agent-settings--remote-meta))
-        (symbol-name (efrit-approval-level)))))
+        (symbol-name (efrit-approval-buffer-level)))))
 
 (defun efrit-agent-settings-directory (&optional buffer)
   "The directory BUFFER's agent works in, abbreviated.
@@ -146,7 +146,7 @@ For a remote session, the name the host sent (its last component)."
                       (efrit-session-model)
                       (if (efrit-approval--meta :model) "" " (the default)")))
       ('approval (format "%s\nmouse-1: choose the approval level"
-                         (efrit-approval-describe (efrit-approval-level))))
+                         (efrit-approval-describe (efrit-approval-buffer-level))))
       ('directory (format "the agent's directory: %s\ntools, shell and grants run here; not the file you edit\nmouse-1: change it"
                           (efrit-agent-settings-directory)))
       ('target (format "the buffer you work in: %s\n\"this file\", \"here\" and the region mean it%s\nmouse-1: go to it, change it, dismiss its context"
@@ -288,7 +288,7 @@ decision-model advisor as a toggle (disabled with no decision
 backend); and \"Explain the levels…\", the dialog, as a reference."
   (require 'efrit-presets)
   (let* ((remote (efrit-agent-settings--remote-meta))
-         (current (if remote (intern (or (alist-get 'approval remote) "verify")) (efrit-approval-level)))
+         (current (if remote (intern (or (alist-get 'approval remote) "verify")) (efrit-approval-buffer-level)))
          (menu (make-sparse-keymap (if remote "Approval level for the host's agent" "Approval level for this agent"))))
     (dolist (level (reverse (efrit-approval-level-names)))
       (define-key menu (vector level)

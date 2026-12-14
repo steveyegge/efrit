@@ -36,10 +36,10 @@ shown, else completion."
    (list (if (and (not noninteractive) (efrit-approval--menu-available-p))
              'menu
            (intern (completing-read
-                    (format "Approval level (now %s): " (efrit-approval-level))
+                    (format "Approval level (now %s): " (efrit-approval-buffer-level))
                     (mapcar (lambda (name) (format "%-7s %s" name (efrit-approval-level-property name :summary)))
                             (efrit-approval-level-names))
-                    nil t nil nil (symbol-name (efrit-approval-level)))))))
+                    nil t nil nil (symbol-name (efrit-approval-buffer-level)))))))
   (efrit-approval-ensure-session)
   (cond
    ((eq level 'menu) (efrit-approval-menu-open))
@@ -56,7 +56,7 @@ shown, else completion."
   "Move this agent to the next approval level, wrapping from YOLO to manual."
   (interactive)
   (let* ((names (efrit-approval-level-names))
-         (next (or (cadr (memq (efrit-approval-level) names)) (car names))))
+         (next (or (cadr (memq (efrit-approval-buffer-level) names)) (car names))))
     (efrit-approval-set next)
     (message "efrit: %s" (efrit-approval-describe next))))
 
@@ -94,8 +94,7 @@ shown, else completion."
 
 (defun efrit-approval--level-description (level)
   "The dialog row for LEVEL: name, summary, explanation; the current one marked."
-  (let* ((current (with-current-buffer (or efrit-approval--menu-buffer (current-buffer))
-                    (efrit-approval-level)))
+  (let* ((current (efrit-approval-buffer-level efrit-approval--menu-buffer))
          (now (eq level current))
          (title (format "%-7s %s%s" level (efrit-approval-level-property level :summary)
                         (if now "   ← now" ""))))
@@ -184,7 +183,7 @@ buffer.  Reached from the approval dropdown's \"Explain the levels…\"."
       (with-help-window "*efrit approval levels*"
         (with-current-buffer standard-output
           (insert (format "Approval level of %s: %s\n\n" (buffer-name buffer)
-                          (with-current-buffer buffer (efrit-approval-level))))
+                          (efrit-approval-buffer-level buffer)))
           (dolist (level (efrit-approval-level-names))
             (insert (format "%-7s %s\n" level (efrit-approval-level-property level :summary)))
             (insert "        " (efrit-approval--wrap (efrit-approval-level-property level :explain) "        ")

@@ -115,25 +115,42 @@ Only effective when a decision backend is configured and
 (declare-function efrit-repl-session-id "efrit-repl-session" (session))
 (defvar efrit-agent--repl-session)
 
+(defun efrit-approval--buffer-session ()
+  "The current buffer's own agent session, or nil outside an agent buffer."
+  (and (boundp 'efrit-agent--repl-session) efrit-agent--repl-session))
+
+(defun efrit-approval--running-session ()
+  "The session whose code runs now, or nil."
+  (and (bound-and-true-p efrit-current-session-id)
+       (fboundp 'efrit-repl-session-get)
+       (efrit-repl-session-get efrit-current-session-id)))
+
 (defun efrit-approval--session (&optional session)
-  "SESSION, else the agent buffer's, else the one whose code runs now."
+  "SESSION, else the one whose code runs now, else the agent buffer's.
+The running session comes first: a tool runs from a process sentinel
+in whatever buffer is current, and the level that gates its sandbox
+requests, its grants, its review and its model is that of the session
+that called it, not of the agent buffer the user happens to be
+looking at.  The buffer's session serves the user's own commands and
+the header (`efrit-approval-set', `efrit-approval-buffer-level'),
+which run outside any session's code."
   (or session
-      (and (boundp 'efrit-agent--repl-session) efrit-agent--repl-session)
-      (and (bound-and-true-p efrit-current-session-id)
-           (fboundp 'efrit-repl-session-get)
-           (efrit-repl-session-get efrit-current-session-id))))
+      (efrit-approval--running-session)
+      (efrit-approval--buffer-session)))
 
 (declare-function efrit-agent-repl-session "efrit-agent-input" (&optional buffer))
 
 (defun efrit-approval-ensure-session ()
   "In an agent buffer with no REPL session yet, create its session.
 A level or model chosen before the first message must land on the
-session that message will use.  Returns the session, or nil outside
-an agent buffer."
-  (or (efrit-approval--session)
+session that message will use: this buffer's, even while another
+session's prompt holds the command loop.  Returns the session, or nil
+outside an agent buffer."
+  (or (efrit-approval--buffer-session)
       (and (derived-mode-p 'efrit-agent-mode)
            (require 'efrit-agent-input nil t)
-           (efrit-agent-repl-session (current-buffer)))))
+           (efrit-agent-repl-session (current-buffer)))
+      (efrit-approval--running-session)))
 
 (defun efrit-approval--meta (key &optional session)
   "SESSION's meta KEY as a string, or nil."
@@ -171,11 +188,30 @@ unknown or absent means `efrit-approval-default'."
 ;; efrit-unattended's)
 (setq efrit-prompt-session-policy-function #'efrit-approval-unattended-p)
 
+(defun efrit-approval--target-session (&optional session)
+  "The session a setter acts on: SESSION, else the current buffer's agent, else the running one.
+The opposite order from `efrit-approval--session': a set command
+acts on the agent in front of the user, even while another session's
+prompt holds the command loop."
+  (or session (efrit-approval--buffer-session) (efrit-approval--running-session)))
+
+(defun efrit-approval-buffer-level (&optional buffer)
+  "The level of BUFFER's own agent session, for the header and the menus.
+BUFFER defaults to the current one; `efrit-approval-default' when it
+has no session yet.  Never the running session's: a header drawn
+while another session's prompt holds the command loop shows this
+agent's level."
+  (with-current-buffer (or buffer (current-buffer))
+    (let ((s (efrit-approval--buffer-session)))
+      (if s (efrit-approval-level s) efrit-approval-default))))
+
 (defun efrit-approval-set (level &optional session)
   "Make LEVEL the approval level of SESSION; returns LEVEL.
+SESSION defaults to the current buffer's agent session (the user's
+command acts on the agent in front of them), else the running one.
 Publishes `approval-changed' so headers and mode lines redraw."
   (let ((level (if (stringp level) (intern level) level))
-        (s (efrit-approval--session session)))
+        (s (efrit-approval--target-session session)))
     (unless (efrit-approval-level-p level)
       (user-error "efrit: no approval level %s (one of %s)" level
                   (mapconcat #'symbol-name (efrit-approval-level-names) ", ")))
@@ -202,8 +238,8 @@ all, `efrit-default-model'."
 
 (defun efrit-session-set-model (model &optional session)
   "Make MODEL (a string) SESSION's model; nil goes back to `efrit-default-model'.
-Publishes `model-changed'."
-  (let ((s (efrit-approval--session session)))
+SESSION defaults as in `efrit-approval-set'.  Publishes `model-changed'."
+  (let ((s (efrit-approval--target-session session)))
     (unless s (user-error "efrit: no agent session here to set the model of"))
     (when (and model (not (and (stringp model) (not (string-empty-p model)))))
       (user-error "efrit: a model is a non-empty string, not %S" model))
@@ -238,8 +274,8 @@ Publishes `model-changed'."
        (efrit-approval-advisor-possible-p)))
 
 (defun efrit-approval-set-advisor (on &optional session)
-  "Turn the advisor checkbox ON (non-nil) or off for SESSION."
-  (let ((s (efrit-approval--session session)))
+  "Turn the advisor checkbox ON (non-nil) or off for SESSION (defaults as in `efrit-approval-set')."
+  (let ((s (efrit-approval--target-session session)))
     (unless s (user-error "efrit: no agent session here"))
     (efrit-repl-session-meta-put s :advisor (if on "on" "off"))
     (efrit-publish 'approval-changed `((:session-id . ,(efrit-repl-session-id s))

@@ -266,6 +266,15 @@ suffix runs, so `transient-active-prefix' is the check."
     ;; This is what transient itself uses to tear down asynchronously.
     (transient--emergency-exit 'efrit)))
 
+(defun efrit-agent--close-question-on-kill ()
+  "On `kill-buffer-hook': take down the menu of this buffer's open question.
+The chooser lives in the minibuffer area, not in the buffer: a buffer
+killed while its question (a deferred permission, a question of the
+model's) was still open left the menu up with nothing behind it to
+take the answer."
+  (when (or efrit-agent--pending-question (eq efrit-agent--status 'waiting))
+    (ignore-errors (efrit-agent--close-question-menu))))
+
 ;;; Question menu (transient)
 
 (defcustom efrit-agent-question-menu t

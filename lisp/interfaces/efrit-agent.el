@@ -487,6 +487,9 @@ Status is shown in the header-line at top of window.
   ;; save whatever else joins the hook)
   (add-hook 'kill-buffer-hook #'efrit-agent--save-session-on-kill nil t)
   (add-hook 'kill-buffer-hook #'efrit-agent--cleanup-timer nil t)
+  ;; an open question's menu sits in the minibuffer area and would
+  ;; outlive the buffer it asks for
+  (add-hook 'kill-buffer-hook #'efrit-agent--close-question-on-kill nil t)
   (add-hook 'kill-buffer-hook #'efrit-agent--forget-session-on-kill t t)
   ;; A running turn or queued inputs die with the buffer: ask first
   (add-hook 'kill-buffer-query-functions #'efrit-agent--kill-buffer-query nil t)

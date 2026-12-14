@@ -28,6 +28,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.36.2] - 2026-12-14
+
+### Security
+- The approval level that gates a tool is the running session's.
+  `efrit-approval--session` preferred the agent session of whatever
+  buffer was current, and a tool runs from a process sentinel in the
+  buffer the user happens to be in: with a second agent buffer
+  current, one session's tools took the other session's level for
+  their prompts (answered by policy or not), their default grants,
+  their review and their model.  The running session now comes first;
+  the buffer's own session serves the header
+  (`efrit-approval-buffer-level`) and the set commands
+  (`efrit-approval-set`, `efrit-session-set-model`,
+  `efrit-approval-set-advisor`), which act on the agent in front of
+  the user.
+
+### Fixed
+- Killing an agent buffer with an open question (a deferred
+  permission, a question of the model's) closes its menu.  The menu
+  lives in the minibuffer area and stood there with nothing behind it
+  to take the answer.
+- The test drive keeps its log: `*efrit-log*` is uncapped for the run
+  (`efrit-testdrive-log-lines`) and saved under the data directory's
+  `logs/`, named at the end of the report.  At the debug level the
+  1000-line cap lost the lines of an early failed step within a
+  minute.
+
 ## [0.36.1] - 2026-12-14
 
 The first live drive of 0.36.0 (90 PASS, 7 FAIL, 2 SKIP): four of the

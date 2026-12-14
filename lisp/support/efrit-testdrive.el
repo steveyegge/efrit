@@ -49,6 +49,7 @@
 (require 'efrit-loop)   ; struct accessors are setf-able in the drive
 (require 'subr-x)
 (require 'efrit-log)
+(require 'efrit-config)   ; efrit-config-data-file, for the saved log
 (require 'efrit-events)
 (require 'efrit-sandbox)
 (require 'efrit-review)
@@ -332,6 +333,15 @@
 
 (defcustom efrit-testdrive-step-budget 60
   "Seconds a step may take before the report flags it as SLOW."
+  :type 'integer)
+
+(defcustom efrit-testdrive-log-lines 200000
+  "Lines `*efrit-log*' may hold while the drive runs, and the log is saved after it.
+A drive at the debug level writes more than `efrit-log-max-lines'
+\(1000) in a minute, so the lines that said why an early step failed
+were gone by the time the drive ended.  The drive raises the cap for
+its duration and writes the buffer to a file under the data
+directory's logs/, named at the end of the report."
   :type 'integer)
 
 ;;;; State
@@ -3606,6 +3616,19 @@ here they run where the drive can read their result."
             (insert "\n## Summary\n\n" (string-join lines "\n") "\n")
             (efrit-testdrive--render start (point))))))))
 
+(defun efrit-testdrive--save-log ()
+  "Write `*efrit-log*' to a file under the data directory's logs/; return its path.
+The run's own lines are what a failed step's triage needs; the buffer
+is capped (`efrit-log-max-lines') and the next turn's lines push them
+out."
+  (let ((file (efrit-config-data-file
+               (format "efrit-testdrive-%s.log" (format-time-string "%Y%m%d-%H%M%S")) "logs")))
+    (make-directory (file-name-directory file) t)
+    (with-temp-file file
+      (when-let* ((log (get-buffer efrit-log-buffer)))
+        (insert-buffer-substring log)))
+    file))
+
 (declare-function efrit-timers-list "efrit-timers" (&optional session-id now))
 (declare-function efrit-timers-cancel "efrit-timers" (id &optional session-id))
 
@@ -3753,6 +3776,9 @@ is refused instead of prompting (see `efrit-testdrive--refuse')."
         (default-directory efrit-testdrive--root)
         (efrit-sandbox-request-function (if unattended #'efrit-testdrive--refuse
                                           efrit-sandbox-request-function))
+        ;; the whole run's log, kept for the triage of a failed step
+        ;; (`efrit-testdrive-log-lines'); saved in the cleanup below
+        (efrit-log-max-lines (max efrit-log-max-lines efrit-testdrive-log-lines))
         ;; the `.dir-locals.el' question ("apply? y, n, !, i, +") is a
         ;; `read-char-choice', not a y-or-n-p: a package upgrade from
         ;; the user's own timer raised it under a live step and no
@@ -3807,6 +3833,9 @@ is refused instead of prompting (see `efrit-testdrive--refuse')."
           (efrit-testdrive--cleanup)
         (error (efrit-testdrive--out "\n**Cleanup failed: %s.  %s is still there.**"
                                      (error-message-string err) efrit-testdrive--root)))
+      (condition-case err
+          (efrit-testdrive--out "\nLog of this run: %s" (efrit-testdrive--save-log))
+        (error (efrit-testdrive--out "\n**The log could not be saved: %s**" (error-message-string err))))
       (efrit-testdrive--summary)
       (efrit-testdrive--give-frame-back)
       (pop-to-buffer (efrit-testdrive--buf))
