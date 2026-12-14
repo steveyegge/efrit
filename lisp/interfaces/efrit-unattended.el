@@ -89,7 +89,10 @@ Returns (ANSWER . WHY).  DEFAULT is what a refused prompt returns."
                          (:face . warning) (:kind . unattended))))
 
 (defun efrit-unattended--session-answers (session-id)
-  "The recorded answers of SESSION-ID, newest first."
+  "The recorded answers of SESSION-ID, newest first.
+A prompt opened outside `efrit-with-session' records under nil and no
+turn's summary lists it: every loop binds the session around its
+tools, and a step that opens prompts by hand must do the same."
   (cl-remove-if-not (lambda (a) (equal (plist-get a :session-id) session-id))
                     efrit-unattended--answers))
 

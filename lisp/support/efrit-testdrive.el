@@ -2105,6 +2105,10 @@ was failing every time.)"
           (progn
             (efrit-unattended-mode 1)
             (efrit-publish 'turn-start `((:session-id . ,(efrit-repl-session-id (efrit-testdrive--session)))))
+            ;; the prompts run as the drive session's own, as a tool's
+            ;; would: the answers are recorded under that id and the
+            ;; turn's end sums up that session's
+            (efrit-with-session (efrit-repl-session-id (efrit-testdrive--session))
             (let* ((home-file (expand-file-name "efrit-drive-unattended.txt" "~"))
                    (denied (cl-letf (((symbol-function 'efrit-sandbox-ui--ask-with-menu)
                                       (lambda (_req) (setq opened t) 'session))
@@ -2130,7 +2134,7 @@ was failing every time.)"
                     (cl-some (lambda (n) (string-match-p "answered by policy" n)) notes))
                (format "sandbox denied without a menu %s (menu opened %s); limit raised to %S; batch emacs flagged for review %s; summary note %s"
                        denied opened raised (and emacs-refused t)
-                       (and (cl-some (lambda (n) (string-match-p "answered by policy" n)) notes) t)))))
+                       (and (cl-some (lambda (n) (string-match-p "answered by policy" n)) notes) t))))))
         (efrit-unsubscribe 'note listener)
         (unless was-on (efrit-unattended-mode -1))
         (efrit-limits-set 'max-iterations nil 'once efrit-testdrive--root)
@@ -2161,7 +2165,7 @@ was failing every time.)"
          (and (string-match-p "\\[FLAG vc: use-package transient-describe" edit)
               (string-match-p "\\[FLAG advice: advice-add save-buffer" edit)
               (not (string-match-p "expand-region" (flag-lines edit)))
-              (not (string-match-p "tzz-note\\]" edit))
+              (not (string-match-p "defun tzz-note" (flag-lines edit)))
               (string-match-p "\\[FLAG shadow: defmacro transient-describe-global-set-key" shadow)
               (not (string-match-p "FLAG" plain))
               (string-match-p "vc = a use-package" efrit-review--system-prompt))
@@ -3083,13 +3087,13 @@ here they run where the drive can read their result."
   ;; of this run apply
   (let ((efrit-live--root efrit-testdrive--root)
         (efrit-live--buffer (efrit-testdrive--agent-buffer))
-        ;; the outside-write steps' second directory lives under the
-        ;; drive's root, which the cleanup removes; the harness's own
-        ;; would be left under the temporary directory
-        (efrit-live--outside-dir (let ((dir (file-name-as-directory
-                                             (expand-file-name "live-outside" efrit-testdrive--root))))
-                                   (make-directory dir t)
-                                   dir))
+        ;; the outside-write steps need a directory OUTSIDE the project
+        ;; (a write there must pause for a permission); the drive's own
+        ;; second directory is that, and the cleanup removes it.  Under
+        ;; the root the writes are the project's and 1.2c/1.2d see no
+        ;; pause.
+        (efrit-live--outside-dir (progn (efrit-testdrive--outside-file)
+                                        efrit-testdrive--outside-dir))
         (efrit-live-turn-timeout efrit-testdrive-turn-timeout)
         ;; one C-g stops the drive, in a live step as anywhere else:
         ;; `efrit-live-run' re-signals the quit it recorded

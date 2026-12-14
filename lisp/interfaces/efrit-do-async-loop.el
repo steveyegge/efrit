@@ -105,6 +105,14 @@ Each entry contains: (session callback iteration-count)")
                        (efrit-do--command-system-prompt nil nil nil session-id nil))
    :tools-fn #'efrit-do--get-current-tools-schema
    :dispatch-fn #'efrit-do--execute-tool
+   ;; as the session's code (see `efrit-with-session'): the sandbox's
+   ;; turn state, the limits' one-shot raise, and the unattended
+   ;; answers are keyed by `efrit-current-session-id'; a tool run
+   ;; outside the session recorded under nil and the turn's end summed
+   ;; up nothing
+   :wrap-dispatch-fn (lambda (session thunk)
+                       (efrit-with-session (efrit-session-id session)
+                         (funcall thunk)))
    :thinking-p t
    :handles-waiting-p nil
    :api-call-fn 'efrit-do-async--api-call
@@ -132,14 +140,18 @@ Returns the session ID."
 
     ;; Initialize agent buffer for session
     (efrit-agent-start-session session-id (efrit-session-command session))
-    ;; Per-session tool counters (see efrit-repl-continue)
-    (efrit-tools--reset-rate-limits)
-    (efrit-sandbox-begin-turn (efrit-session-command session))
-    (efrit-review-forget-session session-id)
-    (efrit-loop-stall-reset session-id)
-    (efrit-guard-reset session-id)
-    (efrit-lookback-reset session-id)
-    (efrit-provenance-begin-turn session-id (efrit-session-api-messages session))
+    ;; Per-session tool counters (see efrit-repl-continue), as the
+    ;; session's code: `efrit-sandbox-begin-turn' keys the turn state
+    ;; by `efrit-current-session-id', and the tools read it under the
+    ;; same id (the adapter's wrap-dispatch-fn)
+    (efrit-with-session session-id
+      (efrit-tools--reset-rate-limits)
+      (efrit-sandbox-begin-turn (efrit-session-command session))
+      (efrit-review-forget-session session-id)
+      (efrit-loop-stall-reset session-id)
+      (efrit-guard-reset session-id)
+      (efrit-lookback-reset session-id)
+      (efrit-provenance-begin-turn session-id (efrit-session-api-messages session)))
 
     ;; Store loop state
     (puthash session-id
@@ -210,12 +222,13 @@ from the session_complete tool, rendered in the agent buffer (ef-ter)."
     ;; Complete session (this clears active session state)
     (efrit-session-complete session stop-reason)
     ;; the per-turn tables keyed by this id (efrit-loop's stall rounds,
-    ;; the guard, the look-back, the provenance entries) go with the
-    ;; session: an efrit-do session is one turn
+    ;; the guard, the look-back, the provenance entries, the sandbox's
+    ;; turn state) go with the session: an efrit-do session is one turn
     (efrit-loop-stall-reset session-id)
     (efrit-guard-reset session-id)
     (efrit-lookback-reset session-id)
     (efrit-provenance-forget session-id)
+    (efrit-sandbox-forget-session session-id)
 
     ;; Fire appropriate event based on stop reason
     (let ((elapsed (float-time

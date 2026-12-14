@@ -28,6 +28,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.36.1] - 2026-12-14
+
+The first live drive of 0.36.0 (90 PASS, 7 FAIL, 2 SKIP): four of the
+failures were the drive's own, two were drive expectations behind
+0.36.0's changes, one was model variance.
+
+### Fixed
+- `efrit-do` turns run as their session's code: the adapter binds
+  `efrit-with-session` around the turn's start and every tool
+  dispatch, as the REPL loop does.  The sandbox's turn state, the
+  limits' one-shot raise and the unattended answers are keyed by
+  `efrit-current-session-id`; an `efrit-do` tool recorded them under
+  nil, and the turn's end summed up no unattended answer.
+- Test drive, section 14: the outside-write steps (1.2a–1.2d) wrote
+  under the drive's own root since 0.36.0 and never paused; they
+  write to the drive's second directory again.
+- Test drive, section 9: the unattended step opens its prompts under
+  the drive's session, so the end-of-turn summary finds them; the
+  reviewer-flag step no longer fails on the advice flag naming the
+  advised function (`[FLAG advice: advice-add save-buffer tzz-note]`),
+  it checks that the user's own `defun` is not flagged.
+
 ## [0.36.0] - 2026-12-13
 
 An adversarial review of every file under `lisp/` (eighteen reviewers,

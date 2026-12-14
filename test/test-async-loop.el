@@ -233,6 +233,38 @@
           (should (efrit-session-should-interrupt-p session))))
     (test-async-loop-cleanup)))
 
+(ert-deftest test-async-loop-runs-as-its-session ()
+  "The turn's start and its tools run as the session's code.
+The sandbox's turn state, the limits' one-shot raise and the
+unattended answers are keyed by `efrit-current-session-id'; outside
+the binding they landed under nil and an `efrit-do' turn's end summed
+up no unattended answer.  Checked: the turn state carries the command
+under the session's id, and the dispatcher sees the id."
+  (require 'efrit-sandbox)
+  (remhash nil efrit-sandbox--turn-state)
+  (let ((seen 'unset))
+    (unwind-protect
+        (cl-letf (((symbol-function 'efrit-do--execute-tool)
+                   (lambda (_tool-item)
+                     (setq seen efrit-current-session-id)
+                     (efrit-tool-result-ok "ok"))))
+          (let* ((session (efrit-session-create "test-session-16" "list the buffers"))
+                 (session-id (efrit-do-async-loop session nil)))
+            (should (equal "list the buffers"
+                           (plist-get (gethash session-id efrit-sandbox--turn-state) :user-text)))
+            (should-not (gethash nil efrit-sandbox--turn-state))
+            (let ((input (make-hash-table :test 'equal)))
+              (puthash "name" "x" input)
+              (efrit-loop--execute-single-tool session efrit-do-async--adapter
+                                               "t1" "buffer_list" input))
+            (should (equal session-id seen))
+            (should-not efrit-current-session-id)
+            ;; the one-turn session's state goes when its loop stops
+            (efrit-do-async--stop-loop session "end_turn")
+            (should-not (gethash session-id efrit-sandbox--turn-state))))
+      (remhash "test-session-16" efrit-sandbox--turn-state)
+      (test-async-loop-cleanup))))
+
 (provide 'test-async-loop)
 
 ;;; test-async-loop.el ends here

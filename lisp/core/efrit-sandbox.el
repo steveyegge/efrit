@@ -1079,6 +1079,14 @@ request for a directory *above* a mentioned file is not (naming
   "Drop this session's question mark.  Loops call this when a turn ends, as the session's code."
   (efrit-sandbox--turn-set :question nil))
 
+(defun efrit-sandbox-forget-session (session-id)
+  "Drop SESSION-ID's turn state: the session is gone for good.
+On `efrit-session-forget-functions'; the efrit-do loop calls it when
+its one-turn session stops."
+  (remhash session-id efrit-sandbox--turn-state))
+
+(add-hook 'efrit-session-forget-functions #'efrit-sandbox-forget-session)
+
 (defun efrit-sandbox-question-turn-p (cap)
   "Non-nil when CAP is refused because this session's running turn is a question.
 The mark is per session (`efrit-sandbox-begin-turn' sets it from the
