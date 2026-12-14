@@ -20,6 +20,7 @@
 ;;; Code:
 
 (require 'efrit-tool-utils)
+(require 'efrit-sandbox)
 (require 'cl-lib)
 
 ;; Forward declarations for optional packages
@@ -267,11 +268,16 @@ Returns a standard tool response with diagnostics data."
                            (when-let* ((f (buffer-file-name b)))
                              (string-prefix-p root (file-truename f))))
                          (buffer-list))))
+                     ;; the sandbox first: a buffer the user has open
+                     ;; on a file outside the project is still that
+                     ;; file, and its diagnostics quote it
                      (path
-                      (let ((b (or (find-buffer-visiting (expand-file-name path))
-                                   (let ((file-path (efrit-resolve-path-simple path 'read "get_diagnostics")))
-                                     (when (file-exists-p file-path)
-                                       (find-file-noselect file-path))))))
+                      (let* ((file-path (efrit-resolve-path-simple path 'read "get_diagnostics"))
+                             (b (or (find-buffer-visiting file-path)
+                                    (when (file-exists-p file-path)
+                                      (let ((enable-local-variables :safe) (enable-local-eval nil))
+                                        (find-file-noselect file-path))))))
+                        (when b (efrit-sandbox-check-buffer b "get_diagnostics"))
                         (and b (list b))))
                      (t (list (current-buffer)))))
            (all-diagnostics '())

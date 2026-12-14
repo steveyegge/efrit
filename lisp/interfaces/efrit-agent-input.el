@@ -61,7 +61,6 @@ persists and accumulates conversation context.")
 (declare-function efrit-choice-close "efrit-choice")
 (declare-function efrit-review-answer-escalation "efrit-review")
 (defvar transient--prefix)
-(defvar efrit-agent--question-menu-buffer)
 (eieio-declare-slots command)
 (declare-function transient--emergency-exit "transient")
 (declare-function transient-active-prefix "transient")
@@ -249,19 +248,18 @@ the menu stood over an idle buffer, 2026-09-25) and exits the menu if
 it is showing.  `transient-current-command' is bound only while a
 suffix runs, so `transient-active-prefix' is the check."
   (efrit-agent--cancel-question-menu-timer)
-  ;; only a menu that answers into THIS buffer; another session's
-  ;; menu stays up.  `transient--prefix' is read directly, not through
-  ;; `transient-active-prefix': that one is nil while the popup is
-  ;; still delayed by `transient-show-popup' (0.5 s for tzz), so an
-  ;; answer inside that window left the menu to come up over an idle
-  ;; buffer and eat every key after (drive 2026-09-30: `1' bound to
-  ;; the menu four sections later, then a hang).
+  ;; `efrit-choice-close' is idempotent: it drops the chooser's
+  ;; callback (a stale one after C-g deferred every later menu) and
+  ;; quits the menu when it is showing.  `transient--prefix' is read
+  ;; directly, not through `transient-active-prefix': that one is nil
+  ;; while the popup is still delayed by `transient-show-popup' (0.5 s
+  ;; for tzz), so an answer inside that window left the menu to come
+  ;; up over an idle buffer and eat every key after (drive 2026-09-30:
+  ;; `1' bound to the menu four sections later, then a hang).
+  (when (fboundp 'efrit-choice-close) (efrit-choice-close))
   (when (and (boundp 'transient--prefix)
              transient--prefix
-             (eq (oref transient--prefix command) 'efrit-choice-menu)
-             (or (null efrit-agent--question-menu-buffer)
-                 (eq efrit-agent--question-menu-buffer (current-buffer))))
-    (when (fboundp 'efrit-choice-close) (efrit-choice-close))
+             (eq (oref transient--prefix command) 'efrit-choice-menu))
     ;; `transient-quit-one' is an empty command: the exit happens in
     ;; transient's pre-command hook when the USER invokes it.  Called
     ;; from Lisp it did nothing and the menu stayed up (2026-09-26).
@@ -272,14 +270,11 @@ suffix runs, so `transient-active-prefix' is the check."
 
 (defcustom efrit-agent-question-menu t
   "When non-nil, a question with options opens a menu of the choices.
-The choices are still shown in the transcript and 1-4 still select
+The choices are still shown in the transcript and 1-9 still select
 them; the menu is a layer on top.  Closing it (q, C-g) leaves the
 question waiting for a typed answer."
   :type 'boolean
   :group 'efrit-agent)
-
-(defvar efrit-agent--question-menu-buffer nil
-  "The agent buffer the open question menu answers into.")
 
 (defun efrit-agent-question-menu-available-p ()
   "Non-nil when the choices menu can be shown."
@@ -287,13 +282,16 @@ question waiting for a typed answer."
        (not noninteractive)
        (require 'efrit-choice nil t)))
 
-(defun efrit-agent--question-menu-answered (answer)
-  "`efrit-choice-open' callback: ANSWER chosen in the menu for this buffer's question.
+(defun efrit-agent--question-menu-answered (answer buffer)
+  "`efrit-choice-open' callback: ANSWER chosen in the menu for BUFFER's question.
 A single pick is the option's text; a multi pick is the chosen options
 joined with \"; \"; `typed' leaves the question in the input for a
-typed answer; `cancelled' leaves it too (q is not an answer)."
-  (when (buffer-live-p efrit-agent--question-menu-buffer)
-    (with-current-buffer efrit-agent--question-menu-buffer
+typed answer; `cancelled' leaves it too (q is not an answer).  BUFFER
+is the agent buffer that opened the menu, bound into the callback: a
+global held the last buffer to ask, so a second session's question
+sent the user's pick to the wrong session."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
       (pcase answer
         ((or 'typed 'cancelled) (efrit-agent-display (current-buffer) t))
         ((pred listp)
@@ -337,11 +335,11 @@ session's own `question-answered' event does, when the host took it.")
   "Show the chooser for QUESTION with OPTIONS in this agent buffer.
 MULTI makes the options toggles with RET to submit."
   (when (efrit-agent-question-menu-available-p)
-    (setq efrit-agent--question-menu-buffer (current-buffer))
-    (efrit-choice-open question
-                       (mapcar (lambda (o) (list nil o o)) options)
-                       #'efrit-agent--question-menu-answered
-                       :multi multi)))
+    (let ((buffer (current-buffer)))
+      (efrit-choice-open question
+                         (mapcar (lambda (o) (list nil o o)) options)
+                         (lambda (answer) (efrit-agent--question-menu-answered answer buffer))
+                         :multi multi))))
 
 (defun efrit-agent--set-input-prompt (text)
   "Replace the input prompt with TEXT.
@@ -352,7 +350,11 @@ inside the input region where it accumulated on every update and would
 have been sent back to Claude as part of the user's answer."
   (when (and (markerp efrit-agent--input-start)
              (marker-position efrit-agent--input-start))
+    ;; No undo for the rewrite: `primitive-undo' lifts read-only, so a
+    ;; recorded rewrite let C-/ in the input put the old prompt back
+    ;; inside the input region, where it was sent as the answer.
     (let ((inhibit-read-only t)
+          (buffer-undo-list t)
           (prompt-bol nil))
       (save-excursion
         (goto-char efrit-agent--input-start)
@@ -387,7 +389,8 @@ have been sent back to Claude as part of the user's answer."
       (dolist (win (get-buffer-window-list (current-buffer) nil t))
         (when (and (>= (window-point win) prompt-bol)
                    (<= (window-point win) efrit-agent--input-start))
-          (set-window-point win (point-max)))))))
+          (set-window-point win (point-max)))))
+    (efrit-agent--reset-undo-history)))
 
 (defun efrit-agent--update-input-prompt (_question options)
   "Update the input region prompt for question with OPTIONS.
@@ -521,17 +524,16 @@ option N, else nothing (the key falls through and types the digit)."
                                             :filter efrit-agent-input--tab-filter))
     (define-key map [tab] '(menu-item "" efrit-agent-input-indent-item
                                       :filter efrit-agent-input--tab-filter))
-    ;; Quick option selection (1-4 when waiting for question response)
+    ;; Quick option selection (1-9 when waiting for question response;
+    ;; the prompt and the transcript hint name up to nine).
     ;; Only effective when status is 'waiting' (checked in handler)
     ;; The digit answers a pending question; otherwise the binding
     ;; resolves to nothing and the key types the digit.  A menu-item
     ;; :filter decides at lookup time, so `C-h k 1' tells the truth
     ;; and no command has to fake `self-insert-command' (after
     ;; copilot-nes-mode-map, 2026-09-28).
-    (define-key map (kbd "1") (efrit-agent-input--option-item 1))
-    (define-key map (kbd "2") (efrit-agent-input--option-item 2))
-    (define-key map (kbd "3") (efrit-agent-input--option-item 3))
-    (define-key map (kbd "4") (efrit-agent-input--option-item 4))
+    (dolist (n (number-sequence 1 9))
+      (define-key map (kbd (number-to-string n)) (efrit-agent-input--option-item n)))
     map)
   "Keymap for `efrit-agent-input-mode'.")
 
@@ -576,12 +578,17 @@ it sends like RET.  On an empty input while a turn runs, reroute the
 newest queued input instead (`efrit-agent-busy-reroute-function':
 steer it, by default), so a prompt queued by mistake is not retyped."
   (interactive)
-  (let ((input (efrit-agent--get-input)))
-    (if (and (or (null input) (string-empty-p (string-trim input)))
-             efrit-agent-busy-reroute-function
-             (efrit-agent--session-busy-p))
-        (funcall efrit-agent-busy-reroute-function)
-      (efrit-agent-input-send t))))
+  (let ((input (efrit-agent--get-input))
+        (busy (efrit-agent--session-busy-p)))
+    (cond
+     ((and (or (null input) (string-empty-p (string-trim input)))
+           efrit-agent-busy-reroute-function
+           busy)
+      (funcall efrit-agent-busy-reroute-function))
+     ;; idle: a plain send, as the docstring says; OVERRIDE there
+     ;; means grill-me, which is C-u RET's meaning, not M-RET's
+     (busy (efrit-agent-input-send t))
+     (t (efrit-agent-input-send)))))
 
 (defun efrit-agent-steer-last-queued ()
   "Take the newest queued input out of the queue and steer the running turn with it.
@@ -726,34 +733,54 @@ started now would have its history replaced under it."
 (defun efrit-agent-busy-submit-queue (input)
   "Queue INPUT: it starts a turn of its own when the running one ends.
 Shown in the conversation at once, marked as waiting; the mark is
-removed when it is sent."
+removed when it is sent.  INPUT keeps its text properties in the
+queue (`efrit-verbatim', `efrit-timer'): `efrit-agent--send-queued'
+reads them when it prepares the model's text."
   (let* ((session efrit-agent--repl-session)
          (count (efrit-repl-session-enqueue session input)))
-    (efrit-agent--add-user-message input 'queued)
+    (efrit-agent--add-user-message (substring-no-properties input) 'queued)
     (efrit-publish 'queued `((:session-id . ,(efrit-repl-session-id session))
-                             (:text . ,input) (:count . ,count)))
+                             (:text . ,(substring-no-properties input)) (:count . ,count)))
     (message "Efrit: queued for after this %s (%d waiting); C-c C-q shows the queue"
              (if (efrit-repl-session-meta-get session :handoff-pending) "handoff" "turn")
              count)))
 
 (defun efrit-agent--after-handoff (event)
-  "The handoff of EVENT's session was applied: what queued meanwhile goes now."
-  (when-let* ((session (efrit-repl-session-get (alist-get :session-id event))))
-    (when (and (efrit-repl-session-queue session)
-               (buffer-live-p (efrit-repl-session-buffer session)))
-      (run-at-time 0.1 nil #'efrit-agent--send-queued session))))
+  "The handoff of EVENT's session was applied: what queued meanwhile goes now.
+A relayed event (`:remote' t, from a sync peer) is the other Emacs's
+handoff: its queue is not this one's to send."
+  (unless (alist-get :remote event)
+    (when-let* ((session (efrit-repl-session-get (alist-get :session-id event))))
+      (when (and (efrit-repl-session-queue session)
+                 (buffer-live-p (efrit-repl-session-buffer session)))
+        (run-at-time 0.1 nil #'efrit-agent--send-queued session)))))
 
 (efrit-subscribe 'handoff #'efrit-agent--after-handoff)
 
 (defun efrit-agent-busy-submit-steer (input)
   "Steer the running turn with INPUT: the model reads it with its next tool results.
 A turn that ends without another tool round has no seam; the text
-then starts the next turn, as if queued."
-  (let ((session efrit-agent--repl-session))
-    (efrit-agent--add-user-message input 'steer)
+then starts the next turn, as if queued.  The event carries INPUT as
+`:text' (what is shown) and, when mentions or suffixes change it,
+the expanded text as `:api-text' (what the model reads)."
+  (let ((session efrit-agent--repl-session)
+        (api-text (efrit-agent--api-text-for input)))
+    (efrit-agent--add-user-message (substring-no-properties input) 'steer)
     (efrit-publish 'steer `((:session-id . ,(efrit-repl-session-id session))
-                            (:text . ,input)))
+                            (:text . ,(substring-no-properties input))
+                            ,@(and api-text `((:api-text . ,api-text)))))
     (message "Efrit: steering; the model reads it with its next tool results")))
+
+(defun efrit-agent--input-with-properties ()
+  "The input region's text with its text properties, trailing blanks dropped.
+`efrit-agent--get-input' strips the properties; the mention pass needs
+`efrit-verbatim' (a pasted diff's @ is data, not a mention) and the
+suffix providers read the verbatim spans too.  The properties are
+dropped where the text is stored or sent (`efrit-agent--api-input-for')."
+  (when (and efrit-agent--input-start
+             (marker-position efrit-agent--input-start))
+    (string-trim-right
+     (buffer-substring efrit-agent--input-start (point-max)))))
 
 (defun efrit-agent-input-send (&optional override)
   "Send the current input using the persistent REPL session model.
@@ -767,9 +794,11 @@ by default); with OVERRIDE, `efrit-agent-busy-submit-override-function'
 Idle, a prefix argument (OVERRIDE) means \"grill me\": the model asks
 its clarifying questions before acting (`efrit-grill-me')."
   (interactive "P")
-  (when (and override (not (efrit-agent--session-busy-p)))
-    (setq efrit-grill-me t))
-  (let ((input (efrit-agent--get-input)))
+  ;; `rich' keeps the input's text properties for the mention and
+  ;; suffix passes; `input' is the plain text for the transcript,
+  ;; history and events
+  (let* ((rich (efrit-agent--input-with-properties))
+         (input (efrit-agent--get-input)))
     (cond
      ((or (null input) (string-empty-p (string-trim input)))
       (message "Nothing to send"))
@@ -789,14 +818,27 @@ its clarifying questions before acting (`efrit-grill-me')."
                        #'efrit-agent-busy-submit-queue)
                       (override efrit-agent-busy-submit-override-function)
                       (t efrit-agent-busy-submit-default-function))
-                     input)
+                     rich)
             (efrit-agent--clear-input))
+        ;; grill-me is armed here, where the input is sent: armed at
+        ;; entry it stayed set after an empty input or a /command and
+        ;; grilled the next send in any agent buffer
+        (when override (setq efrit-grill-me t))
         (efrit-agent--add-user-message input)
         (efrit-agent--clear-input)
         (when (and efrit-agent--input-start
                    (marker-position efrit-agent--input-start))
           (goto-char efrit-agent--input-start))
-        (efrit-agent--repl-send input (efrit-agent--api-input-for input)))))))
+        (efrit-agent--repl-send input (efrit-agent--api-input-for rich)))))))
+
+(defun efrit-agent--api-text-for (input &optional command)
+  "What the model receives for INPUT, as one string, or nil when INPUT needs no change.
+`efrit-agent--api-input-for' with the image blocks dropped: steering
+goes into the running turn's next message as text."
+  (let ((api (efrit-agent--api-input-for input command)))
+    (if (vectorp api)
+        (alist-get 'text (aref api (1- (length api))))
+      api)))
 
 (defun efrit-agent--api-input-for (input &optional command)
   "What the model receives for INPUT: mentions expanded, images attached,
@@ -829,16 +871,25 @@ sends them one per turn, oldest first, as before 2026-10-20."
 (defun efrit-agent--dequeue-for-turn (session)
   "Take what the next turn sends from SESSION's queue.
 Returns (INPUT . PARTS): INPUT is the text to send, PARTS the queued
-strings it came from (one, or all of them under
-`efrit-agent-queue-merge').  Nil when the queue is empty."
+strings it came from (one, or the run of user inputs at the head of
+the queue under `efrit-agent-queue-merge').  Nil when the queue is
+empty.  A timer's text is never merged: it goes alone, as its own
+unattended turn, and the merge stops before one.  Merged behind a
+timer's text, the user's own instruction ran with prompts answered
+by policy (the `efrit-timer' property rides on the first part)."
   (when-let* ((first (efrit-repl-session-dequeue session)))
-    (if (and efrit-agent-queue-merge (efrit-repl-session-queue session))
-        (let ((parts (list first)) next)
-          (while (setq next (efrit-repl-session-dequeue session))
-            (push next parts))
-          (setq parts (nreverse parts))
-          (cons (mapconcat #'identity parts efrit-agent--queue-merge-separator) parts))
-      (cons first (list first)))))
+    (cl-flet ((mergeable-next-p ()
+                (let ((next (car (efrit-repl-session-queue session))))
+                  (and next (not (efrit-agent--timer-text-p next))))))
+      (if (and efrit-agent-queue-merge
+               (not (efrit-agent--timer-text-p first))
+               (mergeable-next-p))
+          (let ((parts (list first)))
+            (while (mergeable-next-p)
+              (push (efrit-repl-session-dequeue session) parts))
+            (setq parts (nreverse parts))
+            (cons (mapconcat #'identity parts efrit-agent--queue-merge-separator) parts))
+        (cons first (list first))))))
 
 (defun efrit-agent--send-queued (session)
   "Start the next queued input of SESSION as a turn, keeping the user's draft.
@@ -851,10 +902,16 @@ started in between (the user, or a harness, sent one at once) the
 queue is left alone: it drains when that turn ends.  Dequeuing first
 and failing to start lost the input (2026-12-09 live drive: a timer's
 text, queued during a cancelled turn, vanished and its ⏲ note landed
-on the user's next turn)."
+on the user's next turn).  A session waiting on a question keeps its
+queue too: sent then, the queued text would be taken as the answer.
+
+The model's text is prepared here, as for a typed send: mentions
+expanded, images attached, the prompt suffixes appended
+\(`efrit-agent--api-input-for')."
   (let ((buffer (efrit-repl-session-buffer session)))
     (when (and (buffer-live-p buffer)
                (efrit-repl-session-queue session)
+               (not (eq (efrit-repl-session-status session) 'waiting))
                (not (with-current-buffer buffer (efrit-agent--session-busy-p))))
       (with-current-buffer buffer
         (let* ((before (efrit-repl-session-queue session))
@@ -871,7 +928,8 @@ on the user's next turn)."
                           ;; a timer's text, queued while a turn ran: its turn
                           ;; is the unattended one, not the one that just ended
                           (efrit-agent--start-unattended-turn (efrit-repl-session-id session) input t)
-                        (efrit-agent--repl-send input)))
+                        (efrit-agent--repl-send (substring-no-properties input)
+                                                (efrit-agent--api-input-for input))))
                 ;; The turn start does not touch the input, but keep the
                 ;; contract explicit: what the user was typing stays.
                 (when (and draft (not (equal draft (efrit-agent--get-input))))
@@ -912,8 +970,7 @@ API-INPUT, when given, is what the model receives in place of INPUT
 \(see `efrit-repl-continue').  Returns non-nil if the turn started."
   ;; Ensure we have a REPL session
   (unless efrit-agent--repl-session
-    (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
-    (setf (efrit-repl-session-buffer efrit-agent--repl-session) (current-buffer)))
+    (efrit-agent--create-repl-session))
 
   (let ((session efrit-agent--repl-session))
     (pcase (efrit-repl-session-status session)
@@ -1007,6 +1064,19 @@ it is an agent buffer, else the default agent buffer, created."
    ((derived-mode-p 'efrit-agent-mode) (current-buffer))
    (t (efrit-agent--get-buffer))))
 
+(defun efrit-agent--create-repl-session ()
+  "Give this agent buffer a fresh REPL session; return it.
+The one place a buffer's session is made: a session exists from here
+on, before any turn, and `session-opened' says so, so a sync host
+tells its peers (the peer's list lacked an agent
+opened after it connected, until that agent's first turn; the first
+RET and /restart made their session without the event)."
+  (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
+  (setf (efrit-repl-session-buffer efrit-agent--repl-session) (current-buffer))
+  (efrit-publish 'session-opened `((:session-id . ,(efrit-repl-session-id efrit-agent--repl-session))
+                                   (:buffer . ,(buffer-name))))
+  efrit-agent--repl-session)
+
 (defun efrit-agent-repl-session (&optional buffer)
   "The REPL session of agent BUFFER, created if the buffer has none.
 BUFFER defaults per `efrit-agent-target-buffer'.  For packages that
@@ -1017,13 +1087,7 @@ history marks (`efrit-repl-session-history-mark')."
     (unless (derived-mode-p 'efrit-agent-mode)
       (efrit-agent-mode))
     (unless efrit-agent--repl-session
-      (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
-      (setf (efrit-repl-session-buffer efrit-agent--repl-session) (current-buffer))
-      ;; a session exists from here on, before any turn: a sync host
-      ;; tells its peers (2026-12-10 live: the peer's list lacked an
-      ;; agent opened after it connected, until that agent's first turn)
-      (efrit-publish 'session-opened `((:session-id . ,(efrit-repl-session-id efrit-agent--repl-session))
-                                       (:buffer . ,(buffer-name)))))
+      (efrit-agent--create-repl-session))
     efrit-agent--repl-session))
 
 ;;;###autoload
@@ -1235,6 +1299,11 @@ SESSION is the REPL session, STOP-REASON indicates why the turn ended."
      ;; prompt is answered in the agent buffer, not the API callback's.
      ((equal stop-reason "interrupted")
       (run-at-time 0.1 nil #'efrit-agent--offer-queue-after-cancel session))
+     ;; a question is open: the queue waits for the answer and goes
+     ;; when that turn ends; `efrit-agent-queue-resume' refuses now
+     ((equal stop-reason "waiting-for-user")
+      (message "Efrit: %d queued input(s) wait for your answer; they go when the turn ends; C-c C-q lists them"
+               (length (efrit-repl-session-queue session))))
      (t
       (message "Efrit: %d queued input(s) held after %s; C-c C-q lists them, M-x efrit-agent-queue-resume sends"
                (length (efrit-repl-session-queue session)) stop-reason)))))
@@ -1263,6 +1332,8 @@ turn started in the meantime."
     (message "Efrit: nothing queued"))
    ((efrit-agent--session-busy-p)
     (message "Efrit: a turn is running; the queue continues when it ends"))
+   ((eq (efrit-repl-session-status efrit-agent--repl-session) 'waiting)
+    (message "Efrit: a question is pending; answer it first, the queue goes when that turn ends"))
    (t (efrit-agent--send-queued efrit-agent--repl-session))))
 
 (defun efrit-agent--auto-save-session (session)
@@ -1455,7 +1526,7 @@ eight steps timed out after one regenerate)."
          (n (length messages))
          (i (1- n)))
     (while (and (>= i 0)
-                (or (not (equal (efrit-repl-session--block-get (nth i messages) "role") "user"))
+                (or (not (equal (efrit-content-block-get (nth i messages) "role") "user"))
                     (efrit-repl-session-tool-result-message-p (nth i messages))))
       (cl-decf i))
     ;; 0 is a valid mark (the first message): return a list so the
@@ -1516,8 +1587,7 @@ running turn is cancelled first, after confirmation."
     (efrit-agent-cancel))
   (let ((windows (get-buffer-window-list (current-buffer) nil t)))
     (efrit-agent-new-conversation)
-    (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
-    (setf (efrit-repl-session-buffer efrit-agent--repl-session) (current-buffer))
+    (efrit-agent--create-repl-session)
     (efrit-agent--reset-input-prompt)
     (dolist (w windows)
       (when (window-live-p w)
@@ -1750,7 +1820,7 @@ Returns a list of strings for completion."
       (let ((options (cadr efrit-agent--pending-question)))
         (when options
           ;; Add option numbers
-          (dotimes (i (min 4 (length options)))
+          (dotimes (i (min 9 (length options)))
             (push (number-to-string (1+ i)) candidates))
           ;; Add actual option text
           (dolist (opt options)

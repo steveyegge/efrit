@@ -134,10 +134,12 @@ If MODE-FILTER is provided, only clear messages from that mode."
   "Persist unified context to file."
   (when efrit-unified-context--message-history
     (let ((file (efrit-config-context-file "efrit-unified-context.el")))
-      (with-temp-file file
-        (insert ";; Efrit unified context data\n")
-        (insert ";; Saved: " (current-time-string) "\n\n")
-        (prin1 efrit-unified-context--message-history (current-buffer)))
+      ;; commands and tool results in full: owner-only
+      (with-file-modes #o600
+        (with-temp-file file
+          (insert ";; Efrit unified context data\n")
+          (insert ";; Saved: " (current-time-string) "\n\n")
+          (prin1 efrit-unified-context--message-history (current-buffer))))
       (efrit-log 'debug "Persisted %d messages to unified context"
                  (length efrit-unified-context--message-history)))))
 
@@ -247,12 +249,13 @@ cannot be serialized."
                    (efrit-config-context-file "efrit-context-ring.el")))
           (items (efrit-context-ring-get-recent)))
       (when items
-        (with-temp-file file
-          (insert ";; Efrit context ring data\n")
-          (insert ";; Saved: " (current-time-string) "\n\n")
-          ;; Convert items to serializable form before persisting
-          (prin1 (mapcar #'efrit-context-ring--make-serializable items)
-                 (current-buffer)))
+        (with-file-modes #o600
+          (with-temp-file file
+            (insert ";; Efrit context ring data\n")
+            (insert ";; Saved: " (current-time-string) "\n\n")
+            ;; Convert items to serializable form before persisting
+            (prin1 (mapcar #'efrit-context-ring--make-serializable items)
+                   (current-buffer))))
         (efrit-log 'debug "Persisted %d context items to %s" (length items) file)))))
 
 (defun efrit-context-ring-restore ()

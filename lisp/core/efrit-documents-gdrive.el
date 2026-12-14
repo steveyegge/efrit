@@ -46,6 +46,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'url-util)
 (require 'efrit-documents)
 (require 'efrit-auth)
 
@@ -134,6 +135,17 @@ Signals `efrit-auth-no-credentials' naming what was tried."
                       :user efrit-documents-gdrive-user :params params :raw raw
                       :accept (if raw "*/*" "application/json")))
 
+(defconst efrit-documents-gdrive--id-regexp "\\`[-_a-zA-Z0-9]+\\'"
+  "What a file id looks like: the same characters the URL matcher accepts.")
+
+(defun efrit-documents-gdrive--file-path (id &optional suffix)
+  "The request path for file ID (plus SUFFIX), or signal `efrit-documents-error'.
+A `gdrive:ID' reference is the model's text: a `?', `#' or `..' in it
+would rewrite the request into another endpoint of the API."
+  (unless (and (stringp id) (string-match-p efrit-documents-gdrive--id-regexp id))
+    (signal 'efrit-documents-error (list (format "Drive: %S is not a file id" id))))
+  (concat "/" (url-hexify-string id) suffix))
+
 ;;;; The protocol
 
 (cl-defmethod efrit-documents-source-match ((_source efrit-document-source-gdrive) url)
@@ -157,7 +169,7 @@ Signals `efrit-auth-no-credentials' naming what was tried."
 (cl-defmethod efrit-documents-source-metadata ((source efrit-document-source-gdrive) id)
   (condition-case err
       (efrit-documents-gdrive--doc
-       (efrit-documents-gdrive--request source (concat "/" id)
+       (efrit-documents-gdrive--request source (efrit-documents-gdrive--file-path id)
                                         `(("fields" . ,efrit-documents-gdrive--fields))))
     (efrit-auth-http-error
      (signal 'efrit-documents-error (list (efrit-auth-explain err))))))
@@ -189,8 +201,9 @@ format is refused, naming the last reason."
     (while (and chain (null result))
       (let ((mime (pop chain)))
         (condition-case err
-            (setq result (cons mime (efrit-documents-gdrive--request source (format "/%s/export" id)
-                                                                     `(("mimeType" . ,mime)) t)))
+            (setq result (cons mime (efrit-documents-gdrive--request
+                                     source (efrit-documents-gdrive--file-path id "/export")
+                                     `(("mimeType" . ,mime)) t)))
           (efrit-auth-http-error
            (setq last-error err)
            (if (and chain (efrit-documents-gdrive--too-large-p err))
@@ -209,7 +222,8 @@ format is refused, naming the last reason."
                   (efrit-documents-gdrive--export source id export)
                 ;; A plain file (text, markdown, csv uploaded to Drive).
                 (condition-case err
-                    (cons nil (efrit-documents-gdrive--request source (format "/%s" id) '(("alt" . "media")) t))
+                    (cons nil (efrit-documents-gdrive--request source (efrit-documents-gdrive--file-path id)
+                                                               '(("alt" . "media")) t))
                   (efrit-auth-http-error
                    (signal 'efrit-documents-error (list (efrit-auth-explain err)))))))
          (mime (car got))

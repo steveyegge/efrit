@@ -45,6 +45,14 @@
 (require 'subr-x)
 (require 'browse-url)
 (require 'url)
+(require 'efrit-common)
+(require 'efrit-log)
+
+(defvar efrit-data-directory)
+(defvar efrit-media-directory)
+(defvar url-http-response-status)
+(defvar treesit-auto-install-grammar)
+(declare-function treesit-ready-p "treesit" (language &optional quiet))
 
 (defgroup efrit-markdown nil
   "Rendering of the model's Markdown in efrit buffers."
@@ -68,19 +76,30 @@ nil shows the raw text."
     ("yaml" . yaml-mode) ("yml" . yaml-mode) ("c" . c-mode) ("cpp" . c++-mode)
     ("c++" . c++-mode) ("go" . go-mode) ("rust" . rust-mode) ("rs" . rust-mode)
     ("html" . html-mode) ("css" . css-mode) ("sql" . sql-mode) ("diff" . diff-mode)
-    ("org" . org-mode) ("makefile" . makefile-mode) ("make" . makefile-mode))
-  "Fence language names to major modes.  A name not here tries NAME-mode."
-  :type '(alist :key-type string :value-type symbol))
+    ;; org-mode's startup reads #+SETUPFILE from disk or the network:
+    ;; model text must not drive that, so org fences stay plain
+    ("org" . nil) ("image" . nil)
+    ("makefile" . makefile-mode) ("make" . makefile-mode))
+  "Fence language names to major modes.
+A name not here tries NAME-mode when that is a major mode derived
+from `prog-mode' or `text-mode'.  A nil mode keeps the fence plain."
+  :type '(alist :key-type string :value-type (choice symbol (const nil))))
 
 (defcustom efrit-markdown-open-file-function #'find-file-other-window
   "How a file reference is opened; called with the file name."
   :type 'function)
 
-(defcustom efrit-markdown-images t
+(defcustom efrit-markdown-images 'local
   "Whether `![alt](source)' shows the image (on a graphic display).
-Local files and data: URLs show at once; http(s) images are fetched
-in the background into `efrit-markdown-image-cache-directory'."
-  :type 'boolean)
+`local' shows files under the project and data: URLs at once; a
+remote image is a link, and RET or a click fetches it.  t also
+fetches http(s) images as the text renders: every remote image in
+model text then makes a request to a URL the model chose, which
+leaks whatever the model put in it.  nil shows the alt text only.
+Fetched images are kept in `efrit-markdown-image-cache-directory'."
+  :type '(choice (const :tag "Local files and data: URLs; remote on request" local)
+                 (const :tag "Also fetch remote images as they render" t)
+                 (const :tag "Alt text only" nil)))
 
 (defcustom efrit-markdown-image-max-width 600
   "Widest an image is drawn, in pixels, before scaling by the user."
@@ -90,10 +109,21 @@ in the background into `efrit-markdown-image-cache-directory'."
   "Factor one scale step multiplies an image's width by."
   :type 'number)
 
-(defcustom efrit-markdown-image-cache-directory
-  (expand-file-name "efrit-images" temporary-file-directory)
-  "Where fetched remote images are kept."
-  :type 'directory)
+(defcustom efrit-markdown-image-cache-directory nil
+  "Where fetched and decoded images are kept.
+nil means `images' under `efrit-data-directory' (or under
+`user-emacs-directory' when efrit is not configured).  The directory
+is created mode 0700: a shared temporary directory let another local
+user plant symlinks under the predictable cache names."
+  :type '(choice (const :tag "Under the efrit data directory" nil) directory))
+
+(defcustom efrit-markdown-image-cache-max-age-days 30
+  "Cached images older than this many days are deleted at the first use."
+  :type 'natnum)
+
+(defcustom efrit-markdown-image-cache-max-megabytes 200
+  "When the cache is larger than this, the oldest images are deleted at the first use."
+  :type 'natnum)
 
 (defcustom efrit-markdown-tables t
   "Whether pipe tables are drawn as aligned columns."
@@ -205,8 +235,12 @@ colour while the rest of the heading kept it (2026-10-26)."
   "Keys on a rendered link.")
 
 (defun efrit-markdown-link-at-point (&optional pos)
-  "The link target at POS (default point): a URL, or (FILE LINE COLUMN)."
+  "The link target at POS (default point): a URL, (FILE LINE COLUMN), or (image URL)."
   (get-text-property (or pos (point)) 'efrit-markdown-target))
+
+(defun efrit-markdown--file-target-p (target)
+  "Non-nil when TARGET is a file reference, (FILE LINE COLUMN ...)."
+  (and (consp target) (stringp (car target))))
 
 (defun efrit-markdown-follow-link (&optional event)
   "Open the link at point (or at EVENT's position)."
@@ -217,6 +251,9 @@ colour while the rest of the heading kept it (2026-10-26)."
          (target (efrit-markdown-link-at-point pos)))
     (pcase target
       ((pred stringp) (browse-url target))
+      ;; a remote image under `efrit-markdown-images' `local': fetched
+      ;; only now, at the user's request
+      (`(image ,_url) (efrit-markdown-fetch-image-at pos))
       (`(,file ,line ,column . ,rest)
        (funcall efrit-markdown-open-file-function file)
        (when line
@@ -240,7 +277,7 @@ also answers \\[xref-find-definitions] (`efrit-markdown-xref-backend')."
                        (list 'efrit-markdown-target target
                              'keymap efrit-markdown-link-map
                              'mouse-face 'highlight
-                             'help-echo (concat help (if (consp target)
+                             'help-echo (concat help (if (efrit-markdown--file-target-p target)
                                                          "  (RET, mouse-1, M-.)"
                                                        "  (RET, mouse-1)"))
                              'follow-link t)))
@@ -258,7 +295,7 @@ also answers \\[xref-find-definitions] (`efrit-markdown-xref-backend')."
 (defun efrit-markdown-xref-backend ()
   "The `efrit-markdown' xref backend when point is on a rendered file link, else nil.
 For `xref-backend-functions' (buffer-local in agent buffers)."
-  (and (consp (efrit-markdown-link-at-point)) 'efrit-markdown))
+  (and (efrit-markdown--file-target-p (efrit-markdown-link-at-point)) 'efrit-markdown))
 
 (cl-defmethod xref-backend-identifier-at-point ((_backend (eql efrit-markdown)))
   "The file reference at point as text: \"lisp/foo.el:120:4\"."
@@ -443,31 +480,74 @@ may still grow (its last row touches END) unless COMPLETE."
 A rendered table's bars and padding must not be re-read as emphasis."
   (put-text-property start end efrit-markdown--frozen value))
 
-(defun efrit-markdown--language-mode (lang)
-  "The major mode for fence language LANG, or nil."
-  (when (and lang (not (string-empty-p lang)))
-    (let ((mode (or (cdr (assoc (downcase lang) efrit-markdown-language-modes))
-                    (intern-soft (concat (downcase lang) "-mode")))))
-      (and mode (fboundp mode) mode))))
+(defun efrit-markdown-mode-for-language (lang)
+  "The major mode for fence language LANG (a string), or nil.
+An entry in `efrit-markdown-language-modes' decides (a nil entry
+means no mode).  Otherwise LANG-mode counts when it is a major mode
+\(`efrit-major-mode-p') derived from `prog-mode' or `text-mode':
+LANG is model text, and `fboundp' alone would let a fence named
+`auto-save-visited' or `server' turn a global minor mode on, and one
+named `image' or `tar' run a reader over the model's bytes."
+  (when (and (stringp lang) (not (string-empty-p lang)))
+    (let* ((name (downcase lang))
+           (entry (assoc name efrit-markdown-language-modes))
+           (mode (if entry (cdr entry) (intern-soft (concat name "-mode")))))
+      (and mode (efrit-major-mode-p mode)
+           (or entry
+               (provided-mode-derived-p mode 'prog-mode)
+               (provided-mode-derived-p mode 'text-mode))
+           mode))))
+
+(defun efrit-markdown--treesit-language (mode)
+  "The tree-sitter language symbol MODE (a `*-ts-mode') is for, or nil.
+A guess from the name, with the names that differ from the mode's."
+  (let ((name (symbol-name mode)))
+    (when (string-suffix-p "-ts-mode" name)
+      (let ((base (string-remove-suffix "-ts-mode" name)))
+        (intern (or (cdr (assoc base '(("c++" . "cpp") ("js" . "javascript") ("ts" . "typescript")
+                                       ("tsx" . "tsx") ("sh" . "bash") ("bash" . "bash"))))
+                    base))))))
 
 (defun efrit-markdown--fontify-string (text mode)
-  "TEXT with the faces MODE gives it, as `face' properties."
-  (condition-case nil
-      (with-temp-buffer
-        (insert text)
-        (delay-mode-hooks (funcall mode))
-        (font-lock-ensure)
-        ;; font-lock leaves the faces under `face'; keep them
-        (buffer-string))
-    (error text)))
+  "TEXT with the faces MODE gives it, as `face' properties; TEXT on failure.
+MODE runs in a temporary buffer under `delay-mode-hooks'.  A
+tree-sitter mode whose grammar is not installed is skipped: with
+`treesit-auto-install-grammar' at its default the mode would ask to
+clone and compile the grammar from inside a render.  Errors are
+logged, not hidden."
+  (condition-case err
+      (let ((language (efrit-markdown--treesit-language mode)))
+        (if (and language
+                 (or (not (fboundp 'treesit-ready-p))
+                     (not (with-temp-buffer (treesit-ready-p language t)))))
+            (progn
+              (efrit-log 'debug "markdown: %s skipped, no tree-sitter grammar for %s" mode language)
+              text)
+          (with-temp-buffer
+            (insert text)
+            (let ((treesit-auto-install-grammar nil))
+              (delay-mode-hooks (funcall mode)))
+            (font-lock-ensure)
+            ;; font-lock leaves the faces under `face'; keep them
+            (buffer-string))))
+    (error
+     (efrit-log 'warn "markdown: fontifying with %s failed: %s" mode (error-message-string err))
+     text)))
+
+(defun efrit-markdown-fontify-string (text lang)
+  "TEXT fontified by the major mode for fence language LANG, or TEXT unchanged.
+LANG is a string from a code fence; `efrit-markdown-mode-for-language'
+decides whether any mode runs."
+  (if-let* ((mode (efrit-markdown-mode-for-language lang)))
+      (efrit-markdown--fontify-string text mode)
+    text))
 
 (defun efrit-markdown--render-code-block (fence-start body-start body-end close-end lang)
   "Turn the fenced block at FENCE-START into a highlighted block.
 The fence lines are deleted; BODY-START..BODY-END stays, fontified per
 LANG, on a block background, with the language as a small label."
   (let* ((body (buffer-substring-no-properties body-start body-end))
-         (mode (and efrit-markdown-fontify-code (efrit-markdown--language-mode lang)))
-         (styled (if mode (efrit-markdown--fontify-string body mode) body))
+         (styled (if efrit-markdown-fontify-code (efrit-markdown-fontify-string body lang) body))
          (props (text-properties-at fence-start)))
     ;; Replace fence + body + close with label + styled body
     (delete-region fence-start close-end)
@@ -670,6 +750,92 @@ Runs until nothing changes, so nested `***x***' resolves."
              (goto-char (- whole-e before after))
              (setq changed t))))))))
 
+(defun efrit-markdown--image-cache-directory ()
+  "The image cache directory, as a directory name (see the option)."
+  (file-name-as-directory
+   (or efrit-markdown-image-cache-directory
+       (expand-file-name "images"
+                         (if (bound-and-true-p efrit-data-directory)
+                             efrit-data-directory
+                           (expand-file-name "efrit" user-emacs-directory))))))
+
+(defvar efrit-markdown--image-cache-pruned nil
+  "Non-nil once the cache was pruned in this Emacs session.")
+
+(defun efrit-markdown--prune-image-cache (directory)
+  "Delete from DIRECTORY the images past the age limit, then the oldest past the size limit."
+  (let* ((now (float-time))
+         (max-age (* 86400 efrit-markdown-image-cache-max-age-days))
+         (max-size (* 1024 1024 efrit-markdown-image-cache-max-megabytes))
+         (files (cl-remove-if-not
+                 (lambda (entry) (file-regular-p (car entry)))
+                 (directory-files-and-attributes directory t "\\`[^.]" t)))
+         (kept nil))
+    (dolist (entry files)
+      (let ((age (- now (float-time (file-attribute-modification-time (cdr entry))))))
+        (if (> age max-age)
+            (ignore-errors (delete-file (car entry)))
+          (push entry kept))))
+    ;; oldest first, dropped until the rest fits
+    (setq kept (sort kept (lambda (a b) (time-less-p (file-attribute-modification-time (cdr a))
+                                                     (file-attribute-modification-time (cdr b))))))
+    (let ((total (apply #'+ (mapcar (lambda (entry) (file-attribute-size (cdr entry))) kept))))
+      (while (and kept (> total max-size))
+        (let ((entry (pop kept)))
+          (ignore-errors (delete-file (car entry)))
+          (cl-decf total (file-attribute-size (cdr entry))))))))
+
+(defun efrit-markdown--ensure-image-cache ()
+  "The image cache directory, created mode 0700 and pruned once per session."
+  (let ((directory (efrit-markdown--image-cache-directory)))
+    (unless (file-directory-p directory)
+      (with-file-modes #o700 (make-directory directory t)))
+    (unless efrit-markdown--image-cache-pruned
+      (setq efrit-markdown--image-cache-pruned t)
+      (condition-case err
+          (efrit-markdown--prune-image-cache directory)
+        (error (efrit-log 'warn "markdown: image cache prune failed: %s" (error-message-string err)))))
+    directory))
+
+(defun efrit-markdown--cache-file-p (file)
+  "Non-nil when FILE lies in the image cache."
+  (file-in-directory-p file (efrit-markdown--image-cache-directory)))
+
+(defun efrit-markdown--write-cache-file (file data)
+  "Write the unibyte string DATA to FILE in the cache, mode 0600; nil when refused.
+A symlink in the cache is never written through: the name is
+predictable, so a link planted there would turn the write into one on
+the link's target."
+  (cond
+   ((file-symlink-p file)
+    (efrit-log 'warn "markdown: refusing to write the image cache through a symlink: %s" file)
+    nil)
+   (t
+    (let ((coding-system-for-write 'binary))
+      (with-file-modes #o600
+        (with-temp-file file (set-buffer-multibyte nil) (insert data))))
+    t)))
+
+(defun efrit-markdown--local-image-file (path)
+  "PATH as a regular local file the renderer may show, or nil.
+PATH is model text: a TRAMP name would open a connection (a `/sudo::'
+prefix puts a root password prompt in the minibuffer), a FIFO or a
+device would block the reader, and a file anywhere on disk would be
+read on the model's say-so.  So the file must be local, regular, and
+under the project root, the media directory or the image cache."
+  (let* ((root (or (and (fboundp 'efrit-tool--get-project-root)
+                        (ignore-errors (funcall 'efrit-tool--get-project-root)))
+                   default-directory))
+         (file (expand-file-name path root)))
+    (and (not (file-remote-p file))
+         (not (file-remote-p root))
+         (file-regular-p file)
+         (or (file-in-directory-p file root)
+             (and (bound-and-true-p efrit-media-directory)
+                  (file-in-directory-p file efrit-media-directory))
+             (efrit-markdown--cache-file-p file))
+         file)))
+
 (defun efrit-markdown--image-file (source)
   "A local file for SOURCE: a path, a file: URL, or a data: URL written
 to the cache.  nil for http(s) (fetched separately) or nothing usable."
@@ -678,23 +844,21 @@ to the cache.  nil for http(s) (fetched separately) or nothing usable."
     (let* ((ext (match-string 1 source))
            (data (ignore-errors (base64-decode-string (match-string 2 source))))
            (file (and data (expand-file-name (format "data-%s.%s" (md5 source) ext)
-                                             efrit-markdown-image-cache-directory))))
-      (when file
-        (make-directory efrit-markdown-image-cache-directory t)
-        (unless (file-exists-p file)
-          (let ((coding-system-for-write 'binary))
-            (with-temp-file file (set-buffer-multibyte nil) (insert data))))
+                                             (efrit-markdown--ensure-image-cache)))))
+      (when (and file
+                 (or (and (file-regular-p file) (not (file-symlink-p file)))
+                     (efrit-markdown--write-cache-file file data)))
         file)))
    ((string-match-p "\\`https?://" source) nil)
    (t (let ((path (if (string-prefix-p "file://" source) (substring source 7) source)))
-        (efrit-markdown--file-ref-file path)))))
+        (efrit-markdown--local-image-file path)))))
 
 (defun efrit-markdown--image-cache-file (url)
   "Where URL's image is cached."
   (expand-file-name (format "url-%s%s" (md5 url)
                             (let ((ext (file-name-extension (car (split-string url "[?#]")))))
                               (if (and ext (< (length ext) 6)) (concat "." ext) "")))
-                    efrit-markdown-image-cache-directory))
+                    (efrit-markdown--image-cache-directory)))
 
 (defun efrit-markdown--make-image (file width &optional exact)
   "FILE as an image WIDTH pixels wide at most, or exactly WIDTH with EXACT, or nil.
@@ -716,35 +880,75 @@ EXACT: the recorded width is the size, not a cap."
                                              'efrit-markdown-image file
                                              'efrit-markdown-image-width width
                                              'help-echo (abbreviate-file-name file)))
+      ;; a cached file Emacs cannot decode (a server's error page, a
+      ;; cut download) would otherwise be kept and never fetched again
+      (when (and (file-regular-p file) (efrit-markdown--cache-file-p file))
+        (efrit-log 'info "markdown: dropping undecodable cached image %s" file)
+        (ignore-errors (delete-file file)))
       (efrit-markdown--add-face start end 'efrit-markdown-image-alt))))
 
 (defun efrit-markdown--fetch-image (url buffer start end)
   "Fetch URL in the background; on success show it on START..END of BUFFER.
-START and END are markers."
-  (make-directory efrit-markdown-image-cache-directory t)
+START and END are markers.  Only a 2xx response is cached: a 404 is a
+successful retrieval to `url-retrieve', and its HTML body cached under
+the image's name pinned the broken picture for good."
+  (efrit-markdown--ensure-image-cache)
   (let ((file (efrit-markdown--image-cache-file url)))
-    (if (file-exists-p file)
+    (if (and (file-regular-p file) (not (file-symlink-p file)))
         (with-current-buffer buffer
-          (let ((inhibit-read-only t)) (efrit-markdown--show-image start end file)))
+          (let ((inhibit-read-only t) (buffer-undo-list t))
+            (efrit-markdown--show-image start end file)))
       (url-retrieve
        url
        (lambda (status)
          (unwind-protect
-             (unless (plist-get status :error)
-               (goto-char (point-min))
-               (when (re-search-forward "\n\n" nil t)
-                 (let ((coding-system-for-write 'binary))
-                   (write-region (point) (point-max) file nil 'quiet)))
-               (when (and (buffer-live-p buffer) (marker-position start))
-                 (with-current-buffer buffer
-                   (let ((inhibit-read-only t))
-                     (efrit-markdown--show-image start end file)))))
+             (let ((code (and (boundp 'url-http-response-status) url-http-response-status)))
+               (cond
+                ((plist-get status :error)
+                 (efrit-log 'info "markdown: image %s not fetched: %S" url (plist-get status :error)))
+                ((not (and (integerp code) (<= 200 code 299)))
+                 (efrit-log 'info "markdown: image %s answered %s; not cached" url code))
+                (t
+                 (goto-char (point-min))
+                 (when (and (re-search-forward "\n\n" nil t)
+                            (efrit-markdown--write-cache-file
+                             file (buffer-substring-no-properties (point) (point-max)))
+                            (buffer-live-p buffer) (marker-position start))
+                   (with-current-buffer buffer
+                     (let ((inhibit-read-only t) (buffer-undo-list t))
+                       (efrit-markdown--show-image start end file)))))))
            (kill-buffer (current-buffer))))
        nil t t))))
 
+(defun efrit-markdown--image-source-bounds (pos)
+  "The (START . END) of the image label at POS, from its source property, or nil."
+  (when (get-text-property pos 'efrit-markdown-image-source)
+    (cons (or (previous-single-property-change (1+ pos) 'efrit-markdown-image-source) (point-min))
+          (or (next-single-property-change pos 'efrit-markdown-image-source) (point-max)))))
+
+(defun efrit-markdown-fetch-image-at (&optional pos)
+  "Fetch and show the remote image whose label is at POS (default point).
+The way a remote image is shown under `efrit-markdown-images' `local':
+nothing is requested from the network until the user asks."
+  (interactive)
+  (let* ((pos (or pos (point)))
+         (source (get-text-property pos 'efrit-markdown-image-source))
+         (bounds (efrit-markdown--image-source-bounds pos)))
+    (cond
+     ((not (and source bounds (string-match-p "\\`https?://" source)))
+      (user-error "No remote image here"))
+     ((not (display-graphic-p))
+      (user-error "Images need a graphic display"))
+     (t
+      (message "Fetching %s" source)
+      (efrit-markdown--fetch-image source (current-buffer)
+                                   (copy-marker (car bounds)) (copy-marker (cdr bounds) t))))))
+
 (defun efrit-markdown--pass-images (start end)
   "![alt](source): the alt text stays; on a graphic display the image
-is drawn over it (`display'), fetched first when remote."
+is drawn over it (`display').  A remote source is fetched first when
+`efrit-markdown-images' is t, and linked for a fetch on request when
+it is `local'."
   (efrit-markdown--pass-regexp
    start end "!\\[\\([^][\n]*\\)\\](\\(<[^>\n]+>\\|[^()[:space:]\n]+\\))"
    (lambda ()
@@ -762,8 +966,11 @@ is drawn over it (`display'), fetched first when remote."
            (if-let* ((file (efrit-markdown--image-file source)))
                (efrit-markdown--show-image ls le file)
              (when (string-match-p "\\`https?://" source)
-               (efrit-markdown--fetch-image source (current-buffer)
-                                            (copy-marker ls) (copy-marker le t))))))))))
+               (if (eq efrit-markdown-images t)
+                   (efrit-markdown--fetch-image source (current-buffer)
+                                                (copy-marker ls) (copy-marker le t))
+                 (efrit-markdown--linkify ls le (list 'image source)
+                                          (concat "fetch and show " source)))))))))))
 
 (defun efrit-markdown--pass-links (start end)
   "[title](url): the title stays as a link to the url."

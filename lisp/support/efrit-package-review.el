@@ -234,34 +234,58 @@ sources themselves are read on the reviewer's request."
                        ("required" . ["path"]))))
   "The tool schema, in the alist shape `efrit-api' encodes.")
 
+(defun efrit-package-review--package-file-p (rel dir)
+  "Non-nil if REL names a reviewable file of the package in DIR.
+REL comes from the reviewer model, which reads untrusted package text:
+it must be a relative, local name without `..' that is in the
+package's own file list.  Only DIR is touched here; REL itself never
+reaches the filesystem, so a TRAMP name (an ssh host, `/sudo::') or a
+`~' name cannot open a connection or a password prompt."
+  (and (stringp rel) (stringp dir)
+       (not (string-empty-p rel))
+       (not (file-name-absolute-p rel))
+       (not (file-remote-p rel))
+       (not (string-match-p "\\(\\`\\|/\\)\\.\\.\\(/\\|\\'\\)" rel))
+       (file-directory-p dir)
+       (member rel (efrit-package-review--source-files dir))
+       t))
+
 (defun efrit-package-review--read-tool (dir input)
   "Run the read tool: INPUT's path under DIR, optional line range.
-Never leaves DIR: a path that resolves outside it is refused, as is
-one the file list excludes.  Returns the text, or an error string."
-  (let* ((rel (gethash "path" input))
-         (start (or (gethash "start_line" input) 1))
-         (end (gethash "end_line" input))
-         (file (and (stringp rel) (expand-file-name rel dir)))
-         (root (file-name-as-directory (file-truename dir))))
-    (cond
-     ((not (stringp rel)) "Error: path is required")
-     ((not (string-prefix-p root (file-truename file)))
-      (format "Error: %s is outside the package directory" rel))
-     ((not (file-regular-p file)) (format "Error: no such file in the package: %s" rel))
-     ((not (member rel (efrit-package-review--source-files dir)))
-      (format "Error: %s is not a reviewable source file" rel))
-     (t
-      (with-temp-buffer
-        (insert-file-contents file)
-        (let* ((total (count-lines (point-min) (point-max)))
-               (end (min total (or end total)))
-               (start (max 1 (min start end))))
-          (goto-char (point-min)) (forward-line (1- start))
-          (let ((from (point)))
-            (forward-line (1+ (- end start)))
-            (let ((text (buffer-substring from (point))))
-              (concat (format "%s lines %d-%d of %d:\n" rel start end total)
-                      (efrit-package-review--cut text efrit-package-review-max-file-chars rel))))))))))
+Never leaves DIR: a path that is not in the package's own file list
+is refused before anything is read.  Returns the text, or an error
+string."
+  (if (not (hash-table-p input))
+      "Error: input must be an object"
+    (let* ((rel (gethash "path" input))
+           (start (gethash "start_line" input))
+           (end (gethash "end_line" input)))
+      (cond
+       ((not (stringp rel)) "Error: path is required")
+       ((not (efrit-package-review--package-file-p rel dir))
+        (format "Error: %s is not a reviewable source file of the package" rel))
+       ((or (and start (not (integerp start))) (and end (not (integerp end))))
+        "Error: start_line and end_line must be integers")
+       (t
+        (let ((file (expand-file-name rel dir))
+              (root (file-name-as-directory (file-truename dir))))
+          (cond
+           ;; a symlink inside the package that points out of it
+           ((not (string-prefix-p root (file-truename file)))
+            (format "Error: %s is outside the package directory" rel))
+           ((not (file-regular-p file)) (format "Error: no such file in the package: %s" rel))
+           (t
+            (with-temp-buffer
+              (insert-file-contents file)
+              (let* ((total (count-lines (point-min) (point-max)))
+                     (end (min total (or end total)))
+                     (start (max 1 (min (or start 1) end))))
+                (goto-char (point-min)) (forward-line (1- start))
+                (let ((from (point)))
+                  (forward-line (1+ (- end start)))
+                  (let ((text (buffer-substring from (point))))
+                    (concat (format "%s lines %d-%d of %d:\n" rel start end total)
+                            (efrit-package-review--cut text efrit-package-review-max-file-chars rel))))))))))))))
 
 ;;; The request
 
@@ -279,6 +303,7 @@ Report, briefly and specifically, what the user should look at before installing
 6. Encoded or hard-to-read data in the source, and what it is for.
 7. Configuration or credentials read, and where they are sent.
 8. In the diff: changes of maintainer, archive or repository URL; new dependencies; new code that runs at load time.
+9. An autoload cookie (;;;###autoload) on a top-level form that is not a definition (not defun, defmacro, defcustom, define-minor-mode or the like).  package.el copies such a form into the autoloads file and runs it when the package is activated, before the user loads anything, and before the next package in the same install is reviewed.  Always report it, and say what the form does.
 
 Behaviour that is the package's stated purpose is not a finding; mention it once as info.
 
@@ -348,10 +373,18 @@ with a brace after the object; a fence around the object is fine."
         (cl-incf i))
       (and end (substring text start end)))))
 
+(defun efrit-package-review--text (value)
+  "VALUE as the string the report inserts: nil is empty, a non-string is printed."
+  (cond ((null value) "")
+        ((stringp value) value)
+        (t (format "%s" value))))
+
 (defun efrit-package-review-parse (text)
   "Parse the reviewer's TEXT into a plist, or nil if malformed.
 \(:verdict SYM :summary STR :findings ((:severity SYM :file STR :line N :note STR)...)
-:files-read LIST :saw-everything BOOL)."
+:files-read LIST :saw-everything BOOL).  The model is not trusted to
+honour the types: summary and note are coerced to strings, a file
+that is not a string and a line that is not a number are dropped."
   (when-let* ((span (efrit-package-review--json-span text)))
     (condition-case nil
         (let* ((obj (json-parse-string span
@@ -360,18 +393,19 @@ with a brace after the object; a fence around the object is fine."
                (verdict (intern (downcase (format "%s" (alist-get 'verdict obj))))))
           (when (memq verdict efrit-review-verdicts)
             (list :verdict verdict
-                  :summary (or (alist-get 'summary obj) "")
+                  :summary (efrit-package-review--text (alist-get 'summary obj))
                   :saw-everything (eq (alist-get 'saw_everything obj) t)
                   :files-read (cl-remove-if-not #'stringp (alist-get 'files_read obj))
                   :findings
                   (delq nil
                         (mapcar (lambda (f)
-                                  (let ((sev (intern (downcase (format "%s" (alist-get 'severity f))))))
+                                  (let ((sev (and (listp f)
+                                                  (intern (downcase (format "%s" (alist-get 'severity f)))))))
                                     (when (memq sev efrit-package-review-severities)
                                       (list :severity sev
-                                            :file (alist-get 'file f)
-                                            :line (alist-get 'line f)
-                                            :note (or (alist-get 'note f) "")))))
+                                            :file (let ((v (alist-get 'file f))) (and (stringp v) v))
+                                            :line (let ((v (alist-get 'line f))) (and (numberp v) v))
+                                            :note (efrit-package-review--text (alist-get 'note f))))))
                                 (alist-get 'findings obj))))))
       (error nil))))
 
@@ -409,8 +443,10 @@ and the files read so far, so the restarts read as progress."
               round reads (if (= reads 1) "" "s")))))
 
 (defun efrit-package-review--finish (state verdict)
-  "VERDICT with STATE's reads attached: what every driver returns."
-  (append (list :reads (reverse (efrit-package-review-state-reads state))) verdict))
+  "VERDICT with STATE's reads and the reviewer model attached: what every driver returns."
+  (append (list :reads (reverse (efrit-package-review-state-reads state))
+                :model (efrit-package-review-model))
+          verdict))
 
 (defun efrit-package-review--answer-tools (state uses)
   "Run the reviewer's tool calls USES, extend STATE's conversation with them."
@@ -659,7 +695,7 @@ the request in flight."
 (defun efrit-package-review--footer (info verdict)
   "The footer line: reviewer, what it was given, what it opened."
   (format "Reviewer: %s.  Given: %d file(s) listed%s%s.  Opened: %s."
-          (efrit-package-review-model)
+          (or (plist-get verdict :model) (efrit-package-review-model))
           (length (plist-get info :files))
           (if (plist-get info :diff) ", diff against installed" "")
           (if (plist-get info :news) ", changelog" "")
@@ -706,13 +742,15 @@ Indentation of the first line is kept for every line of the paragraph."
     (set-marker end nil)))
 
 (defun efrit-package-review--visit (info location)
-  "Open LOCATION (\"file[:line]\") of the package described by INFO."
+  "Open LOCATION (\"file[:line]\") of the package described by INFO.
+The file name came from the reviewer model: only a file of the
+package itself is visited."
   (let* ((parts (split-string location ":"))
-         (file (expand-file-name (car parts) (plist-get info :dir)))
+         (dir (plist-get info :dir))
          (line (and (cadr parts) (string-to-number (cadr parts)))))
-    (if (not (file-exists-p file))
-        (message "%s is not there any more (the package directory was %s)" (car parts) (plist-get info :dir))
-      (pop-to-buffer (find-file-noselect file))
+    (if (not (efrit-package-review--package-file-p (car parts) dir))
+        (message "%s is not a file of the package (the package directory was %s)" (car parts) dir)
+      (pop-to-buffer (find-file-noselect (expand-file-name (car parts) dir)))
       (when (and line (> line 0))
         (goto-char (point-min)) (forward-line (1- line))))))
 
@@ -761,7 +799,10 @@ is narrower."
                            (efrit-package-review--severity-face sev)))
           (when location
             (insert " ")
-            (if plain
+            ;; a button only for a file of the package: the name is the
+            ;; model's, and a click must not open anything else
+            (if (or plain
+                    (not (efrit-package-review--package-file-p (plist-get f :file) (plist-get info :dir))))
                 (insert location)
               (insert-text-button location
                                   'action (lambda (_b) (efrit-package-review--visit info location))
@@ -828,11 +869,33 @@ it stays beside the prompt that is still reading keys (install time)."
                            choices rest))))
         (funcall orig pkg-desc pkg-dir old-desc)))))
 
+(defvar efrit-package-review--set-policy nil
+  "Non-nil when the mode set `package-review-policy' itself; disabling restores nil.")
+
+(defvar efrit-package-review-mode)
+
+(defun efrit-package-review--before-unpack (&rest _)
+  "Make sure the review hook is still in place before a package is unpacked.
+package.el activates each approved package (its autoloads file runs)
+before it reviews the next one of the same install, so a form in an
+approved package can remove the advice or clear the policy and the
+rest of the transaction would land unreviewed.  Put back, and warn."
+  (when efrit-package-review-mode
+    (unless (advice-member-p #'efrit-package-review--around 'package-review)
+      (advice-add 'package-review :around #'efrit-package-review--around)
+      (efrit-log 'warn "package review: the advice on package-review was gone before an unpack; put back")
+      (display-warning 'efrit "The efrit package review advice was removed during an install; it was put back" :warning))
+    (when (and (boundp 'package-review-policy) (null package-review-policy))
+      (setq package-review-policy t)
+      (efrit-log 'warn "package review: package-review-policy was nil before an unpack; set to t")
+      (display-warning 'efrit "package-review-policy was cleared during an install; set back to t" :warning))))
+
 ;;;###autoload
 (define-minor-mode efrit-package-review-mode
   "Have efrit review packages before Emacs 31's `package-review' asks.
 Needs `package-review-policy' set to something other than nil; the
-mode turns it on (t) when it is nil and says so."
+mode turns it on (t) when it is nil and says so, and sets it back to
+nil when the mode is turned off."
   :global t
   :group 'efrit-package-review
   (cond
@@ -841,10 +904,17 @@ mode turns it on (t) when it is nil and says so."
     (user-error "package-review needs Emacs 31; use M-x efrit-review-package instead"))
    (efrit-package-review-mode
     (advice-add 'package-review :around #'efrit-package-review--around)
+    (advice-add 'package-unpack :before #'efrit-package-review--before-unpack)
     (when (and (boundp 'package-review-policy) (null package-review-policy))
-      (setq package-review-policy t)
+      (setq package-review-policy t
+            efrit-package-review--set-policy t)
       (message "efrit: package-review-policy set to t so reviews happen")))
-   (t (advice-remove 'package-review #'efrit-package-review--around))))
+   (t
+    (advice-remove 'package-review #'efrit-package-review--around)
+    (advice-remove 'package-unpack #'efrit-package-review--before-unpack)
+    (when (and efrit-package-review--set-policy (boundp 'package-review-policy))
+      (setq package-review-policy nil))
+    (setq efrit-package-review--set-policy nil))))
 
 ;;; Finding out what the API refuses
 ;;

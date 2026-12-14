@@ -46,10 +46,17 @@
   :group 'efrit-unattended)
 
 (defvar efrit-unattended--answers nil
-  "Answers given this turn, newest first: plists (:label :answer :why :time).")
+  "Answers given this turn, newest first: plists (:session-id :label :answer :why :time).
+Every session's answers in one list; the turn events clear and
+summarise by their `:session-id'.")
 
 (defvar efrit-unattended--raises (make-hash-table :test 'equal)
-  "Label -> raises given this turn.")
+  "(SESSION-ID . LABEL) -> raises given this turn.
+Keyed by session: another session's turn start must not reset this
+one's count, or a session away is raised for as long as the other
+keeps starting turns.")
+
+(defvar efrit-current-session-id)
 
 (defun efrit-unattended-answer (label default)
   "The unattended answer for the prompt LABEL, or nil to let it open.
@@ -57,9 +64,10 @@ Returns (ANSWER . WHY).  DEFAULT is what a refused prompt returns."
   (cond
    ;; limits: "the max-iterations limit prompt"
    ((string-match "\\`the \\([a-z-]+\\) limit prompt\\'" label)
-    (let ((n (gethash label efrit-unattended--raises 0)))
+    (let* ((key (cons (bound-and-true-p efrit-current-session-id) label))
+           (n (gethash key efrit-unattended--raises 0)))
       (if (< n efrit-unattended-max-raises)
-          (progn (puthash label (1+ n) efrit-unattended--raises)
+          (progn (puthash key (1+ n) efrit-unattended--raises)
                  (cons 'once (format "unattended: raised once (%d of %d)" (1+ n) efrit-unattended-max-raises)))
         (cons nil (format "unattended: not raised again after %d raise(s); the turn stops" n)))))
    ;; sandbox: "<tool>'s sandbox request"
@@ -72,31 +80,48 @@ Returns (ANSWER . WHY).  DEFAULT is what a refused prompt returns."
 
 (defun efrit-unattended--record (event)
   "Keep the unattended answer in EVENT for the end-of-turn summary."
-  (push (list :label (alist-get :label event) :answer (alist-get :answer event)
+  (push (list :session-id (alist-get :session-id event)
+              :label (alist-get :label event) :answer (alist-get :answer event)
               :why (alist-get :why event) :time (current-time))
         efrit-unattended--answers)
-  (efrit-publish 'note `((:text . ,(format "⛨ %s: %s" (alist-get :label event) (alist-get :why event)))
+  (efrit-publish 'note `((:session-id . ,(alist-get :session-id event))
+                         (:text . ,(format "⛨ %s: %s" (alist-get :label event) (alist-get :why event)))
                          (:face . warning) (:kind . unattended))))
 
-(defun efrit-unattended--on-turn-start (_event)
-  (setq efrit-unattended--answers nil)
-  (clrhash efrit-unattended--raises))
+(defun efrit-unattended--session-answers (session-id)
+  "The recorded answers of SESSION-ID, newest first."
+  (cl-remove-if-not (lambda (a) (equal (plist-get a :session-id) session-id))
+                    efrit-unattended--answers))
+
+(defun efrit-unattended--forget-session (session-id)
+  "Drop SESSION-ID's answers and raise counts; the other sessions' stay."
+  (setq efrit-unattended--answers
+        (cl-remove-if (lambda (a) (equal (plist-get a :session-id) session-id))
+                      efrit-unattended--answers))
+  (maphash (lambda (k _) (when (equal (car k) session-id) (remhash k efrit-unattended--raises)))
+           efrit-unattended--raises))
+
+(defun efrit-unattended--on-turn-start (event)
+  (efrit-unattended--forget-session (alist-get :session-id event)))
 
 (defun efrit-unattended--on-turn-complete (event)
-  "One summary note of what was answered unattended this turn."
-  (when efrit-unattended--answers
-    (let ((n (length efrit-unattended--answers)))
+  "One summary note of what was answered unattended this turn, for EVENT's session."
+  (let* ((session-id (alist-get :session-id event))
+         (answers (efrit-unattended--session-answers session-id)))
+    (when answers
       (efrit-publish 'note
-                     `((:session-id . ,(alist-get :session-id event))
+                     `((:session-id . ,session-id)
                        (:text . ,(format "⛨ unattended: %d prompt(s) answered by policy this turn:\n%s"
-                                         n
+                                         (length answers)
                                          (mapconcat (lambda (a)
                                                       (format "    %s  %s — %s"
                                                               (format-time-string "%H:%M:%S" (plist-get a :time))
                                                               (plist-get a :label) (plist-get a :why)))
-                                                    (reverse efrit-unattended--answers) "\n")))
-                       (:face . warning) (:kind . unattended))))
-    (setq efrit-unattended--answers nil)))
+                                                    (reverse answers) "\n")))
+                       (:face . warning) (:kind . unattended)))
+      (efrit-unattended--forget-session session-id))))
+
+(add-hook 'efrit-session-forget-functions #'efrit-unattended--forget-session)
 
 ;; The YOLO approval level answers prompts by policy for one session
 ;; without the global mode (`efrit-prompt--policy' loads this file

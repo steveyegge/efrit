@@ -48,6 +48,10 @@
 ;; Forward declarations for efrit-progress functions
 (declare-function efrit-progress-get-status "efrit-progress")
 
+;; bound by the REPL loop around a turn's tool dispatch; a queue
+;; request must not run under it (see `efrit-remote-queue--process-request')
+(defvar efrit-repl-loop--tool-session)
+
 ;;; Customization
 
 (defgroup efrit-remote-queue nil
@@ -109,13 +113,18 @@ module initialization. When nil (default), manual start is required."
   "Hash table tracking pending timers for debouncing file events.
   Maps file-path -> timer object for deduplication.")
 
-(defvar efrit-remote-queue--stats
-   '((requests-processed . 0)
-     (requests-succeeded . 0)
-     (requests-failed . 0)
-     (total-processing-time . 0.0)
-     (started-at . nil))
-   "Statistics for queue operations.")
+(defun efrit-remote-queue--fresh-stats ()
+  "A new statistics alist.
+Built with `list': the counters are changed in place, and a quoted
+literal is one constant shared by every load of the file."
+  (list (cons 'requests-processed 0)
+        (cons 'requests-succeeded 0)
+        (cons 'requests-failed 0)
+        (cons 'total-processing-time 0.0)
+        (cons 'started-at nil)))
+
+(defvar efrit-remote-queue--stats (efrit-remote-queue--fresh-stats)
+  "Statistics for queue operations.")
 
 ;;; Protocol constants
 
@@ -142,12 +151,13 @@ same circuit breaker, consent and sandbox checks as the model does.")
       (efrit-config-queue-dir)))
 
 (defun efrit-remote-queue--ensure-directories ()
-  "Ensure all required queue directories exist."
+  "Ensure all required queue directories exist, private to this user (0700).
+Requests and responses carry tool results and file contents."
   (let ((queue-dir (efrit-remote-queue--get-base-directory)))
     (dolist (subdir '("requests" "responses" "processing" "archive"))
       (let ((dir (expand-file-name subdir queue-dir)))
         (unless (file-directory-p dir)
-          (make-directory dir t))))))
+          (with-file-modes #o700 (make-directory dir t)))))))
 
 (defun efrit-remote-queue--get-directory (type)
   "Get the full path for a queue directory of TYPE."
@@ -180,19 +190,43 @@ same circuit breaker, consent and sandbox checks as the model does.")
          (message "Error parsing request file %s: %s" file-path (error-message-string err)))
        nil))))
 
+(defconst efrit-remote-queue-id-regexp "\\`[A-Za-z0-9_.-]+\\'"
+  "What a request id may look like: it names the response file.")
+
+(defun efrit-remote-queue--valid-id-p (id)
+  "Non-nil when ID is a string that may name a response file."
+  (and (stringp id) (string-match-p efrit-remote-queue-id-regexp id) t))
+
+(defun efrit-remote-queue--response-id (request)
+  "The id to answer REQUEST under: its own when it is well-formed, else \"unknown\"."
+  (let ((id (and (hash-table-p request) (gethash "id" request))))
+    (if (efrit-remote-queue--valid-id-p id) id "unknown")))
+
 (defun efrit-remote-queue--write-response-file (request-id response-data)
-  "Write RESPONSE-DATA to a response file for REQUEST-ID."
-  (let* ((response-file (expand-file-name 
-                        (format "resp_%s.json" request-id)
-                        (efrit-remote-queue--get-directory "responses")))
+  "Write RESPONSE-DATA to a response file for REQUEST-ID; return the file's path.
+Nil when nothing was written: the id is checked again here, and the
+path must stay inside the responses directory, so a request cannot
+name a file elsewhere (`expand-file-name' folds `..' away)."
+  (let* ((responses (efrit-remote-queue--get-directory "responses"))
+         (response-file (expand-file-name (format "resp_%s.json" request-id) responses))
          (json-encoding-pretty-print t))
-    (condition-case err
-        (with-temp-file response-file
-          (insert (json-encode response-data)))
-      (error
-       (when efrit-remote-queue-debug
-         (message "Error writing response file %s: %s" response-file (error-message-string err)))
-       nil))))
+    (cond
+     ((not (and (efrit-remote-queue--valid-id-p request-id)
+                (file-in-directory-p response-file responses)))
+      (when efrit-remote-queue-debug
+        (message "Refusing to write a response for id %S outside %s" request-id responses))
+      nil)
+     (t
+      (condition-case err
+          (progn
+            (with-file-modes #o600
+              (with-temp-file response-file
+                (insert (json-encode response-data))))
+            response-file)
+        (error
+         (when efrit-remote-queue-debug
+           (message "Error writing response file %s: %s" response-file (error-message-string err)))
+         nil))))))
 
 (defun efrit-remote-queue--move-to-processing (file-path)
   "Move request file from requests to processing directory."
@@ -278,6 +312,9 @@ Returns STATUS if valid, signals an error otherwise."
    ((not (gethash "id" request))
     (cons nil "Request missing required 'id' field"))
 
+   ((not (efrit-remote-queue--valid-id-p (gethash "id" request)))
+    (cons nil "Request 'id' must be letters, digits, '_', '.' or '-' (it names the response file)"))
+
    ((not (gethash "version" request))
     (cons nil "Request missing required 'version' field"))
 
@@ -329,19 +366,25 @@ Includes schema version for protocol compatibility."
     
     (condition-case err
         (let ((result
-               (with-timeout (timeout (error "Request timed out"))
-                 (cond
-                  ((string= request-type "command")
-                   (efrit-remote-queue--execute-command content))
+               ;; The timer that runs this may fire inside another
+               ;; session's tool wait, where the REPL loop has its
+               ;; session bound: the request would then be checked
+               ;; against that session's grants and approval level.
+               ;; A queue request has no session of its own.
+               (let ((efrit-repl-loop--tool-session nil))
+                 (with-timeout (timeout (error "Request timed out"))
+                   (cond
+                    ((string= request-type "command")
+                     (efrit-remote-queue--execute-command content))
 
 
-                  ((string= request-type "tool")
-                   (efrit-remote-queue--execute-tool content))
+                    ((string= request-type "tool")
+                     (efrit-remote-queue--execute-tool content))
 
-                  ((string= request-type "status")
-                   (efrit-remote-queue--execute-status content))
+                    ((string= request-type "status")
+                     (efrit-remote-queue--execute-status content))
 
-                  (t (error "Unknown request type: %s" request-type))))))
+                    (t (error "Unknown request type: %s" request-type)))))))
           
           (let ((execution-time (- (float-time) start-time))
                 (context (when return-context (efrit-tools-get-context))))
@@ -567,8 +610,8 @@ Removes the timer from tracking when processing begins."
                        processing-path efrit-remote-queue-cleanup-delay))))
               
               ;; Invalid request - write error response
-              (let* ((request-id (or (gethash "id" request) "unknown"))
-                     (error-response (efrit-remote-queue--create-response 
+              (let* ((request-id (efrit-remote-queue--response-id request))
+                     (error-response (efrit-remote-queue--create-response
                                      request-id "error" nil (cdr validation))))
                 (efrit-remote-queue--write-response-file request-id error-response)
                 (efrit-remote-queue--cleanup-processed-file file-path 1))))
@@ -654,33 +697,31 @@ Removes the timer from tracking when processing begins."
 ;;;###autoload
 (defun efrit-remote-queue-process (request-file)
   "Process a single REQUEST-FILE and return the response file path.
-This is the main entry point for external AI systems to communicate with Efrit."
+This is the main entry point for external AI systems to communicate with Efrit.
+The response goes to `responses/resp_ID.json' under the queue
+directory, as the watcher's do; the path returned is the file that
+was written, or nil when none could be."
   (when (not (file-exists-p request-file))
     (error "Request file does not exist: %s" request-file))
-  
-  (let* ((request (efrit-remote-queue--parse-request-file request-file))
-         (response-file (concat (file-name-sans-extension request-file) "_response.json")))
-    
+
+  (let ((request (efrit-remote-queue--parse-request-file request-file)))
     (if request
         (let ((validation (efrit-remote-queue--validate-request request)))
           (if (car validation)
               ;; Valid request - process it
               (let ((response (efrit-remote-queue--process-request request request-file)))
                 (when response
-                  (efrit-remote-queue--write-response-file 
-                   (gethash "id" request) response)
-                  response-file))
+                  (efrit-remote-queue--write-response-file
+                   (gethash "id" request) response)))
             ;; Invalid request
-            (let* ((request-id (or (gethash "id" request) "unknown"))
-                   (error-response (efrit-remote-queue--create-response 
+            (let* ((request-id (efrit-remote-queue--response-id request))
+                   (error-response (efrit-remote-queue--create-response
                                    request-id "error" nil (cdr validation))))
-              (efrit-remote-queue--write-response-file request-id error-response)
-              response-file)))
+              (efrit-remote-queue--write-response-file request-id error-response))))
       ;; Failed to parse
-      (let ((error-response (efrit-remote-queue--create-response 
+      (let ((error-response (efrit-remote-queue--create-response
                             "unknown" "error" nil "Failed to parse request file")))
-        (efrit-remote-queue--write-response-file "unknown" error-response)
-        response-file))))
+        (efrit-remote-queue--write-response-file "unknown" error-response)))))
 
 ;;;###autoload
 (defun efrit-remote-queue-reset ()
@@ -688,12 +729,7 @@ This is the main entry point for external AI systems to communicate with Efrit."
   (interactive)
   (when (y-or-n-p "Reset queue statistics and clean up files? ")
     ;; Reset stats
-    (setq efrit-remote-queue--stats
-          '((requests-processed . 0)
-            (requests-succeeded . 0) 
-            (requests-failed . 0)
-            (total-processing-time . 0.0)
-            (started-at . nil)))
+    (setq efrit-remote-queue--stats (efrit-remote-queue--fresh-stats))
     
     ;; Clean up directories
     (dolist (dir-type '("responses" "processing" "archive"))

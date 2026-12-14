@@ -50,19 +50,30 @@
 (defvar efrit-session-start-time nil
   "When the current metrics tracking session started.")
 
-(defvar efrit-session-metrics
-  '((commands-executed . 0)
-    (todos-created . 0)
-    (todos-completed . 0)
-    (api-calls . 0)
-    (errors-encountered . 0)
-    (buffers-created . ())
-    (files-modified . ())
-    (tools-used . ()))
+(defun efrit-session-metrics--fresh ()
+  "A new metrics alist with every counter at zero.
+Built with `list', not quoted: `cl-incf' on `alist-get' sets the cdr
+in place, and a quoted literal is one object shared by every session,
+so the next session started with the last one's counts."
+  (list (cons 'commands-executed 0)
+        (cons 'todos-created 0)
+        (cons 'todos-completed 0)
+        (cons 'api-calls 0)
+        (cons 'errors-encountered 0)
+        (cons 'buffers-created nil)
+        (cons 'files-modified nil)
+        (cons 'tools-used nil)))
+
+(defvar efrit-session-metrics (efrit-session-metrics--fresh)
   "Current session metrics.")
 
 (defvar efrit-session-save-timer nil
   "Timer for periodic session saves.")
+
+(defconst efrit-session-log-max-bytes (* 5 1024 1024)
+  "Size at which `logs/session.log' is started over.
+It records every command in full, one line per tool call, and nothing
+else ever trimmed it.")
 
 ;;; Metrics Session Lifecycle
 
@@ -77,16 +88,11 @@
   "Start a new Efrit metrics tracking session."
   (interactive)
   (setq efrit-session-id (efrit-session-generate-id))
-  (setq efrit-session-start-time (current-time))
-  (setq efrit-session-metrics
-        '((commands-executed . 0)
-          (todos-created . 0)
-          (todos-completed . 0)
-          (api-calls . 0)
-          (errors-encountered . 0)
-          (buffers-created . ())
-          (files-modified . ())
-          (tools-used . ())))
+  ;; a float, not a Lisp time: the summary is written as JSON, and
+  ;; `json-encode' cannot take the (TICKS . HZ) pair `current-time'
+  ;; returns since Emacs 30
+  (setq efrit-session-start-time (float-time))
+  (setq efrit-session-metrics (efrit-session-metrics--fresh))
   (efrit-session-log "Session started" 'info)
   ;; Only show message in interactive sessions, not during compilation
   (unless noninteractive
@@ -96,7 +102,12 @@
   "End the current Efrit metrics tracking session."
   (interactive)
   (when efrit-session-id
-    (efrit-session-save-final)
+    ;; on `kill-emacs-hook': a failed write here must not stop the
+    ;; context persist below
+    (condition-case err
+        (efrit-session-save-final)
+      (error (efrit-log 'warn "Metrics session %s: final save failed: %s"
+                        efrit-session-id (error-message-string err))))
     (efrit-session-log "Session ended" 'info)
     ;; Only show message in interactive sessions, not during compilation
     (unless noninteractive
@@ -203,8 +214,11 @@
            (session-file (expand-file-name (concat efrit-session-id "-legacy.json") sessions-dir))
            (session-data (efrit-session-get-summary)))
       (make-directory sessions-dir t)
-      (with-temp-file session-file
-        (insert (json-encode session-data))))))
+      ;; the summary names files and buffers: owner-only, like the
+      ;; REPL session files
+      (with-file-modes #o600
+        (with-temp-file session-file
+          (insert (json-encode session-data)))))))
 
 (defun efrit-session-save-final ()
   "Save final session state with completion marker."
@@ -215,10 +229,11 @@
                                            (expand-file-name "sessions" efrit-data-directory)))
            (completed-file (expand-file-name (concat efrit-session-id ".json") completed-dir))
            (session-data (append (efrit-session-get-summary)
-                                (list :completed-at (current-time)))))
+                                (list :completed-at (float-time)))))
       (make-directory completed-dir t)
-      (with-temp-file completed-file
-        (insert (json-encode session-data))))))
+      (with-file-modes #o600
+        (with-temp-file completed-file
+          (insert (json-encode session-data)))))))
 
 (defun efrit-session-load (session-id)
   "Load session SESSION-ID from disk."
@@ -265,10 +280,17 @@
                            (upcase (symbol-name level))
                            message)))
     (make-directory logs-dir t)
-    ;; `append-to-file' echoes "Added to FILE" on every line, which is
-    ;; noise in the echo area (tzz 2026-10-04); `write-region' with
-    ;; VISIT `quiet' appends silently
-    (write-region log-entry nil log-file t 'quiet)))
+    ;; the log holds every command in full: owner-only, and started
+    ;; over past `efrit-session-log-max-bytes' (the last lines go to
+    ;; session.log.1) so it does not grow for ever
+    (with-file-modes #o600
+      (when-let* ((size (file-attribute-size (file-attributes log-file))))
+        (when (> size efrit-session-log-max-bytes)
+          (ignore-errors (rename-file log-file (concat log-file ".1") t))))
+      ;; `append-to-file' echoes "Added to FILE" on every line, which is
+      ;; noise in the echo area (tzz 2026-10-04); `write-region' with
+      ;; VISIT `quiet' appends silently
+      (write-region log-entry nil log-file t 'quiet))))
 
 (defun efrit-session-ensure-active ()
   "Ensure there's an active metrics session, creating one if needed."

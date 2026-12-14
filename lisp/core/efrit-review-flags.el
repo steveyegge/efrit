@@ -87,21 +87,36 @@ and search_content would have been two calls).")
 ;;;; Reading
 
 (defun efrit-review-flags--read-all (text)
-  "Every top-level form in TEXT, or nil when it does not read as Lisp."
+  "Every top-level form in TEXT that reads as Lisp.
+A read error (a stray close paren, the usual tail of a fragment that
+ends a defun) skips one character and goes on: the forms before and
+after it are still judged.  Dropping them all let an edit with one
+unbalanced paren carry an `advice-add' past the flags."
   (condition-case nil
       (with-temp-buffer
         (insert text)
         (goto-char (point-min))
-        (let ((forms nil) (read-circle nil))
-          (condition-case nil
-              (while t (push (read (current-buffer)) forms))
-            (end-of-file nil))
+        (let ((forms nil) (read-circle nil) (done nil))
+          (while (not done)
+            (let ((start (point)))
+              (condition-case nil
+                  (push (read (current-buffer)) forms)
+                (end-of-file (setq done t))
+                ;; the reader may or may not have moved past the
+                ;; offending character; move only when it did not
+                (invalid-read-syntax
+                 (cond ((eobp) (setq done t))
+                       ((= (point) start) (forward-char 1)))))))
           (nreverse forms)))
     (error nil)))
 
 (defun efrit-review-flags--lisp-text-p (path)
-  "Non-nil when PATH names an Emacs Lisp file."
-  (and (stringp path) (string-match-p "\\.el\\'" path)))
+  "Non-nil when PATH names an Emacs Lisp file.
+By extension, and by the names Emacs loads without one: `.emacs',
+`init', `early-init'."
+  (and (stringp path)
+       (or (string-match-p "\\.el\\'" path)
+           (member (file-name-nondirectory path) '(".emacs" "init" "early-init" ".emacs.el")))))
 
 ;;;; Walking
 
@@ -129,14 +144,25 @@ OWN-PREFIXES are symbol prefixes that count as the file's own (a
                         (global (memq head '(global-set-key global-unset-key keymap-global-set
                                              keymap-global-unset bind-key bind-key* bind-keys bind-keys*)))
                         (map (and (memq head '(define-key keymap-set)) (car args))))
+                   ;; the command is part of the flag: a rebind of the
+                   ;; same key to another command must not read as the
+                   ;; same effect (`efrit-review-flags--diff')
                    (push (cons 'key (format "%s %s%s" head
                                             (if global "(global)" (format "in %S" map))
-                                            (if (eq head 'bind-keys) "" (format " %s" (efrit-review-flags--name (if global (car args) (cadr args)))))))
+                                            (if (memq head '(bind-keys bind-keys*)) ""
+                                              (let ((key (if global (car args) (cadr args)))
+                                                    (command (if global (cadr args) (caddr args))))
+                                                (format " %s%s" (efrit-review-flags--name key)
+                                                        (if command (format " -> %s" (efrit-review-flags--name command)) ""))))))
                          out)))
                 ((memq head efrit-review-flags--hook-fns)
                  (push (cons 'hook (format "%s %s %s" head (efrit-review-flags--name (cadr f)) (efrit-review-flags--name (caddr f)))) out))
                 ((memq head efrit-review-flags--advice-fns)
-                 (push (cons 'advice (format "%s %s" head (efrit-review-flags--name (cadr f)))) out))
+                 ;; the advice function too, for the same reason as the command
+                 (push (cons 'advice (format "%s %s%s" head (efrit-review-flags--name (cadr f))
+                                             (let ((function (cl-find-if (lambda (a) (not (keywordp a))) (cddr f))))
+                                               (if function (format " %s" (efrit-review-flags--name function)) ""))))
+                       out))
                 ((memq head efrit-review-flags--definers)
                  (let* ((name (cadr f))
                         (lib (and (symbolp name) (efrit-review-flags--symbol-lib name))))
@@ -202,13 +228,17 @@ OWN-PREFIXES are symbol prefixes that count as the file's own (a
                                                (mapconcat #'symbol-name (cl-remove-if-not (lambda (v) (memq v setqs)) vars) ", ")))
                            out))))
                 ((eq head 'use-package)
-                 (let ((name (cadr f)) (plist (cddr f)))
-                   (let ((vc (plist-get plist :vc)))
+                 ;; not a proper plist: a keyword takes any number of
+                 ;; forms, so `plist-get' stepping two at a time
+                 ;; walked past a `:vc' after a two-form `:config'
+                 (let* ((name (cadr f)) (plist (cddr f))
+                        (keyword-value (lambda (keyword) (cadr (memq keyword plist)))))
+                   (let ((vc (funcall keyword-value :vc)))
                      (when vc (push (cons 'vc (format "use-package %S :vc %S" name vc)) out)))
-                   (when (plist-get plist :init)
+                   (when (memq :init plist)
                      (push (cons 'init (format "use-package %S has :init (runs at startup, before the package loads)" name)) out))
-                   (when (plist-get plist :ensure)
-                     (push (cons 'ensure (format "use-package %S :ensure %S (installs a package)" name (plist-get plist :ensure))) out)))))
+                   (when (funcall keyword-value :ensure)
+                     (push (cons 'ensure (format "use-package %S :ensure %S (installs a package)" name (funcall keyword-value :ensure))) out)))))
                ;; recurse into everything but quoted data; the tail
                ;; may be dotted ("C-=" . er/expand-region)
                (unless (memq head '(quote function))
@@ -240,6 +270,34 @@ of note or is not indexed."
   "Effects of every form in TEXT; nil when TEXT is not Lisp."
   (let ((forms (efrit-review-flags--read-all text)))
     (cl-mapcan (lambda (f) (efrit-review-flags--effects f own-prefixes)) forms)))
+
+(declare-function efrit-sandbox-allowed-p "efrit-sandbox" (cap &optional target root))
+(defvar efrit-sandbox-enabled)
+
+(defun efrit-review-flags--unread-reason (path)
+  "Why the review may not read PATH although the model named it, or nil.
+Never a remote path: `file-readable-p' on one opens a TRAMP connection
+from the response handler, which the sandbox was rewritten to avoid.
+Never a path the sandbox would not let the model read: the review
+must not show the reviewer what a denied read_file would not show
+the model.  Nil for a path that does not exist:
+nothing was withheld then.  With the sandbox off, only remote paths
+are withheld."
+  (cond
+   ((not (stringp path)) nil)
+   ((file-remote-p path) "remote")
+   ((and (bound-and-true-p efrit-sandbox-enabled)
+         (file-readable-p (expand-file-name path))
+         (not (and (fboundp 'efrit-sandbox-allowed-p)
+                   (ignore-errors (efrit-sandbox-allowed-p 'read (expand-file-name path))))))
+    "not readable under the sandbox")))
+
+(defun efrit-review-flags--readable-for-review-p (path)
+  "Non-nil when the review may read PATH before the sandbox has decided anything.
+See `efrit-review-flags--unread-reason' for what is withheld."
+  (and (stringp path)
+       (not (efrit-review-flags--unread-reason path))
+       (file-readable-p (expand-file-name path))))
 
 (defun efrit-review-flags--own-prefixes (path)
   "Symbol prefixes a file at PATH may define without it being a shadowing."
@@ -281,11 +339,16 @@ evals by the effects of the form; shell lines by what they start."
             ;; loading a file runs its top level: judged like an eval
             ;; of its contents, with its own prefix as its own
             ("load_project_file"
-             (let ((path (funcall get "path")))
-               (when (and (stringp path) (file-readable-p (expand-file-name path)))
+             (let* ((path (funcall get "path"))
+                    (unread (efrit-review-flags--unread-reason path)))
+               (cond
+                (unread
+                 (list (cons 'unread (format "%s was not read for flags (%s); judge the load by its path"
+                                             path unread))))
+                ((efrit-review-flags--readable-for-review-p path)
                  (efrit-review-flags--text-effects
                   (with-temp-buffer (insert-file-contents (expand-file-name path)) (buffer-string))
-                  (efrit-review-flags--own-prefixes path)))))
+                  (efrit-review-flags--own-prefixes path))))))
             (_ nil))))
     (let ((lines (mapcar (lambda (e) (format "[FLAG %s: %s]" (car e) (cdr e))) (delete-dups effects))))
       (if (> (length lines) efrit-review-flags-max)
@@ -328,14 +391,17 @@ until something else is loaded."
         callers))))
 
 (defun efrit-review-flags--file-text (path)
-  "The text an edit to PATH starts from: the visiting buffer's, else the file's."
-  (let ((full (expand-file-name path)))
-    (cond
-     ((find-buffer-visiting full)
-      (with-current-buffer (find-buffer-visiting full)
-        (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))))
-     ((file-readable-p full)
-      (with-temp-buffer (insert-file-contents full) (buffer-string))))))
+  "The text an edit to PATH starts from: the visiting buffer's, else the file's.
+Nil for a remote path or one the sandbox would not let the model read
+\(`efrit-review-flags--readable-for-review-p'); the AFTER THE EDIT
+block is then left out and `efrit-review-after-edit' says so."
+  (when (efrit-review-flags--readable-for-review-p path)
+    (let ((full (expand-file-name path)))
+      (cond
+       ((find-buffer-visiting full)
+        (with-current-buffer (find-buffer-visiting full)
+          (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))))
+       (t (with-temp-buffer (insert-file-contents full) (buffer-string)))))))
 
 (defun efrit-review-flags--after-edit-file (input)
   "The text and change position an edit_file INPUT leaves: (TEXT . POSITION), or nil.
@@ -409,6 +475,11 @@ that call the one it defines.  Nil for other tools, non-Lisp targets,
 and edits edit_file would refuse (old text missing or found twice)."
   (let ((name (nth 1 use)) (input (nth 2 use)))
     (when (hash-table-p input)
+      (if-let* ((path (and (equal name "edit_file") (gethash "path" input)))
+                (unread (and (efrit-review-flags--lisp-text-p path)
+                             (efrit-review-flags--unread-reason path))))
+          (list (format "[FLAG unread: %s was not read for the AFTER THE EDIT view (%s); judge the fragment as given]"
+                        path unread))
       (when-let* ((after (pcase name
                            ("edit_file" (efrit-review-flags--after-edit-file input))
                            ("edit_buffer" (efrit-review-flags--after-edit-buffer input))))
@@ -426,7 +497,7 @@ and edits edit_file would refuse (old text missing or found twice)."
                       (when callers
                         (format "[CALLED BY: %s%s]"
                                 (mapconcat (lambda (c) (symbol-name (cdr c))) (seq-take callers 8) ", ")
-                                (if (> (length callers) 8) (format " … +%d" (- (length callers) 8)) ""))))))))))
+                                (if (> (length callers) 8) (format " … +%d" (- (length callers) 8)) "")))))))))))
 
 (provide 'efrit-review-flags)
 

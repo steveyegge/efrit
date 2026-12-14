@@ -64,14 +64,20 @@ raster cache never hits: the elapsed time is coarse (every
         (should-not (string-match-p "fill=\"\\(?:[A-Za-mo-z]\\|n[^o]\\)" xml)))
       ;; the spinner arc is drawn while a request is in flight
       (should (string-match-p "<path" xml))
-      ;; Every run has an absolute x.  The arc marker's x is the arc's
-      ;; left edge; the status word must start at or beyond x + font-size,
-      ;; so the two never overlap whatever the renderer's font metrics.
-      (let* ((row (seq-find (lambda (n) (seq-some (lambda (c) (and (consp c) (dom-attr c 'efrit-spinner)))
+      ;; The spinner slot is read and removed when the arc is placed:
+      ;; attributes are printed unescaped, and the slot carried the
+      ;; status word (with a failed turn's error text)
+      (should-not (string-match-p "efrit-spinner" xml))
+      ;; Every run has an absolute x.  The arc marker (the empty run
+      ;; before the status word) sits at the arc's left edge; the
+      ;; status word must start at or beyond x + font-size, so the two
+      ;; never overlap whatever the renderer's font metrics.
+      (let* ((row (seq-find (lambda (n) (seq-some (lambda (c) (and (consp c) (equal (car (dom-children c)) "Working")))
                                                    (dom-children n)))
                             (dom-by-tag svg 'text)))
              (fs (string-to-number (format "%s" (dom-attr row 'font-size))))
-             (marker (seq-find (lambda (c) (and (consp c) (dom-attr c 'efrit-spinner))) (dom-children row)))
+             (marker (seq-find (lambda (c) (and (consp c) (equal (dom-children c) '(""))))
+                               (dom-children row)))
              (label (seq-find (lambda (c) (and (consp c) (equal (car (dom-children c)) "Working")))
                               (dom-children row)))
              (arc (car (dom-by-tag svg 'g))))

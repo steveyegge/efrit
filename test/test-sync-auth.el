@@ -17,8 +17,10 @@ wrong key or a tampered signature all fail, and no ssh-keygen runs."
           (efrit-sync-auth--devices-loaded nil)
           (efrit-sync-auth--pairings nil)
           (test-sa--key "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB device")
+          ;; the record keeps the key's type and blob, not the comment:
+          ;; the verifier sees the two tokens, so the signer tags with them
           (efrit-sync-auth-sign-function
-           (lambda (message) (concat "SIG:" test-sa--key ":" (secure-hash 'sha256 message))))
+           (lambda (message) (concat "SIG:" (efrit-sync-auth-key-tokens test-sa--key) ":" (secure-hash 'sha256 message))))
           (efrit-sync-auth-verify-function
            (lambda (message signature _identity key)
              (equal signature (concat "SIG:" key ":" (secure-hash 'sha256 message))))))

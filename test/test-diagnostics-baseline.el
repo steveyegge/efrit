@@ -2,6 +2,9 @@
 ;;; Code:
 (require 'ert)
 (require 'efrit-diagnostics-baseline)
+(require 'efrit-sandbox)
+
+(defvar efrit-project-root)
 
 (defmacro test-dbl--with-fake-diags (var &rest body)
   "BODY with flymake diagnostics of every buffer read from VAR (a list of messages)."
@@ -20,7 +23,10 @@ new against it, not what was already wrong; a new turn starts over."
          (diags '("old warning"))
          (input (make-hash-table :test 'equal))
          (efrit-diagnostics-baseline-wait 0)
-         (efrit-diagnostics-baseline--per-turn (make-hash-table :test 'equal)))
+         ;; the file is in the project: reads are allowed without a prompt
+         (efrit-project-root (file-name-directory file))
+         (efrit-diagnostics-baseline--per-turn (make-hash-table :test 'equal))
+         (efrit-diagnostics-baseline--visited nil))
     (puthash "path" file input)
     (unwind-protect
         (test-dbl--with-fake-diags diags
@@ -56,7 +62,9 @@ drive: a fixed 0.6 s missed the `nme' typo)."
          (input (make-hash-table :test 'equal))
          (polls-left 4) (diags nil)
          (efrit-diagnostics-baseline-wait 3.0)
-         (efrit-diagnostics-baseline--per-turn (make-hash-table :test 'equal)))
+         (efrit-project-root (file-name-directory file))
+         (efrit-diagnostics-baseline--per-turn (make-hash-table :test 'equal))
+         (efrit-diagnostics-baseline--visited nil))
     (puthash "path" file input)
     (unwind-protect
         (test-dbl--with-fake-diags diags
@@ -84,6 +92,8 @@ gets a note naming the lines; tab, newline and form feed are fine;
 the option turns it off (0.33.0)."
   (let* ((file (make-temp-file "efrit-odd-" nil ".txt" "clean\n\tindented\n\fpage\n"))
          (input (make-hash-table :test 'equal))
+         (efrit-project-root (file-name-directory file))
+         (efrit-diagnostics-baseline--visited nil)
          (efrit-diagnostics-baseline-enabled nil))
     (puthash "path" file input)
     (unwind-protect

@@ -45,9 +45,14 @@ beside it regardless of the user's configuration (tzz, 2026-10-19:
 (defun efrit-tool-edit-file--backup (path)
   "Back PATH up the way the user's Emacs would, when they ask for it.
 Does nothing when `make-backup-files' is nil: the user turned backups
-off, and efrit does not have its own opinion."
+off, and efrit does not have its own opinion.  Always by copying:
+`backup-buffer' otherwise renames the file to its backup name and
+counts on the save that follows to write it back, and nothing here
+saves a buffer that is not visiting (the edit then failed with
+file-missing) or one left unsaved by `efrit-file-save-after-edit'."
   (when make-backup-files
-    (let ((buf (find-buffer-visiting path)))
+    (let ((buf (find-buffer-visiting path))
+          (backup-by-copying t))
       (if buf
           (with-current-buffer buf (backup-buffer))
         ;; no live buffer: a throwaway one, so backup-directory-alist
@@ -136,7 +141,9 @@ Returns a standard tool response with diff showing changes."
                (match-count (with-temp-buffer
                               (insert original-content)
                               (goto-char (point-min))
-                              (let ((count 0))
+                              ;; exact case: the replacement counts
+                              ;; the same way (efrit-file-io)
+                              (let ((count 0) (case-fold-search nil))
                                 (while (search-forward old-str nil t)
                                   (cl-incf count))
                                 count))))
@@ -171,8 +178,17 @@ Returns a standard tool response with diff showing changes."
                  (diff-output (efrit-tool-unified-diff
                                original-content new-content path)))
 
-            ;; Register with undo system
-            (efrit-undo-edit--register-edit path original-content)
+            ;; Register with undo system; a sensitive file leaves no
+            ;; copy of its content there
+            (efrit-undo-edit--register-edit path original-content
+                                            :new-content new-content
+                                            :sensitive (plist-get path-info :is-sensitive))
+            (when (plist-get path-info :is-sensitive)
+              (push "undo_edit cannot restore a sensitive file: its original content is not kept" warnings))
+            (when (plist-get result :coding-changed)
+              (push (format "%s was written as UTF-8: its own encoding cannot hold a character of new_str (line ends kept)"
+                            path-relative)
+                    warnings))
         ;; Balance check for Lisp targets: tell the model now, not at load
         (when (string-match-p "\\.el\\'" path)
           (when-let* ((problem (efrit-lisp-syntax-problem new-content)))

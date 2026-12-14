@@ -33,6 +33,8 @@
 (require 'efrit-events)
 (require 'efrit-log)
 (require 'efrit-repl-session)
+;; `efrit-transcript-directory' (the option) is defined there, once
+(require 'efrit-session-transcript)
 
 (defgroup efrit-transcript nil
   "Readable per-session transcripts."
@@ -41,11 +43,6 @@
 (defcustom efrit-transcript-enabled t
   "Non-nil writes a Markdown transcript of every REPL session."
   :type 'boolean
-  :group 'efrit-transcript)
-
-(defcustom efrit-transcript-directory nil
-  "Where transcripts go; nil means `efrit-data-directory'/transcripts."
-  :type '(choice (const :tag "efrit-data-directory/transcripts" nil) directory)
   :group 'efrit-transcript)
 
 (defcustom efrit-transcript-file-function #'efrit-transcript-default-file
@@ -63,13 +60,6 @@
 
 (defvar efrit-transcript--started (make-hash-table :test 'equal)
   "Session ids whose file has its header.")
-
-(defun efrit-transcript-directory ()
-  "The transcript directory, created."
-  (let ((dir (or efrit-transcript-directory
-                 (expand-file-name "transcripts" efrit-data-directory))))
-    (make-directory dir t)
-    dir))
 
 (defun efrit-transcript-default-file (session)
   "SESSION's transcript: <created date>-<id>.md in `efrit-transcript-directory'."
@@ -94,14 +84,15 @@
   (when-let* ((file (efrit-transcript-file session)))
     (condition-case err
         (let ((id (efrit-repl-session-id session)))
-          (unless (or (gethash id efrit-transcript--started) (file-exists-p file))
-            (write-region
-             (format "# efrit session %s\n\nStarted %s in `%s`.\n\n" id
-                     (format-time-string "%Y-%m-%d %H:%M" (efrit-repl-session-created-at session))
-                     (or (efrit-repl-session-project-root session) default-directory))
-             nil file nil 'quiet))
-          (puthash id t efrit-transcript--started)
-          (write-region text nil file t 'quiet))
+          (with-file-modes #o600
+            (unless (or (gethash id efrit-transcript--started) (file-exists-p file))
+              (write-region
+               (format "# efrit session %s\n\nStarted %s in `%s`.\n\n" id
+                       (format-time-string "%Y-%m-%d %H:%M" (efrit-repl-session-created-at session))
+                       (or (efrit-repl-session-project-root session) default-directory))
+               nil file nil 'quiet))
+            (puthash id t efrit-transcript--started)
+            (write-region text nil file t 'quiet)))
       (error (efrit-log 'warn "transcript: cannot write %s: %s" file (error-message-string err))))))
 
 (defun efrit-transcript--fence (text)
@@ -262,8 +253,10 @@ written so far."
       (pop-to-buffer buf))))
 
 ;;;###autoload
-(defun efrit-transcript-list ()
-  "Visit the transcript directory in Dired, newest first."
+(defun efrit-transcript-dired ()
+  "Visit the transcript directory in Dired, newest first.
+\(`efrit-transcript-list', in efrit-session-transcript, returns the
+JSON session transcripts as data for the session browser.)"
   (interactive)
   (dired (efrit-transcript-directory) "-lt"))
 

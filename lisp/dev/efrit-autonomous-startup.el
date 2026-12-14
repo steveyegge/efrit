@@ -22,7 +22,7 @@
 
 ;; Variable declarations
 (defvar efrit-remote-queue-directory nil)
-(defvar efrit-remote-queue-timer nil)
+(defvar efrit-remote-queue--active)
 (defvar efrit-autonomous-mode nil)
 (defvar efrit-debug-mode nil)
 
@@ -142,13 +142,13 @@
   (with-current-buffer (get-buffer-create "*Efrit Autonomous Status*")
     (erase-buffer)
     (insert "=== Efrit Autonomous AI Development Environment ===\n\n")
-    (insert (format "Status: %s\n" (if efrit-remote-queue-timer "RUNNING" "STOPPED")))
+    (insert (format "Status: %s\n" (if (bound-and-true-p efrit-remote-queue--active) "RUNNING" "STOPPED")))
     (insert (format "Queue Directory: %s\n" efrit-autonomous-queue-dir))
     (insert (format "Work Directory: %s\n" efrit-autonomous-work-dir))
     (insert (format "Efrit Source: %s\n" efrit-source-dir))
     (insert (format "Uptime: %s\n" (current-time-string)))
     (insert "\n=== Queue Status ===\n")
-    (insert (format "Queue running: %s\n" (if efrit-remote-queue-timer "Yes" "No")))
+    (insert (format "Queue running: %s\n" (if (bound-and-true-p efrit-remote-queue--active) "Yes" "No")))
     (insert (format "Requests pending: %s\n" 
                      (length (directory-files (expand-file-name "requests" efrit-autonomous-queue-dir) nil "^req_.*\\.json$"))))
     (insert (format "Responses available: %s\n"
@@ -159,7 +159,8 @@
   "Gracefully shutdown autonomous AI development environment."
   (interactive)
   (message "Efrit Autonomous: Shutting down...")
-  (when (bound-and-true-p efrit-remote-queue-timer)
+  (when (and (bound-and-true-p efrit-remote-queue--active)
+             (fboundp 'efrit-remote-queue-stop))
     (efrit-remote-queue-stop))
   (message "Efrit Autonomous: Shutdown complete"))
 

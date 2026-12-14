@@ -199,8 +199,11 @@ reviewer claims more than the computed ceiling allows, the prompt is called."
               (should (efrit-sandbox-check 'read file "read_file"))
               (should (= 0 asked))
               (should (cl-some (lambda (n) (string-match-p "allowed by the reviewer (0.97" n)) notes))
-              ;; the session grant now covers the sibling without a vouch
-              (should (efrit-sandbox-allowed-p 'read (expand-file-name "src/b.el" repo) root)))
+              ;; the grant is on the file the reviewer judged, not on the
+              ;; repository a user's prompt would have widened it to:
+              ;; the sibling still needs a vouch or a prompt
+              (should (efrit-sandbox-allowed-p 'read file root))
+              (should-not (efrit-sandbox-allowed-p 'read (expand-file-name "src/b.el" repo) root)))
           (efrit-unsubscribe 'note sub)))
       ;; below the threshold: the user is asked
       (clrhash efrit-sandbox--session-grants)
@@ -221,10 +224,18 @@ reviewer claims more than the computed ceiling allows, the prompt is called."
       (should (= 1 (plist-get (efrit-grant-history-lookup 'read file) :denied)))
       (efrit-grant-history-forget)
       (dotimes (_ 3) (efrit-grant-history-record 'read file 'session))
-      ;; project scope from the reviewer becomes session: nothing is saved
+      ;; project scope from the reviewer, or no scope at all, is once:
+      ;; a vouch that does not say how far it goes is good for this
+      ;; request alone; only an explicit session is session
       (let ((use (test-rc--use "read_file" "path" file)))
         (clrhash efrit-sandbox--session-grants)
         (efrit-review-confidence-remember-grant use 0.98 'project)
+        (should (eq 'once (plist-get (car (efrit-sandbox--turn-get :reviewer-grants)) :scope)))
+        (efrit-sandbox--turn-set :reviewer-grants nil)
+        (efrit-review-confidence-remember-grant use 0.98 nil)
+        (should (eq 'once (plist-get (car (efrit-sandbox--turn-get :reviewer-grants)) :scope)))
+        (efrit-sandbox--turn-set :reviewer-grants nil)
+        (efrit-review-confidence-remember-grant use 0.98 'session)
         (should (eq 'session (plist-get (car (efrit-sandbox--turn-get :reviewer-grants)) :scope)))))))
 
 (ert-deftest test-rc-shell-facts-know-granted-named-and-new-commands ()

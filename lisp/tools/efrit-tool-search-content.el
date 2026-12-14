@@ -110,11 +110,10 @@ If IS-REGEX is nil, escape regex special characters."
       (push (format "--glob=%s" file-pattern) args))
     (unless is-regex
       (push "--fixed-strings" args))
-    ;; Add pattern and path
-    (setq args (nreverse args))
-    (push pattern args)
-    (push path args)
-    (nreverse args)))
+    ;; The pattern goes after -e and the path after --, so neither is
+    ;; ever read as an option: a model pattern of "--pre=sh" would
+    ;; otherwise make rg run sh on every file it searched
+    (nconc (nreverse args) (list "-e" pattern "--" path))))
 
 (defun efrit-tool-search--truncate-line (line max-length)
   "Truncate LINE if longer than MAX-LENGTH.
@@ -270,6 +269,11 @@ a :warnings list telling Claude to narrow the scope."
                 warnings)
           (throw 'done nil))
         (when (and (file-regular-p file)
+                   ;; a symlink to a file outside the search root is
+                   ;; outside the grant the root's check gave (ripgrep
+                   ;; skips symlinks; the two must agree on the boundary)
+                   (or (not (file-symlink-p file))
+                       (efrit-tool--path-in-directory-p (file-truename file) path))
                    (not (efrit-tool-binary-file-p file)))
           (setq files-searched (1+ files-searched))
           (with-temp-buffer
@@ -334,20 +338,24 @@ ARGS is an alist with:
 Returns a standard tool response with search results."
   (efrit-tool-execute search_content args
     (let* ((pattern (alist-get 'pattern args))
-           (is-regex (alist-get 'is_regex args))
+           (is-regex (efrit-json-bool (alist-get 'is_regex args)))
            (path-input (alist-get 'path args))
            (file-pattern (alist-get 'file_pattern args))
            (context-lines (or (alist-get 'context_lines args)
                               efrit-tool-search-context-lines))
            (max-results (or (alist-get 'max_results args)
                             efrit-tool-search-max-results))
-           (case-sensitive (alist-get 'case_sensitive args))
+           (case-sensitive (efrit-json-bool (alist-get 'case_sensitive args)))
            (offset (or (alist-get 'offset args) 0))
            (warnings '()))
 
       ;; Validate pattern
       (unless (and pattern (not (string-empty-p pattern)))
         (signal 'user-error (list "Search pattern is required")))
+      ;; A glob never starts with "-"; one that does is an attempt at
+      ;; an rg option (it is one argument today, but say so)
+      (when (and (stringp file-pattern) (string-prefix-p "-" file-pattern))
+        (signal 'user-error (list "file_pattern must be a glob, not an option" file-pattern)))
 
       ;; Resolve path
       (let* ((path-info (efrit-resolve-path path-input 'read "search_content"))

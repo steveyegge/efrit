@@ -48,16 +48,37 @@
     (should (equal "q" (efrit-prompt-apply-suffixes "q")))))
 
 (ert-deftest test-question-turn-refuses-write-shell-eval-without-a-prompt ()
+  "The send arms the mark; the turn start moves it into the session's
+turn state; writes, shell and eval are refused for that session's turn
+without a prompt; the turn end drops it."
   (let ((efrit-sandbox--question-turn nil) (asked nil)
+        (efrit-sandbox--turn-state (make-hash-table :test 'equal))
         (efrit-sandbox-request-function (lambda (_) (setq asked t) 'session))
         (efrit-sandbox-enabled t))
     (efrit-brief-question-turn t)
+    (efrit-sandbox-begin-turn "what does this do?")
+    (should-not efrit-sandbox--question-turn)
     (should (efrit-sandbox-question-turn-p 'write))
     (should-not (efrit-sandbox-question-turn-p 'read))
     (should-error (efrit-sandbox-check 'shell "ls" "shell_exec") :type 'efrit-sandbox-denied)
     (should-not asked)
     (efrit-sandbox-end-turn)
     (should-not (efrit-sandbox-question-turn-p 'write))))
+
+(ert-deftest test-question-turn-mark-is-per-session ()
+  "Session A's question turn does not make session B's writes a
+question, and B's turn end does not clear A's mark."
+  (let ((efrit-sandbox--question-turn nil)
+        (efrit-sandbox--turn-state (make-hash-table :test 'equal)))
+    (efrit-brief-question-turn t)
+    (efrit-with-session "brief-a" (efrit-sandbox-begin-turn "why?"))
+    (efrit-with-session "brief-b" (efrit-sandbox-begin-turn "edit it"))
+    (should (efrit-with-session "brief-a" (efrit-sandbox-question-turn-p 'write)))
+    (should-not (efrit-with-session "brief-b" (efrit-sandbox-question-turn-p 'write)))
+    (efrit-with-session "brief-b" (efrit-sandbox-end-turn))
+    (should (efrit-with-session "brief-a" (efrit-sandbox-question-turn-p 'write)))
+    (efrit-with-session "brief-a" (efrit-sandbox-end-turn))
+    (should-not (efrit-with-session "brief-a" (efrit-sandbox-question-turn-p 'write)))))
 
 (provide 'test-brief)
 ;;; test-brief.el ends here

@@ -74,16 +74,27 @@
          (not (string-prefix-p " " (buffer-name)))
          (<= (buffer-size) efrit-edit-history-max-buffer-size))))
 
+(defun efrit-edit-history--whole-text ()
+  "The buffer's text, narrowing or not: a snapshot of a narrowed buffer
+would diff against the whole file after a `widen'."
+  (save-restriction
+    (widen)
+    (buffer-substring-no-properties (point-min) (point-max))))
+
 (defun efrit-edit-history--take-snapshot ()
-  (setq efrit-edit-history--snapshot (buffer-substring-no-properties (point-min) (point-max))
+  (setq efrit-edit-history--snapshot (efrit-edit-history--whole-text)
         efrit-edit-history--tick (buffer-chars-modified-tick)))
 
 (defun efrit-edit-history--strip-headers (diff)
-  "DIFF without the ---/+++ file lines."
-  (mapconcat #'identity
-             (cl-remove-if (lambda (l) (or (string-prefix-p "--- " l) (string-prefix-p "+++ " l)))
-                           (split-string diff "\n"))
-             "\n"))
+  "DIFF without the ---/+++ file lines.
+Only the two lines before the first hunk: inside a hunk `--- ' is a
+removed line that began with `-- ' (an SQL or Lua comment)."
+  (let ((lines (split-string diff "\n")) (out nil))
+    (while (and lines (not (string-prefix-p "@@" (car lines))))
+      (let ((line (pop lines)))
+        (unless (or (string-prefix-p "--- " line) (string-prefix-p "+++ " line))
+          (push line out))))
+    (mapconcat #'identity (nconc (nreverse out) lines) "\n")))
 
 (defun efrit-edit-history-record (&optional buffer)
   "Diff BUFFER against its snapshot now and record a burst if it changed.
@@ -91,7 +102,7 @@ Returns the new entry, or nil when nothing changed."
   (with-current-buffer (or buffer (current-buffer))
     (when (and efrit-edit-history--snapshot
                (/= efrit-edit-history--tick (buffer-chars-modified-tick)))
-      (let* ((now (buffer-substring-no-properties (point-min) (point-max)))
+      (let* ((now (efrit-edit-history--whole-text))
              (diff (efrit-edit-history--strip-headers
                     (efrit-vcs-diff-strings efrit-edit-history--snapshot now
                                             (buffer-name) (buffer-name)))))

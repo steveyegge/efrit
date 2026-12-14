@@ -98,10 +98,13 @@ re-read when nothing changed."
     (should (equal '("only_global" "shout") (sort (efrit-tool-defs-load root) #'string<)))
     (should (equal "project shout" (efrit-registered-tool-description (efrit-registered-tool-get "shout"))))
     (should (eq 'project (nth 2 (efrit-tool-defs-active "shout"))))
-    ;; the schema and the permission class see them through the registry
+    ;; the schema and the permission class see them through the registry;
+    ;; a project definition's read class is raised to exec (the file
+    ;; came with the checkout), a global one keeps its class
     (should (cl-find "shout" (append (efrit-do--get-current-tools-schema) nil)
                      :key (lambda (e) (alist-get "name" e nil nil #'equal)) :test #'equal))
-    (should (eq 'read (efrit-permission-tool-class "shout")))
+    (should (eq 'exec (efrit-permission-tool-class "shout")))
+    (should (eq 'read (efrit-permission-tool-class "only_global")))
     ;; the body runs with `input' bound, through eval_sexp's path
     (let ((efrit-tools-sexp-evaluation-enabled t))
       (should (equal "\"HEY!\"" (efrit-tool-registry-dispatch "shout" (let ((h (make-hash-table :test 'equal))) (puthash "text" "hey" h) h))))
@@ -131,8 +134,9 @@ it; list_tools shows scope, class and origin."
                input)
       (puthash "scope" "project" input)
       (puthash "pattern" "eval_sexp(*) → eval_sexp(string-to-number)" input)
+      ;; a project definition runs as exec whatever it declares
       (let ((r (efrit-tool-defs-handle-define input)))
-        (should (string-match-p "Defined double (project, read class)" r)))
+        (should (string-match-p "Defined double (project, exec class)" r)))
       (should (file-exists-p (efrit-tool-defs-project-file root)))
       (should (efrit-registered-tool-get "double"))
       (let ((efrit-tools-sexp-evaluation-enabled t))
@@ -144,7 +148,7 @@ it; list_tools shows scope, class and origin."
         (should (equal "td-test" (gethash "session" origin)))
         (should (string-match-p "eval_sexp" (gethash "pattern" origin))))
       (let ((listing (efrit-tool-defs-handle-list nil)))
-        (should (string-match-p "- double \\[project, read\\]: Twice n\\. (defined .* from eval_sexp" listing)))
+        (should (string-match-p "- double \\[project, exec\\]: Twice n\\. (defined .* from eval_sexp" listing)))
       ;; redefining replaces
       (puthash "definition" (let ((d (test-td--def "name" "double" "description" "Twice n, v2." "class" "read"
                                                    :kind "elisp" :source "2"))) d) input)
@@ -263,7 +267,7 @@ refusal defines nothing."
                      (replace-regexp-in-string "(\\* 2 " "(* 3 "
                                                (replace-regexp-in-string "Twice\\." "Thrice." (efrit-sandbox-request-detail req))))
                'session)))
-        (should (string-match-p "Defined twice (project, read class)" (efrit-tool-defs-handle-define input)))
+        (should (string-match-p "Defined twice (project, exec class)" (efrit-tool-defs-handle-define input)))
         (should (= 1 (length seen)))
         (should (equal "Thrice." (efrit-registered-tool-description (efrit-registered-tool-get "twice"))))
         ;; the body runs as eval_sexp runs: under the project's elisp

@@ -40,6 +40,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'json)
 (require 'efrit-log)
 (require 'efrit-repl-session)
@@ -123,19 +124,49 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
                 :tool-id (cdr (assoc "tool_id" data))
                 :uses (mapcar (lambda (u)
                                 (list (cdr (assoc "id" u)) (cdr (assoc "name" u))
+                                      ;; `{}' reads as nil; the tool gets an object
                                       (let ((input (cdr (assoc "input" u))))
-                                        (and (consp input) input))))
+                                        (if (consp input) input (make-hash-table :test 'equal)))))
                               (append (cdr (assoc "uses" data)) nil))))))
+
+(defun efrit-session-persist--time (string)
+  "STRING, an ISO 8601 time as the file holds it, as a Lisp time value.
+Now when STRING is missing or does not parse: a session with no usable
+time is still worth resuming."
+  (or (and (stringp string) (ignore-errors (date-to-time string)))
+      (current-time)))
+
+(defun efrit-session-persist--time-string (time)
+  "TIME as the file holds it: ISO 8601 in UTC, which the `Z' suffix claims."
+  (format-time-string "%Y-%m-%dT%H:%M:%SZ" time t))
+
+(defun efrit-session-persist--restore-block (block)
+  "BLOCK (a content block read from the file) with a tool_use input that is an object.
+json.el reads `{}' as nil and `json-encode' writes nil as null; the API
+requires an object, so a tool called with no arguments broke every
+request of the resumed session."
+  (if (and (consp block)
+           (equal (cdr (assoc "type" block)) "tool_use")
+           (null (cdr (assoc "input" block))))
+      (cons (cons "input" (make-hash-table :test 'equal))
+            (cl-remove "input" block :key #'car :test #'equal))
+    block))
+
+(defun efrit-session-persist--restore-content (content)
+  "CONTENT of a message read from the file in the shape the session keeps:
+a string as it is, blocks as a vector with every tool_use input an
+object (`efrit-session-persist--restore-block')."
+  (if (and content (sequencep content) (not (stringp content)))
+      (vconcat (mapcar #'efrit-session-persist--restore-block content))
+    content))
 
 (defun efrit-session-persist--serialize-session (session)
   "Serialize REPL SESSION to JSON-compatible alist."
   (list
    (cons "version" efrit-session-persist-version)
    (cons "id" (efrit-repl-session-id session))
-   (cons "created" (format-time-string "%Y-%m-%dT%H:%M:%SZ"
-                                        (efrit-repl-session-created-at session)))
-   (cons "last_activity" (format-time-string "%Y-%m-%dT%H:%M:%SZ"
-                                              (efrit-repl-session-last-activity session)))
+   (cons "created" (efrit-session-persist--time-string (efrit-repl-session-created-at session)))
+   (cons "last_activity" (efrit-session-persist--time-string (efrit-repl-session-last-activity session)))
    (cons "project" (or (efrit-repl-session-project-root session) ""))
    (cons "title" (or (efrit-repl-session-title session) ""))
    (cons "status" (symbol-name (efrit-repl-session-status session)))
@@ -158,9 +189,8 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
                     (cons "role" (symbol-name (plist-get entry :role)))
                     (cons "content" (plist-get entry :content))
                     (cons "timestamp"
-                          (format-time-string "%Y-%m-%dT%H:%M:%SZ"
-                                              (or (plist-get entry :timestamp)
-                                                  (current-time))))))
+                          (efrit-session-persist--time-string
+                           (or (plist-get entry :timestamp) (current-time))))))
                  (reverse (efrit-repl-session-conversation session))))
    
    ;; API messages (for continuations).  The session keeps them with
@@ -169,8 +199,8 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
    (cons "api_messages"
          (mapcar (lambda (msg)
                    (list
-                    (cons "role" (efrit-repl-session--block-get msg "role"))
-                    (cons "content" (efrit-repl-session--block-get msg "content"))))
+                    (cons "role" (efrit-content-block-get msg "role"))
+                    (cons "content" (efrit-content-block-get msg "content"))))
                  (efrit-repl-session-api-messages session)))
    
    ;; Metadata
@@ -189,11 +219,17 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
 (defun efrit-session-persist--deserialize-session (data)
   "Deserialize SESSION from JSON data alist."
   (let* ((id (cdr (assoc "id" data)))
-         (created (parse-time-string (cdr (assoc "created" data))))
-         (last-activity (parse-time-string (cdr (assoc "last_activity" data))))
+         (created (efrit-session-persist--time (cdr (assoc "created" data))))
+         (last-activity (efrit-session-persist--time (cdr (assoc "last_activity" data))))
          (project (cdr (assoc "project" data)))
          (title (cdr (assoc "title" data)))
-         (status (intern (cdr (assoc "status" data))))
+         ;; no loop survives a restart: a session saved mid-turn (its
+         ;; buffer killed while working) must not refuse every input
+         ;; as busy, as `efrit-repl-session-upgrade' says for a reload
+         (status (let ((saved (cdr (assoc "status" data))))
+                   (if (or (not (stringp saved)) (member saved '("" "working" "paused")))
+                       'idle
+                     (intern saved))))
          (meta (let ((obj (cdr (assoc "meta" data))) (out nil))
                  (when (consp obj)
                    (dolist (pair obj)
@@ -214,20 +250,18 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
            (mapcar (lambda (entry)
                      (list
                       :role (intern (cdr (assoc "role" entry)))
-                      :content (cdr (assoc "content" entry))
-                      :timestamp (parse-time-string (cdr (assoc "timestamp" entry)))))
+                      :content (efrit-session-persist--restore-content (cdr (assoc "content" entry)))
+                      :timestamp (efrit-session-persist--time (cdr (assoc "timestamp" entry)))))
                    conversation-data)))
-         
+
          ;; Build API messages, in the shape the session keeps them:
-         ;; symbol keys, content blocks as vectors (json-read gave lists)
+         ;; symbol keys, content blocks as vectors, tool_use inputs as
+         ;; objects (`efrit-session-persist--restore-block')
          (api-messages
           (mapcar (lambda (msg)
-                    (let ((content (cdr (assoc "content" msg))))
-                      (list
-                       (cons 'role (cdr (assoc "role" msg)))
-                       (cons 'content (if (and (listp content) content (listp (car content)))
-                                          (vconcat content)
-                                        content)))))
+                    (list
+                     (cons 'role (cdr (assoc "role" msg)))
+                     (cons 'content (efrit-session-persist--restore-content (cdr (assoc "content" msg))))))
                   api-messages-data))
          
          ;; a permission that waited for the user when Emacs stopped
@@ -250,24 +284,35 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
 
 ;;; I/O Operations
 
+(defvar efrit-session-persist--cleaned-up nil
+  "Non-nil once this Emacs ran `efrit-session-persist-cleanup-old' from a save.")
+
 (defun efrit-session-persist-save (session)
-  "Save REPL SESSION to disk."
+  "Save REPL SESSION to disk.
+The first save of an Emacs session also drops the files past
+`efrit-session-persist-retention-days'; nothing else ever did."
   (let* ((session-id (efrit-repl-session-id session))
          (file-path (efrit-session-persist--get-file-path session-id))
          (json-data (efrit-session-persist--serialize-session session))
          (json-str (json-encode json-data)))
-    
-    (condition-case err
-        (progn
-          ;; Sessions hold buffer text and tool output: owner-only
-          (with-file-modes #o600
-            (with-temp-file file-path
-              (insert json-str)))
-          (efrit-log 'debug "Saved session %s to %s" session-id file-path)
-          t)
-      (error
-       (efrit-log 'error "Failed to save session %s: %s" session-id (error-message-string err))
-       nil))))
+
+    (prog1
+        (condition-case err
+            (progn
+              ;; Sessions hold buffer text and tool output: owner-only
+              (with-file-modes #o600
+                (with-temp-file file-path
+                  (insert json-str)))
+              (efrit-log 'debug "Saved session %s to %s" session-id file-path)
+              t)
+          (error
+           (efrit-log 'error "Failed to save session %s: %s" session-id (error-message-string err))
+           nil))
+      (unless efrit-session-persist--cleaned-up
+        (setq efrit-session-persist--cleaned-up t)
+        (condition-case err
+            (efrit-session-persist-cleanup-old)
+          (error (efrit-log 'warn "Session cleanup failed: %s" (error-message-string err))))))))
 
 (defun efrit-session-persist-load (session-id)
   "Load REPL session with SESSION-ID from disk.
@@ -282,7 +327,10 @@ Returns the deserialized session, or nil if not found."
                             (insert-file-contents file-path)
                             (buffer-string)))
                  (json-object-type 'alist)
-                 (json-array-type 'list)
+                 ;; arrays as vectors, the live shape: a list would
+                 ;; reach a tool as a list after a restart, and an
+                 ;; empty one as nil, which `json-encode' writes as null
+                 (json-array-type 'vector)
                  (json-key-type 'string)
                  (data (json-read-from-string json-str)))
             (efrit-log 'debug "Loaded session %s from %s" session-id file-path)

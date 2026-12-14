@@ -92,11 +92,16 @@ MODEL defaults to the session's model where one is in force
     (clrhash efrit-usage--by-session)))
 
 (defun efrit-usage--n (table key)
-  (or (and (hash-table-p table) (gethash key table)) 0))
+  "KEY of usage TABLE as a number; absent, null or malformed counts as 0.
+The nullable cache fields arrive as `:null' from the streaming parser."
+  (let ((value (and (hash-table-p table) (gethash key table))))
+    (if (numberp value) value 0)))
 
 (defun efrit-usage--on-api-response (event)
-  "Subscriber: fold EVENT's :usage into the session's record."
-  (when-let* ((usage (alist-get :usage event))
+  "Subscriber: fold EVENT's :usage into the session's record.
+An event relayed from another Emacs (`:remote') is counted there, and
+when that session id is also live here the two would be added twice."
+  (when-let* ((usage (and (not (alist-get :remote event)) (alist-get :usage event)))
               (id (alist-get :session-id event)))
     (let* ((u (or (gethash id efrit-usage--by-session)
                   (puthash id (efrit-usage--make) efrit-usage--by-session)))

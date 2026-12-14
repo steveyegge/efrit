@@ -360,12 +360,21 @@ edited the input at the prompt, the edited version is available from
             (cond
              ((efrit-permission--granted-p session-id tool) 'allow)
              ((and efrit-permission-responder-function
-                   (condition-case err
-                       (funcall efrit-permission-responder-function request)
-                     (error
-                      (efrit-log 'warn "permission responder signalled: %s"
-                                 (error-message-string err))
-                      nil))))
+                   (let ((answer (condition-case err
+                                     (funcall efrit-permission-responder-function request)
+                                   (error
+                                    (efrit-log 'warn "permission responder signalled: %s"
+                                               (error-message-string err))
+                                    nil))))
+                     ;; only the documented answers decide; anything
+                     ;; else (t, a string, a typo) falls through to the
+                     ;; prompt instead of becoming the decision
+                     (cond
+                      ((memq answer '(allow deny allow-tool allow-all)) answer)
+                      ((and (consp answer) (eq (car answer) 'edit)) answer)
+                      (answer
+                       (efrit-log 'warn "permission responder returned %S, not an answer; asking" answer)
+                       nil)))))
              (t (efrit-with-user-waiting
                   (condition-case nil
                       (efrit-permission--prompt request)

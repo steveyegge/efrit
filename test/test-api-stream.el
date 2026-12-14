@@ -9,6 +9,7 @@
 
 (require 'ert)
 (require 'efrit-api-stream)
+(require 'efrit-reconnect)   ; the classifier reads the sentinel's error texts
 
 (defconst test-stream--script
   (expand-file-name "scripts/mock-anthropic-stream.py"
@@ -147,11 +148,15 @@ later request) is not in the response at all."
       (should (equal err "interrupted")))))
 
 (ert-deftest test-stream-config-file-holds-headers-not-argv ()
-  "Credentials go in a 0600 config file that is removed afterwards; argv has none."
+  "Credentials and the URL go in a 0600 config file that is removed afterwards; argv has neither."
   (let ((efrit-api-stream-curl-program test-stream--script)
         (efrit-api-key "sk-test-key-1234567890abcdefghij")
         (efrit-api-auth-scheme 'x-api-key)
         (efrit-api-prompt-caching nil)
+        (efrit-api-base-url "https://gw.example.test")
+        ;; a gateway that wants its key in the query string
+        (efrit-api-request-transforms
+         (list (lambda (req) (list :url (concat (plist-get req :url) "?api-key=SECRET-IN-QUERY")))))
         done cfg cmd)
     (skip-unless (executable-find "python3"))
     (let ((st (efrit-api-stream-request
@@ -162,10 +167,177 @@ later request) is not in the response at all."
       (should (file-exists-p cfg))
       (should (= (logand (file-modes cfg) #o077) 0))
       (with-temp-buffer (insert-file-contents cfg)
-                        (should (string-match-p "x-api-key: sk-test" (buffer-string))))
-      (should-not (cl-some (lambda (a) (string-match-p "sk-test" a)) cmd))
+                        (should (string-match-p "x-api-key: sk-test" (buffer-string)))
+                        (should (string-match-p (concat "^url = " (regexp-quote "\"https://gw.example.test/v1/messages?api-key=SECRET-IN-QUERY\"") "$")
+                                                (buffer-string))))
+      (should-not (cl-some (lambda (a) (string-match-p "sk-test\\|SECRET-IN-QUERY\\|^https?:" a)) cmd))
       (should (test-stream--wait (lambda () done) 10))
       (should-not (file-exists-p cfg)))))
+
+(defun test-stream--temp-files (directory)
+  "The temp files efrit's curl transports leave in DIRECTORY."
+  (directory-files directory nil "\\`efrit-\\(?:curl\\|body\\|http\\)-"))
+
+(ert-deftest test-stream-missing-curl-leaves-no-key-on-disk ()
+  "When curl cannot start, the request signals and the config file that
+held the key (and the body file) are gone, not left in the temp dir for good."
+  (let* ((temporary-file-directory (file-name-as-directory (make-temp-file "efrit-stream-t-" t)))
+         (efrit-api-stream-curl-program (expand-file-name "no-such-curl" temporary-file-directory))
+         (efrit-api-key "sk-test-key-1234567890abcdefghij")
+         (efrit-api-auth-scheme 'x-api-key)
+         (efrit-api-prompt-caching nil)
+         (efrit-api-stream--active nil))
+    (unwind-protect
+        (progn
+          (should-error (efrit-api-stream-request
+                         '(("model" . "mock") ("messages" . [(("role" . "user") ("content" . "text"))]))
+                         #'ignore))
+          (should (equal (test-stream--temp-files temporary-file-directory) nil))
+          (should-not efrit-api-stream--active))
+      (delete-directory temporary-file-directory t))))
+
+(ert-deftest test-stream-cancel-nil-cancels-nothing-all-cancels-everything ()
+  "A cancel without a session id must not end other sessions' requests."
+  (let ((efrit-api-stream-curl-program test-stream--script)
+        (efrit-api-key "sk-test-key-1234567890abcdefghij")
+        (efrit-api-auth-scheme 'x-api-key)
+        (efrit-api-prompt-caching nil)
+        done first)
+    (skip-unless (executable-find "python3"))
+    (let ((st (efrit-api-stream-request
+               '(("model" . "mock") ("max_tokens" . 10)
+                 ("messages" . [(("role" . "user") ("content" . "cancel me"))]))
+               (lambda (&rest _) (setq done t))
+               (lambda (_text) (setq first t)))))
+      (should (test-stream--wait (lambda () first) 5))
+      (efrit-api-stream-cancel nil)
+      (efrit-api-stream-cancel "some-other-session")
+      (should-not (efrit-api-stream-cancelled st))
+      (should (process-live-p (efrit-api-stream-process st)))
+      (efrit-api-stream-cancel 'all)
+      (should (efrit-api-stream-cancelled st))
+      (should (test-stream--wait (lambda () done) 5)))))
+
+(defun test-stream--feed (st &rest events)
+  "Consume EVENTS, (NAME . DATA-ALIST) pairs, into ST as SSE text."
+  (dolist (event events)
+    (efrit-api-stream--consume
+     st (format "event: %s\ndata: %s\n\n" (car event) (json-encode (cdr event))))))
+
+(defun test-stream--half-tool-call (st)
+  "Feed ST a complete text block and a tool_use block cut after one input delta."
+  (test-stream--feed
+   st
+   '("message_start" . (("type" . "message_start")
+                        ("message" . (("id" . "msg_1") ("role" . "assistant") ("usage" . (("input_tokens" . 3)))))))
+   '("content_block_start" . (("type" . "content_block_start") ("index" . 0)
+                              ("content_block" . (("type" . "text") ("text" . "")))))
+   '("content_block_delta" . (("type" . "content_block_delta") ("index" . 0)
+                              ("delta" . (("type" . "text_delta") ("text" . "Writing the file.")))))
+   '("content_block_stop" . (("type" . "content_block_stop") ("index" . 0)))
+   '("content_block_start" . (("type" . "content_block_start") ("index" . 1)
+                              ("content_block" . (("type" . "tool_use") ("id" . "toolu_cut") ("name" . "write_file")
+                                                  ("input" . #s(hash-table))))))
+   '("content_block_delta" . (("type" . "content_block_delta") ("index" . 1)
+                              ("delta" . (("type" . "input_json_delta") ("partial_json" . "{\"path\": \"/tmp/x\", \"con")))))))
+
+(ert-deftest test-stream-cut-stream-drops-the-half-tool-call-and-ends-the-turn ()
+  "A stream that stalls or is reset inside a tool_use block delivers the
+text as a partial answer with stop_reason end_turn; the half-received
+call is not in the response, so nothing runs it with empty arguments."
+  (let ((st (efrit-api-stream--make :callback #'ignore)))
+    (test-stream--half-tool-call st)
+    (setf (efrit-api-stream-partial st) t)
+    (let* ((resp (efrit-api-stream-response st))
+           (content (gethash "content" resp)))
+      (should (equal (gethash "stop_reason" resp) "end_turn"))
+      (should (gethash "efrit_partial" resp))
+      (should (= (length content) 1))
+      (should (equal (gethash "type" (aref content 0)) "text"))
+      (should-not (cl-some (lambda (b) (equal (gethash "type" b) "tool_use")) (append content nil))))))
+
+(ert-deftest test-stream-sentinel-on-a-cut-stream-delivers-text-or-fails ()
+  "Through the sentinel: with text before the cut the callback gets the
+partial answer; with only the cut tool call it gets an error (one the
+reconnect classifier reads as transient), never a response."
+  (skip-unless (executable-find "true"))
+  (let ((finished (lambda (st)
+                    (let ((p (start-process "efrit-test-exit" nil "true")))
+                      (setf (efrit-api-stream-process st) p)
+                      (test-stream--wait (lambda () (not (process-live-p p))) 5)
+                      p))))
+    ;; text, then the cut
+    (let* ((got nil)
+           (st (efrit-api-stream--make :callback (lambda (r e) (setq got (list r e))))))
+      (test-stream--half-tool-call st)
+      (efrit-api-stream--sentinel st (funcall finished st) "finished\n")
+      (should (hash-table-p (car got)))
+      (should-not (cadr got))
+      (should (equal (gethash "stop_reason" (car got)) "end_turn"))
+      (should (= 1 (length (gethash "content" (car got))))))
+    ;; only the cut tool call
+    (let* ((got nil)
+           (st (efrit-api-stream--make :callback (lambda (r e) (setq got (list r e))))))
+      (test-stream--feed
+       st
+       '("message_start" . (("type" . "message_start") ("message" . (("id" . "msg_2") ("role" . "assistant")))))
+       '("content_block_start" . (("type" . "content_block_start") ("index" . 0)
+                                  ("content_block" . (("type" . "tool_use") ("id" . "toolu_cut") ("name" . "shell_exec")
+                                                      ("input" . #s(hash-table))))))
+       '("content_block_delta" . (("type" . "content_block_delta") ("index" . 0)
+                                  ("delta" . (("type" . "input_json_delta") ("partial_json" . "{\"command\": \"rm -r"))))))
+      (efrit-api-stream--sentinel st (funcall finished st) "finished\n")
+      (should-not (car got))
+      (should (stringp (cadr got)))
+      (should (string-match-p "stream ended before a complete answer" (cadr got)))
+      (should (efrit-reconnect-transient-p (cadr got))))))
+
+(ert-deftest test-stream-unparsable-tool-input-is-marked-not-emptied ()
+  "A tool_use whose input JSON does not parse keeps its block (the API
+wants a result for its id) with the parse error inside `input' under
+`efrit-tool-use-bad-input-key'; `efrit-tool-use-bad-input' reads it.  A
+block whose content_block_stop never came is finalized the same way."
+  (let ((st (efrit-api-stream--make :callback #'ignore)))
+    (test-stream--feed
+     st
+     '("message_start" . (("type" . "message_start") ("message" . (("id" . "msg_3") ("role" . "assistant")))))
+     ;; broken JSON, stop arrives
+     '("content_block_start" . (("type" . "content_block_start") ("index" . 0)
+                                ("content_block" . (("type" . "tool_use") ("id" . "toolu_bad") ("name" . "eval_sexp")
+                                                    ("input" . #s(hash-table))))))
+     '("content_block_delta" . (("type" . "content_block_delta") ("index" . 0)
+                                ("delta" . (("type" . "input_json_delta") ("partial_json" . "{\"expr\": \"(+ 1 2)\"")))))
+     '("content_block_stop" . (("type" . "content_block_stop") ("index" . 0)))
+     ;; good JSON, stop arrives
+     '("content_block_start" . (("type" . "content_block_start") ("index" . 1)
+                                ("content_block" . (("type" . "tool_use") ("id" . "toolu_ok") ("name" . "eval_sexp")
+                                                    ("input" . #s(hash-table))))))
+     '("content_block_delta" . (("type" . "content_block_delta") ("index" . 1)
+                                ("delta" . (("type" . "input_json_delta") ("partial_json" . "{\"expr\": \"(+ 3 4)\"}")))))
+     '("content_block_stop" . (("type" . "content_block_stop") ("index" . 1)))
+     ;; half JSON, no stop, yet the message ends
+     '("content_block_start" . (("type" . "content_block_start") ("index" . 2)
+                                ("content_block" . (("type" . "tool_use") ("id" . "toolu_nostop") ("name" . "write_file")
+                                                    ("input" . #s(hash-table))))))
+     '("content_block_delta" . (("type" . "content_block_delta") ("index" . 2)
+                                ("delta" . (("type" . "input_json_delta") ("partial_json" . "{\"path\": \"/tmp/x\", \"content\": \"ab")))))
+     '("message_delta" . (("type" . "message_delta") ("delta" . (("stop_reason" . "tool_use"))) ("usage" . (("output_tokens" . 9)))))
+     '("message_stop" . (("type" . "message_stop"))))
+    (should (efrit-api-stream-finished st))
+    (let* ((resp (efrit-api-stream-response st))
+           (content (gethash "content" resp))
+           (bad (aref content 0)) (ok (aref content 1)) (nostop (aref content 2)))
+      (should (equal (gethash "stop_reason" resp) "tool_use"))
+      (should (= (length content) 3))
+      (should (equal (gethash "id" bad) "toolu_bad"))
+      (should (stringp (efrit-tool-use-bad-input bad)))
+      (should (string-match-p "did not parse" (efrit-tool-use-bad-input bad)))
+      ;; nothing but the mark inside: no argument a tool could act on
+      (should (= 1 (hash-table-count (gethash "input" bad))))
+      (should-not (efrit-tool-use-bad-input ok))
+      (should (equal (gethash "expr" (gethash "input" ok)) "(+ 3 4)"))
+      (should (stringp (efrit-tool-use-bad-input nostop)))
+      (should-not (gethash "path" (gethash "input" nostop))))))
 
 (ert-deftest test-stream-sse-parser-handles-split-and-keepalive ()
   "Direct parser test: events split across chunks, comments, CRLF."

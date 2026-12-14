@@ -27,9 +27,19 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'efrit-events)   ; efrit-session-forget-functions
+
+(defvar efrit-current-session-id)
 
 (defvar efrit-buffer-watch--trackers (make-hash-table :test 'eq :weakness 'key)
-  "Buffer -> (TICK . TRACKER-ID-OR-NIL) at the model's last read.")
+  "Buffer -> alist of (SESSION-ID . (TICK . TRACKER-ID-OR-NIL)) at each session's last read.
+Per session: two sessions on one buffer each compare against their own
+read, not the other's (one session's read_buffer reset the other's
+watch, and its positional edit then passed against a stale read).")
+
+(defun efrit-buffer-watch--session ()
+  "The session the read or edit belongs to; nil outside a session."
+  (bound-and-true-p efrit-current-session-id))
 
 (defun efrit-buffer-watch-available-p ()
   "Non-nil when `track-changes' can give exact change regions."
@@ -40,27 +50,44 @@
 (declare-function track-changes-unregister "track-changes")
 
 (defun efrit-buffer-watch-note-read (buffer)
-  "Remember that the model read BUFFER as it is now."
+  "Remember that the model of the current session read BUFFER as it is now."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (when-let* ((old (gethash buffer efrit-buffer-watch--trackers))
-                  (id (cdr old)))
-        (ignore-errors (track-changes-unregister id)))
-      (puthash buffer
-               (cons (buffer-chars-modified-tick)
-                     (and (efrit-buffer-watch-available-p)
-                          (condition-case nil
-                              (track-changes-register #'ignore :nobefore nil)
-                            (error nil))))
-               efrit-buffer-watch--trackers))))
+      (let* ((session (efrit-buffer-watch--session))
+             (entries (gethash buffer efrit-buffer-watch--trackers))
+             (old (assoc session entries)))
+        (when-let* ((id (cddr old)))
+          (ignore-errors (track-changes-unregister id)))
+        (puthash buffer
+                 (cons (cons session
+                             (cons (buffer-chars-modified-tick)
+                                   (and (efrit-buffer-watch-available-p)
+                                        (condition-case nil
+                                            (track-changes-register #'ignore :nobefore nil)
+                                          (error nil)))))
+                       (if old (delq old entries) entries))
+                 efrit-buffer-watch--trackers)))))
+
+(defun efrit-buffer-watch-forget (session-id)
+  "Drop SESSION-ID's reads of every buffer: the session is gone."
+  (maphash (lambda (buffer entries)
+             (when-let* ((old (assoc session-id entries)))
+               (when-let* ((id (cddr old)))
+                 (ignore-errors (track-changes-unregister id)))
+               (puthash buffer (delq old entries) efrit-buffer-watch--trackers)))
+           efrit-buffer-watch--trackers))
+
+(add-hook 'efrit-session-forget-functions #'efrit-buffer-watch-forget)
 
 (defun efrit-buffer-watch-changes (buffer)
-  "How BUFFER changed since the model last read it, or nil.
+  "How BUFFER changed since the model of the current session last read it, or nil.
 nil also when the model never read it (nothing to be stale against).
 Otherwise a plist: :begin :end (the changed region now), :before
 \(the text that was there, when known), :lines (the first changed
 line number)."
-  (when-let* ((entry (and (buffer-live-p buffer) (gethash buffer efrit-buffer-watch--trackers))))
+  (when-let* ((entry (and (buffer-live-p buffer)
+                          (cdr (assoc (efrit-buffer-watch--session)
+                                      (gethash buffer efrit-buffer-watch--trackers))))))
     (with-current-buffer buffer
       (let ((tick (car entry)) (id (cdr entry)))
         (cond

@@ -182,6 +182,53 @@
       (should (string-match-p "100%" (buffer-string))))
     (kill-buffer efrit-log-buffer)))
 
+(ert-deftest test-log-echo-shows-percent-once ()
+  "The echoed line is passed as a `%s' argument, so a `%' in it is shown
+as it is: \"85% of the window\", not \"85%% of the window\"."
+  (let ((efrit-log-level 'debug)
+        (efrit-log-echo-level 'warn)
+        (efrit-log-buffer "*efrit-test-log*")
+        (echoed nil))
+    (when (get-buffer efrit-log-buffer)
+      (kill-buffer efrit-log-buffer))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) echoed)) nil)))
+      (efrit-log 'warn "cut at %d%% of the window" 85))
+    (should (= 1 (length echoed)))
+    (should (string-match-p "WARN: cut at 85% of the window\\'" (car echoed)))
+    (should-not (string-match-p "%%" (car echoed)))
+    (kill-buffer efrit-log-buffer)))
+
+(ert-deftest test-log-show-errors-finds-the-logs-own-lines ()
+  "`efrit-show-errors' matches the prefix the log writes, [HH:MM:SS] LEVEL: ,
+and lists only the WARN and ERROR lines."
+  (let ((efrit-log-level 'debug)
+        (efrit-log-echo-level 'none)
+        (efrit-log-buffer "*efrit-test-log*")
+        (said nil))
+    (when (get-buffer efrit-log-buffer)
+      (kill-buffer efrit-log-buffer))
+    (when (get-buffer "*efrit-errors*")
+      (kill-buffer "*efrit-errors*"))
+    (efrit-log 'info "all is well")
+    (efrit-log 'warn "the first warning")
+    (efrit-log 'error "the only error")
+    (efrit-log 'debug "a line that says ERROR: inside, not at the front")
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) said)) nil))
+              ((symbol-function 'display-buffer) #'ignore))
+      (efrit-show-errors))
+    (should-not (cl-some (lambda (m) (string-match-p "No errors or warnings" m)) said))
+    (with-current-buffer "*efrit-errors*"
+      (let ((text (buffer-string)))
+        (should (string-match-p "WARN: the first warning" text))
+        (should (string-match-p "ERROR: the only error" text))
+        (should-not (string-match-p "all is well" text))
+        (should-not (string-match-p "not at the front" text))
+        (should (string-match-p "Total: 2 errors/warnings" text))))
+    (kill-buffer "*efrit-errors*")
+    (kill-buffer efrit-log-buffer)))
+
 ;;; Errors with their frames
 
 (defun test-log--fail-deep (x)

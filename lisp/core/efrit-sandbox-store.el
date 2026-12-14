@@ -32,6 +32,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'efrit-sandbox)
+(require 'efrit-settings)
 (require 'efrit-log)
 
 (defconst efrit-sandbox-store--file-name "sandbox.json")
@@ -125,10 +126,23 @@ deserializes to (shell NAME...).  Command names cannot contain spaces.")
 
 ;;; Load / save
 
+(defvar efrit-sandbox-store--untrusted-warned nil
+  "Roots whose unregistered grants file was already named in a warning.")
+
 (defun efrit-sandbox-store-load (root)
-  "Load ROOT's project grants from disk into the sandbox; return them."
+  "Load ROOT's project grants from disk into the sandbox; return them.
+The file counts only when ROOT is in the project registry
+\(`efrit-settings-trusted-p'): efrit registers a root when it saves a
+grant there, so a `.efrit/sandbox.json' that came with a checkout
+grants nothing until the user runs `efrit-settings-trust-project'."
   (let* ((file (efrit-sandbox-store-file root))
-         (grants (and (file-readable-p file) (efrit-sandbox-store--parse file))))
+         (trusted (efrit-settings-trusted-p root))
+         (grants (and trusted (file-readable-p file) (efrit-sandbox-store--parse file))))
+    (when (and (not trusted) (file-readable-p file)
+               (not (member root efrit-sandbox-store--untrusted-warned)))
+      (push root efrit-sandbox-store--untrusted-warned)
+      (efrit-log 'warn "sandbox: %s ignored; the project is not registered (M-x efrit-settings-trust-project)"
+                 (abbreviate-file-name file)))
     (puthash root grants efrit-sandbox--project-grants)
     grants))
 
@@ -144,6 +158,9 @@ state on the user's explicit instruction, never a tool acting."
         ;; rewritten (possibly to no grants) and never removed by efrit.
         (progn (efrit-log 'debug "sandbox: no project grants for %s; %s not created" root (file-name-nondirectory file))
                nil)
+      ;; a file efrit writes is the user's own: the root is registered so
+      ;; `efrit-sandbox-store-load' reads it back
+      (efrit-settings-register-project root)
       (efrit-sandbox-store--write file grants))))
 
 (defun efrit-sandbox-store--write (file grants)

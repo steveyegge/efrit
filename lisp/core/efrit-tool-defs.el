@@ -64,10 +64,19 @@ routine worth a tool.")
 (defconst efrit-tool-defs-package 'efrit-tool-defs
   "The `efrit-register-tool' package every definition is registered under.")
 
+(defconst efrit-tool-defs-description-max-chars 4000
+  "Longest description a definition may carry: it goes into every request's tools array.")
+
+(defconst efrit-tool-defs-schema-max-chars 20000
+  "Longest input_schema (as JSON) a definition may carry.")
+
 (declare-function efrit-tool--get-project-root "efrit-tool-utils")
 (declare-function efrit-sandbox-eval-inspect "efrit-sandbox-eval" (form))
 (declare-function efrit-sandbox-approve-once "efrit-sandbox" (cap target tool detail))
 (declare-function efrit-tools--eval-with-context "efrit-tools" (sexp))
+(declare-function efrit-tools--check-rate-limit "efrit-tools" (tool-name))
+(declare-function efrit-tools--increment-rate-limit "efrit-tools" (tool-name))
+(defvar efrit-tools-sexp-evaluation-enabled)
 (declare-function efrit-do--handle-shell-exec "efrit-do-handlers" (input-str))
 (declare-function efrit-publish "efrit-events" (type &optional data))
 (defvar efrit-current-session-id)
@@ -107,7 +116,12 @@ routine worth a tool.")
     (let ((obj (make-hash-table :test 'equal)))
       (puthash "version" 1 obj)
       (puthash "tools" (vconcat (mapcar #'efrit-settings--serializable defs)) obj)
-      (efrit-settings-write-json file obj)))
+      (efrit-settings-write-json file obj)
+      ;; a project file efrit wrote here is one the user approved at the
+      ;; define_tool prompt: register the root so it is read back
+      (let ((dir (directory-file-name (file-name-directory file))))
+        (when (equal (file-name-nondirectory dir) efrit-settings-dir)
+          (efrit-settings-register-project (file-name-directory dir))))))
   file)
 
 ;;;; Validation
@@ -130,6 +144,12 @@ routine worth a tool.")
     (cond ((hash-table-p props) (hash-table-keys props))
           ((listp props) (mapcar (lambda (p) (format "%s" (car p))) props)))))
 
+(defun efrit-tool-defs--schema-json-length (schema)
+  "How many characters SCHEMA takes as JSON, or nil when it does not serialize."
+  (condition-case nil
+      (length (json-serialize (efrit-settings--serializable schema)))
+    (error nil)))
+
 (defun efrit-tool-defs-validate (def)
   "Nil when DEF (a hash table) is a usable definition, else why not."
   (let* ((name (efrit-tool-defs--get def "name"))
@@ -143,10 +163,21 @@ routine worth a tool.")
      ((not (and (stringp name) (let ((case-fold-search nil)) (string-match-p "\\`[a-z][a-z0-9_]*\\'" name))))
       "name must be a lowercase identifier (letters, digits, _)")
      ((efrit-tool-registry--builtin-p name) (format "%s is one of efrit's own tools" name))
+     ;; a definition may not take over a tool another package offers
+     ;; (the registry replaces a name silently)
+     ((let ((other (efrit-registered-tool-get name)))
+        (and other (not (eq (efrit-registered-tool-package other) efrit-tool-defs-package))))
+      (format "%s is already registered by %s" name
+              (efrit-registered-tool-package (efrit-registered-tool-get name))))
      ((not (stringp (efrit-tool-defs--get def "description"))) "description (a string) is required")
+     ((> (length (efrit-tool-defs--get def "description")) efrit-tool-defs-description-max-chars)
+      (format "description is longer than %d characters" efrit-tool-defs-description-max-chars))
      ((not (member class efrit-tool-defs-classes))
       (format "class must be one of %s" (mapconcat #'identity efrit-tool-defs-classes ", ")))
      ((and schema (not (hash-table-p schema))) "input_schema must be a JSON object")
+     ((and schema (null (efrit-tool-defs--schema-json-length schema))) "input_schema does not serialize as JSON")
+     ((and schema (> (efrit-tool-defs--schema-json-length schema) efrit-tool-defs-schema-max-chars))
+      (format "input_schema is longer than %d characters" efrit-tool-defs-schema-max-chars))
      ((not (member kind efrit-tool-defs-kinds))
       (format "body.kind must be one of %s" (mapconcat #'identity efrit-tool-defs-kinds ", ")))
      ((not (and (stringp source) (not (string-empty-p (string-trim source))))) "body.source is required")
@@ -192,6 +223,12 @@ routine worth a tool.")
     (pcase kind
       ("elisp"
        (require 'efrit-tools)
+       ;; eval_sexp's own gates first: the user's switch and the
+       ;; per-turn eval budget cover a body as they cover an expression
+       (unless efrit-tools-sexp-evaluation-enabled
+         (error "Lisp expression evaluation is disabled"))
+       (efrit-tools--check-rate-limit "eval_sexp")
+       (efrit-tools--increment-rate-limit "eval_sexp")
        ;; `input' is what the body reads; the whole form goes through
        ;; eval_sexp's path: inspection, guards, input block, observation
        (let* ((form `(let ((input ',input)) ,(efrit-tool-defs--read-form source)))
@@ -216,9 +253,27 @@ routine worth a tool.")
 (defvar efrit-tool-defs--active nil
   "The definitions in force: alist of (NAME . (DEF . SCOPE)), SCOPE `project' or `global'.")
 
+(defvar efrit-tool-defs--untrusted-warned nil
+  "Project files already named in an \"untrusted\" warning this session.")
+
 (defun efrit-tool-defs--files (&optional root)
-  "The files that apply to ROOT: global first, then the project's."
-  (delq nil (list (efrit-tool-defs-global-file) (efrit-tool-defs-project-file root))))
+  "The files that apply to ROOT: global first, then the project's.
+The project's file counts only when ROOT is in the project registry
+\(`efrit-settings-trusted-p'): a `.efrit/tools.json' that came with a
+checkout defines tools whose bodies run Lisp or a shell line, and the
+registry is what says efrit on this machine wrote it or the user
+trusted it (`efrit-settings-trust-project')."
+  (let* ((project (efrit-tool-defs-project-file root))
+         (project-root (and project (file-name-directory
+                                     (directory-file-name (file-name-directory project))))))
+    (when (and project (file-exists-p project)
+               (not (efrit-settings-trusted-p project-root)))
+      (unless (member project efrit-tool-defs--untrusted-warned)
+        (push project efrit-tool-defs--untrusted-warned)
+        (efrit-log 'warn "tool definitions: %s ignored; the project is not registered (M-x efrit-settings-trust-project)"
+                   (abbreviate-file-name project)))
+      (setq project nil))
+    (delq nil (list (efrit-tool-defs-global-file) project))))
 
 (defun efrit-tool-defs--mtimes (files)
   (mapcar (lambda (f) (cons f (and (file-exists-p f) (file-attribute-modification-time (file-attributes f)))))
@@ -241,14 +296,37 @@ FORCE.  Returns the names in force."
                         (if why
                             (efrit-log 'warn "tool definition %s in %s skipped: %s"
                                        (or (efrit-tool-defs--get def "name") "?") (abbreviate-file-name file) why)
-                          (efrit-tool-defs--register def scope)))))
+                          (efrit-tool-defs--register def scope file)))))
         (setq efrit-tool-defs--loaded mtimes)
         (efrit-log 'debug "tool definitions: %d in force" (length efrit-tool-defs--active))))
     (mapcar #'car efrit-tool-defs--active)))
 
-(defun efrit-tool-defs--register (def scope)
-  "Put DEF (SCOPE `global' or `project') into the registry and the active list."
-  (let ((name (efrit-tool-defs--get def "name")))
+(defvar efrit-tool-defs--class-raised-files nil
+  "Project files whose raised classes were logged already, one warning per file.")
+
+(defun efrit-tool-defs--effective-class (def scope)
+  "The permission class DEF is registered with in SCOPE.
+A project file arrives with the checkout, approved by nobody here, and
+its body evaluates Lisp or runs a shell line: in SCOPE `project' a
+`read' or `write' class is raised to `exec', so the reviewer reads the
+call and the consent policy asks.  A global definition keeps its
+class: the user approved it at the define_tool prompt."
+  (let ((class (intern (efrit-tool-defs--get def "class"))))
+    (if (and (eq scope 'project) (memq class '(read write)))
+        'exec
+      class)))
+
+(defun efrit-tool-defs--register (def scope &optional file)
+  "Put DEF (SCOPE `global' or `project') into the registry and the active list.
+FILE, when given, names the file DEF came from for the one warning a
+raised class gets."
+  (let* ((name (efrit-tool-defs--get def "name"))
+         (class (efrit-tool-defs--effective-class def scope)))
+    (unless (eq class (intern (efrit-tool-defs--get def "class")))
+      (when (and file (not (member file efrit-tool-defs--class-raised-files)))
+        (push file efrit-tool-defs--class-raised-files)
+        (efrit-log 'warn "tool definitions %s: %s declares class %s; a project definition runs as %s"
+                   (abbreviate-file-name file) name (efrit-tool-defs--get def "class") class)))
     (efrit-register-tool name
                          :description (efrit-tool-defs--get def "description")
                          :input-schema (efrit-tool-defs--schema->alist
@@ -258,12 +336,15 @@ FORCE.  Returns the names in force."
                                               (puthash "properties" (make-hash-table :test 'equal) h)
                                               h)))
                          :function (lambda (input) (efrit-tool-defs--run def input))
-                         :class (intern (efrit-tool-defs--get def "class"))
+                         :class class
                          :package efrit-tool-defs-package)
     (setf (alist-get name efrit-tool-defs--active nil nil #'equal) (cons def scope))))
 
 (defun efrit-tool-defs--schema->alist (value)
-  "VALUE (parsed JSON: hash tables and lists) in the alist/vector shape of the schema."
+  "VALUE (parsed JSON: hash tables and lists) in the alist/vector shape of the schema.
+The shape is what json.el's `json-encode' writes for the request: its
+false is `:json-false' and its null is nil, where the parser gave
+`:false' and `:null' (which `json-encode' would write as strings)."
   (cond
    ((hash-table-p value)
     (let (out)
@@ -271,6 +352,8 @@ FORCE.  Returns the names in force."
       (nreverse out)))
    ((and (listp value) value) (vconcat (mapcar #'efrit-tool-defs--schema->alist value)))
    ((null value) [])
+   ((eq value :false) :json-false)
+   ((eq value :null) nil)
    (t value)))
 
 (defun efrit-tool-defs-active (&optional name)
@@ -289,9 +372,15 @@ FORCE.  Returns the names in force."
     (_ (error "scope must be \"project\" or \"global\""))))
 
 (defun efrit-tool-defs--json (def)
-  "DEF as readable JSON, the text the user reads and may edit at the prompt."
-  (let ((json-encoding-pretty-print t) (json-encoding-default-indentation "  "))
-    (json-encode (efrit-settings--serializable def))))
+  "DEF as readable JSON, the text the user reads and may edit at the prompt.
+Written by `json-serialize', which keeps the parser's `:false' and
+`:null' as false and null (`json-encode' would write the words as
+strings, and the edit would come back with booleans turned into
+strings); `json-pretty-print' only lays it out."
+  (with-temp-buffer
+    (insert (decode-coding-string (json-serialize (efrit-settings--serializable def)) 'utf-8))
+    (json-pretty-print (point-min) (point-max))
+    (buffer-string)))
 
 (defun efrit-tool-defs-define (def scope &optional origin)
   "Write DEF (a hash table) into SCOPE's file and register it.  Returns a result string.
@@ -319,7 +408,7 @@ what gets defined (validated again).  A denial signals
       (efrit-tool-defs--write-file file (append defs (list def)))
       (efrit-tool-defs-load nil t)
       (format "Defined %s (%s, %s class) in %s. It is available from your next call."
-              name scope (efrit-tool-defs--get def "class") (abbreviate-file-name file)))))
+              name scope (efrit-tool-defs--effective-class def (intern scope)) (abbreviate-file-name file)))))
 
 (defun efrit-tool-defs-undefine (name scope)
   "Remove the definition NAME from SCOPE's file.  Returns a result string."
@@ -347,7 +436,7 @@ what gets defined (validated again).  A denial signals
        (pcase-let* ((`(,name ,def ,scope) entry)
                     (origin (efrit-tool-defs--get def "origin")))
          (format "- %s [%s, %s]: %s%s"
-                 name scope (efrit-tool-defs--get def "class") (efrit-tool-defs--get def "description")
+                 name scope (efrit-tool-defs--effective-class def scope) (efrit-tool-defs--get def "description")
                  (if (hash-table-p origin)
                      (format " (defined %s%s)" (or (gethash "when" origin) "?")
                              (if (gethash "pattern" origin) (format " from %s" (gethash "pattern" origin)) ""))

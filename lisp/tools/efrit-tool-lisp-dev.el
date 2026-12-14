@@ -18,26 +18,45 @@
 ;; wants: "everything it needs is in the running Emacs".
 ;;
 ;; `load_project_file' loads one Lisp file that lives under the
-;; project root into this Emacs: `load' with the file name handler
-;; and the sandbox's read check, the compiled file ignored so the
-;; edit is what runs.  Reviewed as a write (it changes the live
-;; session) and flagged by efrit-review-flags like an eval of the
-;; file's contents.
+;; project root into this Emacs: `load' inside the sandbox's guarded
+;; extent (`efrit-sandbox-eval-form': the `elisp' check, the file name
+;; handler, the process and definition guards), after the sandbox's
+;; read check, the compiled file ignored so the edit is what runs.
+;; Reviewed as a write (it changes the live session) and flagged by
+;; efrit-review-flags like an eval of the file's contents.
 ;;
-;; `run_ert' runs ERT tests by selector in this Emacs and returns the
-;; counts and the failing tests' messages, nothing more.  It never
-;; prompts; `ert-run-tests-batch' writes to a temporary buffer.
+;; `run_ert' runs ERT tests by selector in this Emacs, under the same
+;; guards, and returns the counts and the failing tests' messages,
+;; nothing more.  It never prompts; `ert-run-tests' runs with a quiet
+;; listener and the tests' output goes to a temporary buffer.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'subr-x)
 (require 'ert)
+(require 'efrit-common)   ; efrit-major-mode-p
 (require 'efrit-tool-utils)
 (require 'efrit-sandbox)
 (require 'efrit-tool-last-error)
 (require 'efrit-sandbox-eval)
 (declare-function efrit-tools--call-with-input-blocked "efrit-tools" (thunk))
+
+(defun efrit-tool-lisp-dev--run-guarded (shown run)
+  "Call RUN under the sandbox and return its value.
+SHOWN is the form the user approves and the inspector reads: what the
+tool is about to do, with every model-supplied piece in it (a command
+name, a path, a selector).  RUN is called with the form to carry out:
+SHOWN itself, or what the user typed in its place at the prompt.
+With the sandbox on this goes through `efrit-sandbox-eval-form', so
+the `elisp' capability is checked and the file, process, buffer and
+definition guards are active while RUN runs; with it off, RUN runs as
+eval_sexp would.  The `load' and `call-interactively' these tools do
+are their own code, not the model's, and stay out of SHOWN: the
+inspector refuses both by name."
+  (if (bound-and-true-p efrit-sandbox-enabled)
+      (efrit-sandbox-eval-form shown run)
+    (funcall run shown)))
 
 (declare-function efrit-review-flags--text-effects "efrit-review-flags")
 
@@ -79,10 +98,19 @@ load provided and the top-level definitions the file holds."
                                           (plist-get info :path-relative) (abbreviate-file-name root)))))
       (let ((before (copy-sequence features))
             (load-prefer-newer t)
-            (messages nil))
-        (cl-letf (((symbol-function 'message)
-                   (lambda (fmt &rest a) (when fmt (push (apply #'format fmt a) messages)) nil)))
-          (load path nil t t))
+            (messages nil)
+            (shown `(load_project_file ,path)))
+        ;; A file on disk is untrusted input: its top-level forms run
+        ;; under the same guards as an eval_sexp form, after the same
+        ;; `elisp' check
+        (efrit-tool-lisp-dev--run-guarded
+         shown
+         (lambda (form)
+           (if (equal form shown)
+               (cl-letf (((symbol-function 'message)
+                          (lambda (fmt &rest a) (when fmt (push (apply #'format fmt a) messages)) nil)))
+                 (load path nil t t))
+             (eval form t))))
         (efrit-tool-success
          `((path . ,path)
            (path_relative . ,(plist-get info :path-relative))
@@ -103,7 +131,7 @@ load provided and the top-level definitions the file holds."
 (defun efrit-tool-run-ert (args)
   "Run ERT tests matching ARGS's `selector' in this Emacs; return counts and failures.
 `selector' is a regexp on test names (default: every test), or a list
-of test names.  The tests run under `ert-run-tests-batch' with its
+of test names.  The tests run under `ert-run-tests' with their
 output captured; failures come back with their messages, capped at
 `efrit-tool-run-ert-max-failures'."
   (efrit-tool-execute run_ert args
@@ -115,12 +143,27 @@ output captured; failures come back with their messages, capped at
       (when (null matching)
         (signal 'user-error (list (format "No ERT tests match %S; load the test file first (load_project_file)"
                                           (alist-get 'selector args)))))
-      (with-temp-buffer
-        (let ((standard-output (current-buffer))
-              (inhibit-message t))
-          (with-timeout (efrit-tool-run-ert-timeout
-                         (signal 'user-error (list (format "run_ert stopped after %ds" efrit-tool-run-ert-timeout))))
-            (setq stats (ert-run-tests-batch selector)))))
+      ;; the tests are project code: they run under the sandbox's guards
+      (let ((shown `(run_ert ,(format "%S" selector))))
+        (efrit-tool-lisp-dev--run-guarded
+         shown
+         (lambda (form)
+           (if (equal form shown)
+               (with-temp-buffer
+                 (let ((standard-output (current-buffer))
+                       (inhibit-message t))
+                   (with-timeout (efrit-tool-run-ert-timeout
+                                  (signal 'user-error (list (format "run_ert stopped after %ds" efrit-tool-run-ert-timeout))))
+                     ;; A quiet listener, not `ert-run-tests-batch': the
+                     ;; batch listener prints each failure's backtrace
+                     ;; through `backtrace-mode', whose `add-function'
+                     ;; the sandbox's advice guard refuses, so every
+                     ;; failing test came back as a denial.  The
+                     ;; conditions are in the stats either way.
+                     (setq stats (ert-run-tests selector (lambda (&rest _) nil))))))
+             (eval form t)))))
+      (unless stats
+        (signal 'user-error (list "no tests ran: the form was replaced at the prompt")))
       (dotimes (i (length (ert--stats-tests stats)))
         (let* ((test (aref (ert--stats-tests stats) i))
                (result (aref (ert--stats-test-results stats) i)))
@@ -148,11 +191,9 @@ output captured; failures come back with their messages, capped at
 
 ;;;; reproduce_command
 
-(declare-function efrit-sandbox-eval-inspect "efrit-sandbox-eval" (form))
 (declare-function efrit-sandbox-check-buffer "efrit-sandbox" (buffer &optional tool detail))
 (declare-function efrit-context-target-buffer "efrit-context-sources" ())
 (defvar efrit-sandbox-enabled)
-(defvar efrit-tools-input-allowed)
 
 (defcustom efrit-tool-reproduce-max-frames 40
   "Backtrace frames returned by reproduce_command."
@@ -195,21 +236,22 @@ cannot be driven here; use `form' with the arguments spelled out."
                    ((and (require 'efrit-context-sources nil t) (fboundp 'efrit-context-target-buffer)
                          (efrit-context-target-buffer)))
                    (t (current-buffer)))))
-           (thunk nil) (label nil))
+           (thunk nil) (label nil) (shown nil))
       (cond
        ((and command (not (string-empty-p command)))
         (let ((sym (intern-soft command)))
           (unless (and sym (commandp sym))
             (signal 'user-error (list (format "%s is not an interactive command" command))))
+          ;; the inspector and the prompt see the command by name; the
+          ;; interactive call is this tool's own
           (setq label command
+                shown (list sym)
                 thunk (lambda () (let ((this-command sym) (last-command this-command))
                                    (call-interactively sym))))))
        ((and form-text (not (string-empty-p form-text)))
         (let ((form (car (read-from-string form-text))))
-          (when (bound-and-true-p efrit-sandbox-enabled)
-            (when-let* ((why (and (fboundp 'efrit-sandbox-eval-inspect) (efrit-sandbox-eval-inspect form))))
-              (signal 'user-error (list why))))
           (setq label form-text
+                shown form
                 thunk (lambda () (eval form t)))))
        (t (signal 'user-error (list "command or form is required"))))
       (efrit-sandbox-check-buffer buf "reproduce_command")
@@ -221,18 +263,24 @@ cannot be driven here; use `form' with the arguments spelled out."
           ;; `debug' condition below asks Emacs to call the debugger
           ;; before unwinding into this handler; the hook records the
           ;; frames and returns, then the handler runs as usual.
-          (let ((debugger (lambda (&rest _)
-                            (unless frames
-                              (setq frames (efrit-tool-reproduce--backtrace 4)))
-                            nil))
-                (debug-on-error t)
-                (debug-ignored-errors nil)
-                (inhibit-quit nil)
-                (efrit-tools-input-allowed nil))
-            (condition-case err
-                (setq outcome (list 'value (funcall thunk)))
-              (quit (setq outcome (list 'quit nil)))
-              ((debug error) (setq outcome (list 'error err))))))
+          ;; Under the sandbox's guards and with synchronous input
+          ;; blocked, as eval_sexp runs: a command that reads the
+          ;; minibuffer fails here instead of wedging the loop.
+          (efrit-tool-lisp-dev--run-guarded
+           shown
+           (lambda (form)
+             (let ((debugger (lambda (&rest _)
+                               (unless frames
+                                 (setq frames (efrit-tool-reproduce--backtrace 4)))
+                               nil))
+                   (debug-on-error t)
+                   (debug-ignored-errors nil)
+                   (inhibit-quit nil)
+                   (run (if (equal form shown) thunk (lambda () (eval form t)))))
+               (condition-case err
+                   (setq outcome (list 'value (efrit-tools--call-with-input-blocked run)))
+                 (quit (setq outcome (list 'quit nil)))
+                 ((debug error) (setq outcome (list 'error err))))))))
         (pcase (car outcome)
           ('error
            (let ((err (cadr outcome)))
@@ -280,27 +328,23 @@ by `efrit-eval-with-function' when the probe runs."
                 (cons (intern name) form))))
           (if (vectorp stubs) (append stubs nil) stubs)))
 
-(defun efrit-tool-probe--form (command args stubs calls-var)
-  "The form the probe evaluates: COMMAND run with ARGS under STUBS.
+(defun efrit-tool-probe--form (call stubs calls-var)
+  "The form the probe evaluates: CALL run under STUBS.
 Every stub is wrapped so its calls are recorded in CALLS-VAR (a
 symbol bound by the caller) before the stub's own body runs; the
 wrapping goes through `efrit-eval-with-function', the same path a
 `cl-letf' in eval_sexp takes, so the sandbox's refusal of efrit's own
 symbols applies and the definitions come back however the run ends."
-  (let ((call (if args
-                  `(apply #',command (list ,@args))
-                `(let ((this-command ',command) (last-command this-command))
-                   (call-interactively #',command)))))
-    (dolist (stub (reverse stubs))
-      (let ((sym (car stub)) (fn (cdr stub)))
-        (setq call
-              `(efrit-eval-with-function
-                ',sym
-                (lambda (&rest probe-args)
-                  (push (cons ',sym probe-args) ,calls-var)
-                  (apply ,fn probe-args))
-                (lambda () ,call)))))
-    call))
+  (dolist (stub (reverse stubs))
+    (let ((sym (car stub)) (fn (cdr stub)))
+      (setq call
+            `(efrit-eval-with-function
+              ',sym
+              (lambda (&rest probe-args)
+                (push (cons ',sym probe-args) ,calls-var)
+                (apply ,fn probe-args))
+              (lambda () ,call)))))
+  call)
 
 (defun efrit-tool-probe-command (args)
   "Run a command in a throwaway buffer, with collaborators stubbed, and report what it did.
@@ -335,19 +379,33 @@ hangs; use `args' to pass what the prompt would have read."
         (signal 'user-error (list (format "%s is not a function in this Emacs" name))))
       (when (and (null call-args) (not (commandp command)))
         (signal 'user-error (list (format "%s is not interactive; pass args to call it" name))))
-      (when (and (alist-get 'mode args) (not (and mode (fboundp mode))))
-        (signal 'user-error (list (format "no such mode: %s" (alist-get 'mode args)))))
+      ;; a major mode only: `mode' comes from the model, and any
+      ;; zero-argument function is `fboundp' (kill-emacs, a minor mode)
+      (when (and (alist-get 'mode args) (not (efrit-major-mode-p mode)))
+        (signal 'user-error (list (format "%s is not a major mode" (alist-get 'mode args)))))
       ;; the buffer is made after the argument checks, so a refused call
       ;; leaves nothing behind
       (setq buf (generate-new-buffer " *efrit-probe*"))
       (unwind-protect
-          (let ((form `(let ((,calls-var nil))
-                         (cons (condition-case err
-                                   (list 'value ,(efrit-tool-probe--form command call-args stubs calls-var))
-                                 (quit (list 'quit nil))
-                                 (error (list 'error err)))
-                               ,calls-var)))
-                (outcome nil) (observed nil))
+          (let* ((call (if call-args
+                           `(apply #',command (list ,@call-args))
+                         `(let ((this-command ',command) (last-command this-command))
+                            (call-interactively #',command))))
+                 ;; The form the user approves and the inspector reads
+                 ;; names the command; the `call-interactively' is this
+                 ;; tool's own and the inspector refuses it by name, so
+                 ;; an interactive run is shown as (COMMAND) and the
+                 ;; real call runs when the shown form comes back unedited
+                 (wrap (lambda (c)
+                         `(let ((,calls-var nil))
+                            (cons (condition-case err
+                                      (list 'value ,(efrit-tool-probe--form c stubs calls-var))
+                                    (quit (list 'quit nil))
+                                    (error (list 'error err)))
+                                  ,calls-var))))
+                 (form (funcall wrap call))
+                 (shown (if call-args form (funcall wrap (list command))))
+                 (outcome nil) (observed nil))
             (with-current-buffer buf
               (when mode (delay-mode-hooks (funcall mode)))
               (insert text)
@@ -359,11 +417,11 @@ hangs; use `args' to pass what the prompt would have read."
                     (efrit-eval-observe
                      (lambda ()
                        (setq outcome
-                             (if (bound-and-true-p efrit-sandbox-enabled)
-                                 (efrit-sandbox-eval-form
-                                  form
-                                  (lambda (f) (efrit-tools--call-with-input-blocked (lambda () (eval f t)))))
-                               (efrit-tools--call-with-input-blocked (lambda () (eval form t))))))))
+                             (efrit-tool-lisp-dev--run-guarded
+                              shown
+                              (lambda (f)
+                                (efrit-tools--call-with-input-blocked
+                                 (lambda () (eval (if (equal f shown) form f) t)))))))))
               (let* ((result (car outcome))
                      (calls (reverse (cdr outcome)))
                      (after (buffer-substring-no-properties (point-min) (point-max))))

@@ -209,9 +209,12 @@ it before answering the pending replies)."
   (when (and (eq (efrit-sync-link-state link) 'reconnecting)
              (not (efrit-sync-link-user-closed link)))
     (efrit-log 'info "efrit-sync: reconnecting to %s" (efrit-sync-link-name link))
-    ;; the device is paired by now: a plain handshake with the same key
+    ;; the device is paired by now: a plain handshake with the same key,
+    ;; and the same host behind it
     (let ((hs (efrit-sync-auth-client-handshake)))
       (setf (efrit-sync-client-handshake-key hs) (efrit-sync-link-key link)
+            (efrit-sync-client-handshake-expected-host-id hs)
+            (or (efrit-sync-link-host-id link) (efrit-sync-auth-known-host (efrit-sync-link-name link)))
             (efrit-sync-link-handshake link) hs))
     (condition-case err
         (efrit-sync-peer--open link)
@@ -334,6 +337,9 @@ itself after a pause (`efrit-sync-reconnect').  The state changes
 before the pending replies are answered, so a reply handler that
 asks again sees `reconnecting' or `closed', never `ready' over a
 dead process."
+  ;; a `bye' whose reason is JSON null arrives as `:null': the reason
+  ;; is matched as a string below, after the transport is gone
+  (setq reason (format "%s" reason))
   (unless (eq (efrit-sync-link-state link) 'closed)
     (efrit-sync-peer--cancel-timers link)
     (efrit-sync-peer--tear-down link)
@@ -426,6 +432,11 @@ the host too, so HOST may be empty then.  Once connected,
                                                   (local (list :local t))
                                                   (t (list :host host :forwarded t))))))
     (with-current-buffer (efrit-sync-link-inbox link) (set-buffer-multibyte nil))
+    ;; a link this device connected to before belongs to one host: a
+    ;; challenge naming another is refused (`efrit-sync-auth-forget-host'
+    ;; when the host made a new key on purpose)
+    (setf (efrit-sync-client-handshake-expected-host-id (efrit-sync-link-handshake link))
+          (efrit-sync-auth-known-host host))
     (push link efrit-sync-peer--links)
     (efrit-sync-peer--open link)
     link))
@@ -505,11 +516,19 @@ untracked chain would go on polling into the next attempt."
 ;;;; Reading
 
 (defun efrit-sync-peer--filter (link bytes)
+  "Bytes from the host: frame them, then handshake or dispatch each.
+The feed takes every complete frame out of the inbox at once, so an
+error in one frame must not cost the frames behind it: each is
+handled under its own `condition-case'."
   (condition-case err
       (dolist (frame (efrit-sync-wire-feed (efrit-sync-link-inbox link) bytes))
-        (if (eq (efrit-sync-link-state link) 'ready)
-            (efrit-sync-peer--dispatch link frame)
-          (efrit-sync-peer--handshake-step link frame)))
+        (condition-case err
+            (if (eq (efrit-sync-link-state link) 'ready)
+                (efrit-sync-peer--dispatch link frame)
+              (efrit-sync-peer--handshake-step link frame))
+          (efrit-sync-protocol-error (signal (car err) (cdr err)))
+          (error (efrit-log 'warn "efrit-sync: peer error on a %s frame: %s"
+                            (efrit-sync-wire-type frame) (error-message-string err)))))
     (efrit-sync-protocol-error (efrit-sync-peer--close link (format "protocol: %s" (cadr err))))
     (error (efrit-log 'warn "efrit-sync: peer error: %s" (error-message-string err)))))
 
@@ -527,6 +546,9 @@ untracked chain would go on polling into the next attempt."
                (efrit-sync-link-scopes link) (efrit-sync-client-handshake-scopes hs)
                (efrit-sync-link-handshake link) nil
                (efrit-sync-link-attempts link) 0)
+         ;; the first welcome names the host this link belongs to from now on
+         (unless (efrit-sync-auth-known-host (efrit-sync-link-name link))
+           (efrit-sync-auth-remember-host (efrit-sync-link-name link) (efrit-sync-link-host-id link)))
          (efrit-log 'info "efrit-sync: %s to %s as %s with %s" (if again "reconnected" "connected")
                     (efrit-sync-link-name link) (efrit-sync-link-identity link)
                     (string-join (efrit-sync-link-scopes link) " "))

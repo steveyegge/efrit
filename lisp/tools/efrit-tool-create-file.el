@@ -91,17 +91,24 @@ Returns a standard tool response with creation details."
           (push (format "Created directory: %s" (file-relative-name parent-dir (plist-get path-info :project-root)))
                 warnings))
 
-        ;; Write the file, through the visiting buffer if one exists
-        ;; (overwrite case), so the user's buffer and disk agree
-        (let ((w (efrit-file-write-string path content)))
+        ;; what undo_edit restores: the overwritten content, read as
+        ;; the user sees it; a new file is undone by deleting it
+        (let* ((previous-content (and (file-exists-p path) (efrit-file-read-string path)))
+               ;; Write the file, through the visiting buffer if one
+               ;; exists (overwrite case), so the user's buffer and
+               ;; disk agree
+               (w (efrit-file-write-string path content)))
           (when (eq (plist-get w :via) 'buffer)
             (push (format "Replaced contents of the live buffer visiting %s%s"
                           path-relative
                           (if (plist-get w :saved) " and saved" " (not saved)"))
-                  warnings)))
-
-        ;; Register with undo system (empty string for new files)
-        (efrit-undo-edit--register-edit path "")
+                  warnings))
+          (efrit-undo-edit--register-edit path previous-content
+                                          :new-content content
+                                          :created (null previous-content)
+                                          :sensitive (plist-get path-info :is-sensitive))
+          (when (and previous-content (plist-get path-info :is-sensitive))
+            (push "undo_edit cannot restore a sensitive file: its original content is not kept" warnings)))
         ;; Balance check for Lisp targets: tell the model now, not at load
         (when (string-match-p "\\.el\\'" path)
           (when-let* ((problem (efrit-lisp-syntax-problem content)))
@@ -138,9 +145,12 @@ Returns a standard tool response with creation details."
              warnings)))))))
 
 (defun efrit-tool-create-file--show (path)
-  "Display PATH in another window without selecting it; non-nil when shown."
+  "Display PATH in another window without selecting it; non-nil when shown.
+The file holds what the model wrote: its local variables are applied
+only when safe and an `eval:' cookie is never run."
   (condition-case err
-      (let* ((buf (find-file-noselect path))
+      (let* ((buf (let ((enable-local-variables :safe) (enable-local-eval nil))
+                    (find-file-noselect path)))
              (win (display-buffer buf '((display-buffer-reuse-window display-buffer-pop-up-window)
                                         (inhibit-same-window . t)))))
         (when (window-live-p win)

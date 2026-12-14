@@ -15,8 +15,8 @@
 ;; chat transport (efrit-api-stream) is built for server-sent events;
 ;; `url-retrieve' runs its callback inside a process filter, where a
 ;; prompt cannot read keys (the 2026-11-10 hang).  So: curl as a
-;; process, headers through a private config file, the body through a
-;; temp file, the callback from the sentinel.
+;; process, URL and headers through a private config file, the body
+;; through a temp file, the callback from the sentinel.
 ;;
 ;; `efrit-http-post-json' is the asynchronous call; it returns an
 ;; `efrit-http-request' for `efrit-http-cancel'.  `efrit-http-post-json-sync'
@@ -51,7 +51,8 @@
 
 (cl-defstruct (efrit-http-request (:constructor efrit-http-request--create))
   "One request in flight."
-  url process body-file config-file started callback cancelled label)
+  url process body-file config-file started callback cancelled label
+  (session-id nil))       ; `efrit-current-session-id' when the request left
 
 (defvar efrit-http--active nil
   "The `efrit-http-request's in flight.")
@@ -70,10 +71,15 @@ themselves ((NAME . VALUE) ...).  A function: called for the list."
    ((listp auth) auth)
    (t (error "efrit-http: bad auth %S" auth))))
 
-(defun efrit-http--write-config (headers)
-  "HEADERS in curl config syntax, in a private temp file; return its path."
-  (let ((file (make-temp-file "efrit-http-" nil ".cfg")))
+(defun efrit-http-write-curl-config (prefix url headers)
+  "URL and HEADERS in curl config syntax, in a private temp file; return its path.
+PREFIX names the temp file.  The URL goes here and not on the command
+line: a gateway URL can carry a key in its query string, and argv is
+readable by every process of the user (ps, /proc).  Both curl
+transports (this file and efrit-api-stream) write their config here."
+  (let ((file (make-temp-file prefix nil ".cfg")))
     (with-temp-file file
+      (insert (format "url = %s\n" (prin1-to-string url)))
       (dolist (h headers)
         (insert (format "header = %s\n" (prin1-to-string (format "%s: %s" (car h) (cdr h)))))))
     (set-file-modes file #o600)
@@ -116,46 +122,55 @@ body on success, ERROR a string otherwise (\"cancelled\" after
                               headers))
          (req (efrit-api-apply-transforms url all-headers body))
          (body-file (make-temp-file "efrit-http-body-" nil ".json"))
-         (config (efrit-http--write-config (plist-get req :headers)))
+         (config (efrit-http-write-curl-config "efrit-http-" (plist-get req :url) (plist-get req :headers)))
          (request (efrit-http-request--create :url (plist-get req :url)
                                               :body-file body-file :config-file config
                                               :started (current-time) :callback callback
-                                              :label (or label url)))
+                                              :label (or label url)
+                                              :session-id (bound-and-true-p efrit-current-session-id)))
          (out (generate-new-buffer " *efrit-http*" t)))
-    (with-temp-file body-file
-      (set-buffer-multibyte nil)
-      (insert (encode-coding-string (let ((b (plist-get req :body)))
-                                      (if (and content-type (stringp b)) b (json-encode b)))
-                                    'utf-8)))
-    (set-file-modes body-file #o600)
-    (efrit-log 'debug "http: POST %s" (efrit-http-request-label request))
-    (let* ((default-directory (if (file-directory-p default-directory)
-                                  default-directory
-                                temporary-file-directory))
-           (proc (make-process
-                  :name "efrit-http"
-                  :buffer out
-                  :command (list efrit-http-curl-program
-                                 "--silent" "--show-error" "--fail-with-body"
-                                 "--max-time" (number-to-string (or timeout efrit-http-timeout))
-                                 "--config" config
-                                 "--data-binary" (concat "@" body-file)
-                                 "--request" "POST"
-                                 (plist-get req :url))
-                  :connection-type 'pipe
-                  :coding 'utf-8-unix
-                  :noquery t
-                  :stderr nil
-                  :sentinel (lambda (p _event)
-                              (unless (process-live-p p)
-                                (let ((response (if (buffer-live-p out)
-                                                    (with-current-buffer out (buffer-string))
-                                                  "")))
-                                  (when (buffer-live-p out) (kill-buffer out))
-                                  (efrit-http--finish request (process-exit-status p) response)))))))
-      (setf (efrit-http-request-process request) proc)
-      (push request efrit-http--active)
-      request)))
+    ;; Until curl runs, nothing else deletes the files; the config
+    ;; holds the credentials, so a failure before or in `make-process'
+    ;; (curl missing, fork failure) must not leave it behind
+    (condition-case err
+        (progn
+          (with-temp-file body-file
+            (set-buffer-multibyte nil)
+            (insert (encode-coding-string (let ((b (plist-get req :body)))
+                                            (if (and content-type (stringp b)) b (json-encode b)))
+                                          'utf-8)))
+          (set-file-modes body-file #o600)
+          (efrit-log 'debug "http: POST %s" (efrit-http-request-label request))
+          (let* ((default-directory (if (file-directory-p default-directory)
+                                        default-directory
+                                      temporary-file-directory))
+                 (proc (make-process
+                        :name "efrit-http"
+                        :buffer out
+                        :command (list efrit-http-curl-program
+                                       "--silent" "--show-error" "--fail-with-body"
+                                       "--max-time" (number-to-string (or timeout efrit-http-timeout))
+                                       "--config" config
+                                       "--data-binary" (concat "@" body-file)
+                                       "--request" "POST")
+                        :connection-type 'pipe
+                        :coding 'utf-8-unix
+                        :noquery t
+                        :stderr nil
+                        :sentinel (lambda (p _event)
+                                    (unless (process-live-p p)
+                                      (let ((response (if (buffer-live-p out)
+                                                          (with-current-buffer out (buffer-string))
+                                                        "")))
+                                        (when (buffer-live-p out) (kill-buffer out))
+                                        (efrit-http--finish request (process-exit-status p) response)))))))
+            (setf (efrit-http-request-process request) proc)
+            (push request efrit-http--active)
+            request))
+      (error
+       (efrit-http--cleanup request)
+       (when (buffer-live-p out) (kill-buffer out))
+       (signal (car err) (cdr err))))))
 
 (defun efrit-http--finish (request status response)
   "Deliver REQUEST's outcome: curl exit STATUS and RESPONSE text."
@@ -179,9 +194,18 @@ body on success, ERROR a string otherwise (\"cancelled\" after
                         (error-message-string err))))))
 
 (defun efrit-http-cancel (&optional request)
-  "Cancel REQUEST, or every request in flight when nil.  Returns how many."
-  (interactive)
-  (let ((requests (if request (list request) (copy-sequence efrit-http--active))))
+  "Cancel REQUEST; returns how many requests were cancelled.
+REQUEST is an `efrit-http-request'; a session id (a string), for the
+requests that session's tools started; or `all', for every request in
+flight (what the interactive call does).  nil cancels nothing: a
+caller without a session must not end other sessions' requests."
+  (interactive (list 'all))
+  (let ((requests (cond
+                   ((efrit-http-request-p request) (list request))
+                   ((stringp request)
+                    (cl-remove-if-not (lambda (r) (equal (efrit-http-request-session-id r) request))
+                                      efrit-http--active))
+                   ((eq request 'all) (copy-sequence efrit-http--active)))))
     (dolist (r requests)
       (setf (efrit-http-request-cancelled r) t)
       (when-let* ((p (efrit-http-request-process r)))

@@ -71,7 +71,10 @@ budget comes back as its outline; the model reads a range of it next."
 ;;;; Outline of one file
 
 (defvar efrit-tool-outline--cache (make-hash-table :test 'equal)
-  "Canonical path -> (MTIME . OUTLINE), OUTLINE a list of (NAME KIND LINE).")
+  "Canonical path -> ((MTIME . TICK) . OUTLINE), OUTLINE a list of (NAME KIND LINE).
+TICK is the visiting buffer's `buffer-chars-modified-tick', nil when
+no buffer visits the file: an unsaved edit changes the outline while
+the file's mtime stands.")
 
 (defun efrit-tool-outline--mode-for (path)
   "The major mode `auto-mode-alist' gives PATH, or nil."
@@ -86,25 +89,32 @@ file of the project."
   (let* ((path (expand-file-name path))
          (attrs (file-attributes path))
          (mtime (and attrs (file-attribute-modification-time attrs)))
+         (buf (find-buffer-visiting path))
+         (key (cons mtime (and buf (buffer-chars-modified-tick buf))))
          (cached (gethash path efrit-tool-outline--cache)))
-    (if (and cached (equal (car cached) mtime))
+    (if (and cached (equal (car cached) key))
         (cdr cached)
       (let ((outline
              (condition-case nil
-                 (let ((buf (find-buffer-visiting path)))
-                   (if buf
-                       (with-current-buffer buf (efrit-tool-outline--imenu-here))
-                     (with-temp-buffer
-                       (insert-file-contents path)
-                       (setq buffer-file-name path)
-                       (delay-mode-hooks
-                         (let ((mode (efrit-tool-outline--mode-for path)))
-                           (when mode (funcall mode))))
-                       (prog1 (efrit-tool-outline--imenu-here)
-                         (setq buffer-file-name nil)
-                         (set-buffer-modified-p nil)))))
+                 (if buf
+                     (with-current-buffer buf (efrit-tool-outline--imenu-here))
+                   (with-temp-buffer
+                     (insert-file-contents path)
+                     ;; the name is set for the mode's sake only; it
+                     ;; comes off again however the mode or imenu
+                     ;; ends, or `kill-buffer' asks about a modified
+                     ;; file buffer and the turn stops on the question
+                     (unwind-protect
+                         (progn
+                           (setq buffer-file-name path)
+                           (delay-mode-hooks
+                             (let ((mode (efrit-tool-outline--mode-for path)))
+                               (when mode (funcall mode))))
+                           (efrit-tool-outline--imenu-here))
+                       (setq buffer-file-name nil)
+                       (set-buffer-modified-p nil))))
                (error nil))))
-        (puthash path (cons mtime outline) efrit-tool-outline--cache)
+        (puthash path (cons key outline) efrit-tool-outline--cache)
         outline))))
 
 (defun efrit-tool-outline--imenu-here ()
@@ -156,7 +166,9 @@ the content would not fit in what remains of the budget."
                        (buf (find-buffer-visiting path))
                        (content (if buf
                                     (with-current-buffer buf
-                                      (buffer-substring-no-properties (point-min) (point-max)))
+                                      (save-restriction
+                                        (widen)
+                                        (buffer-substring-no-properties (point-min) (point-max))))
                                   (with-temp-buffer (insert-file-contents path) (buffer-string))))
                        (len (length content)))
                   (if (<= len remaining)

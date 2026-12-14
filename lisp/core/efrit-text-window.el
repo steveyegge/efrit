@@ -52,7 +52,8 @@ slack."
 (cl-defun efrit-text-window (&key (start (point)) (end start)
                                   (chars efrit-text-window-chars)
                                   (ratio efrit-text-window-ratio)
-                                  (buffer (current-buffer)))
+                                  (buffer (current-buffer))
+                                  bounds)
   "The text around START..END of BUFFER within CHARS characters.
 Returns a plist: :before and :after are the strings on each side,
 whole lines only; :before-cut and :after-cut say whether that side
@@ -63,12 +64,21 @@ included and not counted.
 RATIO of CHARS goes before START.  If the text before START is
 shorter than its share, the text after END gets the rest, and the
 other way round.  A side that does not fit loses its partial boundary
-line, so the model never sees half a line."
+line, so the model never sees half a line.
+
+BOUNDS, a cons (MIN . MAX), confines the window to that part of the
+buffer; without it the whole buffer counts, whatever narrowing is in
+effect (the region source once narrowed to the region and got text
+from outside it)."
   (with-current-buffer buffer
     (save-restriction
       (widen)
-      (let* ((before-len (- start (point-min)))
-             (after-len (- (point-max) end))
+      (let* ((lower (max (point-min) (or (car bounds) (point-min))))
+             (upper (min (point-max) (or (cdr bounds) (point-max))))
+             (start (min (max start lower) upper))
+             (end (min (max end start) upper))
+             (before-len (- start lower))
+             (after-len (- upper end))
              (want-before (floor (* chars ratio)))
              (want-after (- chars want-before))
              before-take after-take)

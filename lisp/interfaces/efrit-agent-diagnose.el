@@ -31,6 +31,7 @@
 (require 'efrit-config)
 (require 'efrit-common)
 (require 'efrit-pill)
+(require 'efrit-ui-helpers)   ; efrit-preview-mode, the popup's parent mode
 
 (declare-function efrit-vcs-root "efrit-vcs")
 (declare-function efrit-vcs-branch "efrit-vcs")
@@ -46,7 +47,6 @@
 (declare-function efrit-session-persist--get-file-path "efrit-session-persist")
 (declare-function efrit-sandbox-store-file "efrit-sandbox-store")
 (declare-function efrit-last-error-list "efrit-tool-last-error")
-(declare-function efrit-show-popup "efrit-ui-helpers")
 (declare-function efrit-agent-buffer-for "efrit-agent-core")
 (defvar efrit-agent--repl-session)
 (defvar efrit-agent--waiting)
@@ -154,8 +154,16 @@
   (pcase severity
     ('ok 'efrit-diagnose-ok) ('warning 'efrit-diagnose-warning) ('blocked 'efrit-diagnose-blocked) (_ 'shadow)))
 
+(defconst efrit-agent-diagnose-private-labels
+  '("Endpoint" "Session" "Session file" "Sandbox store" "Last Emacs error")
+  "Rows whose detail is elided from the shareable report.
+The endpoint names a private gateway, the session id and the file
+names identify the machine, the error text can quote anything.  An
+explicit set: a rule by label text shared every new row by default.")
+
 (defun efrit-agent-diagnose-text (rows &optional shareable)
-  "ROWS as text.  With SHAREABLE, home directories and error text are elided."
+  "ROWS as text.  With SHAREABLE, home directories are shortened and
+the rows in `efrit-agent-diagnose-private-labels' are elided."
   (mapconcat (lambda (r)
                (pcase-let ((`(,label ,severity ,detail) r))
                  (format "%-18s %s %s" label
@@ -164,17 +172,42 @@
                                        :strong (eq severity 'blocked)))
                          (if shareable
                              (replace-regexp-in-string (regexp-quote (expand-file-name "~")) "~"
-                                                       (if (string-match-p "error" label) "(elided)" detail) t t)
+                                                       (if (member label efrit-agent-diagnose-private-labels)
+                                                           "(elided)"
+                                                         detail)
+                                                       t t)
                            detail))))
              rows "\n"))
 
-(defvar-local efrit-agent-diagnose--rows nil)
+(defvar-local efrit-agent-diagnose--rows nil
+  "The rows the diagnose popup shows; set after its mode is in place.")
+
+(defvar-local efrit-agent-diagnose--target nil
+  "What the diagnose popup describes (a buffer or a session id), for `g'.")
 
 (defun efrit-agent-diagnose-copy ()
   "Copy a shareable report of the rows shown."
   (interactive)
   (kill-new (substring-no-properties (efrit-agent-diagnose-text efrit-agent-diagnose--rows t)))
-  (message "efrit: report copied (home paths shortened, error text elided)"))
+  (message "efrit: report copied (home paths shortened; endpoint, session and error text elided)"))
+
+(defun efrit-agent-diagnose-refresh ()
+  "Diagnose the same session again."
+  (interactive)
+  (efrit-agent-diagnose efrit-agent-diagnose--target))
+
+(defvar efrit-diagnose-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "w") #'efrit-agent-diagnose-copy)
+    (define-key map (kbd "g") #'efrit-agent-diagnose-refresh)
+    map)
+  "Keys of the diagnose popup: w copies the report, g refreshes.")
+
+(define-derived-mode efrit-diagnose-mode efrit-preview-mode "Efrit-Diagnose"
+  "The diagnose popup.  Its own mode: `local-set-key' in the shared
+`efrit-preview-mode' buffer wrote w and g into every efrit popup's
+map, and on the first open the mode change wiped them.
+\\{efrit-diagnose-mode-map}")
 
 ;;;###autoload
 (defun efrit-agent-diagnose (&optional buffer-or-id)
@@ -187,21 +220,24 @@ shareable report, `g' refreshes, `q' closes."
                (t (progn (require 'efrit-session-persist)
                          (completing-read "Session: "
                                           (mapcar #'car (efrit-session-persist-list)) nil t))))))
-  (require 'efrit-ui-helpers)
   (let* ((rows (efrit-agent-diagnose-collect buffer-or-id))
          (blocked (cl-count 'blocked rows :key #'cadr))
-         (warnings (cl-count 'warning rows :key #'cadr)))
+         (warnings (cl-count 'warning rows :key #'cadr))
+         (name "*efrit diagnose*"))
     (efrit-show-popup
-     "*efrit diagnose*"
+     name
      (lambda ()
-       (setq efrit-agent-diagnose--rows rows)
        (insert (propertize (format "efrit session diagnosis: %d blocking, %d warning%s\n"
                                    blocked warnings (if (= warnings 1) "" "s"))
                            'face 'bold)
                (propertize "w copies a shareable report · g refreshes · q closes\n\n" 'face 'shadow)
-               (efrit-agent-diagnose-text rows) "\n")
-       (local-set-key (kbd "w") #'efrit-agent-diagnose-copy)
-       (local-set-key (kbd "g") (lambda () (interactive) (efrit-agent-diagnose buffer-or-id)))))
+               (efrit-agent-diagnose-text rows) "\n"))
+     'efrit-diagnose-mode)
+    ;; after the popup set its mode: the mode change kills the
+    ;; buffer's local variables, so a value set in the thunk was lost
+    (with-current-buffer name
+      (setq efrit-agent-diagnose--rows rows
+            efrit-agent-diagnose--target buffer-or-id))
     rows))
 
 (declare-function efrit-session-persist-list "efrit-session-persist")

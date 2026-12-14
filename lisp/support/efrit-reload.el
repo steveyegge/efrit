@@ -67,9 +67,12 @@ a fix to the reloader takes effect in the same invocation.")
                features)))
 
 (defun efrit-reload--library-file (feature)
-  "The file FEATURE was loaded from, sans extension, or nil."
-  (let ((file (or (locate-library (symbol-name feature))
-                  (symbol-file feature 'provide))))
+  "The file FEATURE was loaded from, sans extension, or nil.
+The loaded copy first: `locate-library' returns the first copy on
+`load-path', which with a shadowing install (an old package.el or :vc
+copy ahead of the checkout) is not the one that is running."
+  (let ((file (or (symbol-file feature 'provide)
+                  (locate-library (symbol-name feature)))))
     (and file (file-name-sans-extension file))))
 
 (defun efrit-reload--source-file (feature)
@@ -151,10 +154,25 @@ reloader turns the ones that were on back on."
 
 (defun efrit-reload--unbind-keymaps ()
   "Make every efrit keymap variable void so its defvar runs on reload.
-Returns the symbols, for `efrit-reload--rebind-keymaps'."
-  (let ((syms (efrit-reload-keymap-variables)))
-    (dolist (sym syms) (makunbound sym))
-    syms))
+Returns an alist (SYMBOL . OLD-MAP): the symbols for
+`efrit-reload--rebind-keymaps', the maps for
+`efrit-reload--restore-void-keymaps'."
+  (let ((snapshot (mapcar (lambda (sym) (cons sym (symbol-value sym)))
+                          (efrit-reload-keymap-variables))))
+    (dolist (entry snapshot) (makunbound (car entry)))
+    snapshot))
+
+(defun efrit-reload--restore-void-keymaps (snapshot)
+  "Give back its old map to every variable in SNAPSHOT that is still void.
+A feature whose load failed, or a C-g before it was reached, left its
+map unbound; the stale map worked before the reload and must keep
+working after it.  Returns the symbols restored."
+  (let ((restored nil))
+    (dolist (entry snapshot)
+      (unless (boundp (car entry))
+        (set (car entry) (cdr entry))
+        (push (car entry) restored)))
+    restored))
 
 (defun efrit-reload-option-defaults ()
   "Alist of (SYMBOL . DEFAULT-VALUE) for every efrit user option.
@@ -299,7 +317,8 @@ re-run either)."
                       (cl-incf loaded))
                   (error
                    (push (cons feature (error-message-string err)) failed)))))))
-        (efrit-reload--rebind-keymaps maps)
+        (efrit-reload--restore-void-keymaps maps)
+        (efrit-reload--rebind-keymaps (mapcar #'car maps))
         (setq reset (efrit-reload--refresh-changed-defaults defaults))
         (setq modes-on (efrit-reload--restore-global-minor-modes modes))
         (efrit-reload--upgrade-sessions))

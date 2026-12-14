@@ -65,21 +65,22 @@ Returns a list of relative paths, or nil when ROOT is not a project."
 
 ;;; Directory-based file listing
 
-(defun efrit-tool-project-files--dir-recursive (root pattern max-depth include-hidden)
+(defun efrit-tool-project-files--dir-recursive (root pattern max-depth include-hidden &optional relative-to)
   "List files using directory traversal.
 ROOT is the starting directory.
-PATTERN is an optional glob filter.
+PATTERN is an optional glob filter, matched against each path relative
+to RELATIVE-TO (default ROOT), as the project.el listing matches it.
 MAX-DEPTH limits recursion depth.
 INCLUDE-HIDDEN when non-nil includes dotfiles.
 Returns a list of absolute paths."
   (let ((files '())
         (regex (when pattern (wildcard-to-regexp pattern))))
     (efrit-tool-project-files--collect-files
-     root root 0 max-depth include-hidden regex files)))
+     root (or relative-to root) 0 max-depth include-hidden regex files)))
 
 (defun efrit-tool-project-files--collect-files (dir root depth max-depth include-hidden regex files)
   "Recursively collect files from DIR.
-ROOT is the project root.
+ROOT is the directory the pattern's paths are relative to.
 DEPTH is the current depth, MAX-DEPTH is the limit.
 INCLUDE-HIDDEN controls dotfile inclusion.
 REGEX is the optional file pattern filter.
@@ -99,10 +100,13 @@ FILES is accumulated result (modified in place, returns new list)."
                   (setq files (efrit-tool-project-files--collect-files
                                entry root (1+ depth) max-depth
                                include-hidden regex files)))
-                 ;; File - check pattern and add
+                 ;; File - check pattern and add.  The pattern matches
+                 ;; the path relative to ROOT, as the project.el branch
+                 ;; matches it: "lisp/*.el" then means the same thing
+                 ;; whichever branch answers
                  ((file-regular-p entry)
                   (when (or (null regex)
-                            (string-match-p regex name))
+                            (string-match-p regex (file-relative-name entry root)))
                     (push entry files))))))))
       (file-error
        ;; Skip directories we can't read
@@ -173,9 +177,11 @@ Returns a standard tool response with file listing."
                          (lambda (f) (file-in-directory-p f root-dir))
                          (mapcar (lambda (f) (expand-file-name f project-root))
                                  project-files)))
-          ;; Fall back to directory traversal
+          ;; Fall back to directory traversal; inside the project the
+          ;; pattern is relative to the project root, as above
           (setq files (efrit-tool-project-files--dir-recursive
-                       root pattern max-depth include-hidden))
+                       root pattern max-depth include-hidden
+                       (and in-project project-root)))
           (when (not (eq project-type 'git))
             (push ".gitignore not available (not a git repo)" warnings))
           (when (and (eq project-type 'git) (not in-project))

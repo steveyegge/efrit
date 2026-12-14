@@ -91,8 +91,8 @@
   "SESSION's API history as plain text, roles marked, cut to `efrit-handoff-max-chars' from the front."
   (let ((parts nil))
     (dolist (m (efrit-repl-session-api-messages session))
-      (let* ((role (efrit-repl-session--block-get m "role"))
-             (content (efrit-repl-session--block-get m "content"))
+      (let* ((role (efrit-content-block-get m "role"))
+             (content (efrit-content-block-get m "content"))
              (text (string-trim
                     (if (stringp content)
                         (if (string-match "</editor-context>\n*" content) (substring content (match-end 0)) content)

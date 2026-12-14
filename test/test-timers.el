@@ -13,6 +13,7 @@
   `(let* ((efrit-data-directory (make-temp-file "efrit-timers" t))
           (efrit-timers--list nil) (efrit-timers--loaded nil)
           (efrit-timers--file-mtime nil) (efrit-timers--base-ids nil) (efrit-timers--removed nil)
+          (efrit-timers--read-failures 0) (efrit-timers--dirty nil)
           (efrit-timers--poll nil)
           (efrit-timers-start-turn-function nil)
           (efrit-timers-queued-p-function nil)
@@ -170,28 +171,36 @@ the other's write."
         (should (equal '(4) (mapcar (lambda (tm) (plist-get tm :id)) (efrit-timers-list))))))))
 
 (ert-deftest test-timers-chain-bound ()
-  "A one-shot the model sets from a timer's turn records the chain depth;
-past `efrit-timers-chain-max' it is refused; a user's timer or a
-repeating one is not bound; nil removes the bound."
+  "A timer the model sets from a timer's turn records the chain depth,
+repeating ones included; past `efrit-timers-chain-max' every kind is
+refused; a user's timer is not bound; nil removes the bound."
   (test-timers--with-store
     (let ((efrit-timers-chain-max 2) (now (float-time)))
       ;; a user's turn (no chain): a plain one-shot
       (should-not (plist-get (efrit-timers-set "s1" "a" (list :at (+ now 600)) "model") :chain))
       ;; the turn that timer started: depth 1
       (let ((efrit-timers-current-chain 1))
-        (should (= 2 (plist-get (efrit-timers-set "s1" "b" (list :at (+ now 600)) "model") :chain))))
-      (let ((efrit-timers-current-chain 2))
+        (should (= 2 (plist-get (efrit-timers-set "s1" "b" (list :at (+ now 600)) "model") :chain)))
+        (should (= 2 (plist-get (efrit-timers-set "s1" "b2" (list :every 600) "model") :chain))))
+      (let ((efrit-timers-current-chain 2) (efrit-timers-max-per-session 20))
         (should-error (efrit-timers-set "s1" "c" (list :at (+ now 600)) "model"))
-        ;; the user and a schedule are not bound
+        ;; a schedule from a timer turn is a follow_up that repeats:
+        ;; bound the same way, in both forms the tool takes
+        (should-error (efrit-timers-set "s1" "e" (list :every 600) "model"))
+        (should-error (efrit-timers-set "s1" "e" (list :daily "07:30") "model"))
+        (let ((efrit-current-session-id "s1"))
+          (should-error (efrit-timers-handle-schedule '(("every" . 60) ("text" . "poll")))))
+        ;; the user is not bound
         (should (efrit-timers-set "s1" "d" (list :at (+ now 600)) nil))
-        (should (efrit-timers-set "s1" "e" (list :every 600) "model"))
+        (should (efrit-timers-set "s1" "d2" (list :every 600) nil))
         (let ((efrit-timers-chain-max nil))
           (should (efrit-timers-set "s1" "f" (list :at (+ now 600)) "model")))))))
 
 (ert-deftest test-timers-validation-and-broken-file ()
   "A bad spec is refused before anything is written; an unreadable file
-is moved aside and the timers start empty instead of being lost at the
-next save; an invalid timer in the file is skipped by the poll."
+is left for two more reads, then moved aside, and the timers start
+empty instead of being lost at the next save; an invalid timer in the
+file is skipped by the poll."
   (test-timers--with-store
     (let ((now (float-time)))
       (should-error (efrit-timers-set "s1" "x" (list :at (- now 10))))
@@ -205,7 +214,14 @@ next save; an invalid timer in the file is skipped by the poll."
       (with-temp-file (efrit-timers-file) (insert "{not json"))
       (setq efrit-timers--loaded nil)
       (should (null (efrit-timers-list)))
+      ;; one failed read keeps the file: a sync tool may still be writing it
+      (should (file-exists-p (efrit-timers-file)))
+      (should-not (file-exists-p (concat (efrit-timers-file) ".broken")))
+      (should (null (efrit-timers-list)))
+      (should (file-exists-p (efrit-timers-file)))
+      (should (null (efrit-timers-list)))
       (should (file-exists-p (concat (efrit-timers-file) ".broken")))
+      (should-not (file-exists-p (efrit-timers-file)))
       ;; a timer with a malformed spec in the file: listed, never due
       (with-temp-file (efrit-timers-file)
         (insert (json-serialize `((version . 1)

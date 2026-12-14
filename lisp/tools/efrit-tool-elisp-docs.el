@@ -80,11 +80,21 @@ Returns a string like \"(ARG1 ARG2 &optional ARG3)\"."
   "Get the source file and line for SYMBOL of TYPE.
 Returns a plist (:file FILE :line LINE) or nil."
   (condition-case nil
-      (let ((location
-             (pcase type
-               ('function (find-function-noselect symbol t))
-               ('variable (find-variable-noselect symbol))
-               ('face (find-face-definition symbol)))))
+      (let* ((before (buffer-list))
+             ;; the finders visit the library with `find-file-noselect':
+             ;; a read tool's visit, no local `eval', no prompts; the
+             ;; buffer made here goes afterwards.  A face goes through
+             ;; `find-definition-noselect': `find-face-definition' is
+             ;; the command, it switches the user's window to the file
+             (location
+              (let ((enable-local-variables :safe)
+                    (enable-local-eval nil)
+                    (large-file-warning-threshold nil)
+                    (revert-without-query '("")))
+                (pcase type
+                  ('function (find-function-noselect symbol t))
+                  ('variable (find-variable-noselect symbol))
+                  ('face (find-definition-noselect symbol 'defface))))))
         (when (and location (consp location))
           (let* ((buffer (car location))
                  (pos (cdr location))
@@ -95,7 +105,9 @@ Returns a plist (:file FILE :line LINE) or nil."
                 (when (and pos (numberp pos))
                   (save-excursion
                     (goto-char pos)
-                    (setq line (line-number-at-pos))))))
+                    (setq line (line-number-at-pos)))))
+              (unless (memq buffer before)
+                (kill-buffer buffer)))
             (when file
               (list :file file :line line)))))
     (error nil)))

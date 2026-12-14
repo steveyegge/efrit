@@ -56,17 +56,33 @@ the file is outside any; from a tool that would hang the turn."
 
 ;;;; Helpers
 
+(defun efrit-tool-navigate--path (file tool)
+  "FILE resolved and checked as a read for TOOL; it must exist."
+  (let ((path (efrit-resolve-path-simple file 'read tool)))
+    (unless (file-exists-p path)
+      (signal 'user-error (list (format "No such file: %s" file))))
+    path))
+
 (defun efrit-tool-navigate--buffer (file tool)
-  "A buffer visiting FILE (checked as a read for TOOL); nil path means the current buffer."
+  "A buffer visiting FILE (checked as a read for TOOL); nil path means the current buffer.
+The buffer stays: this is for `show_location', which shows it to the
+user.  The other tools go through `efrit-tool-navigate--with-buffer'."
   (if (or (null file) (string-empty-p file))
       (or (and (require 'efrit-context-sources nil t)
                (fboundp 'efrit-context-target-buffer)
                (efrit-context-target-buffer))
           (current-buffer))
-    (let ((path (efrit-resolve-path-simple file 'read tool)))
-      (unless (file-exists-p path)
-        (signal 'user-error (list (format "No such file: %s" file))))
-      (find-file-noselect path))))
+    (efrit-tool-visit-file-for-read (efrit-tool-navigate--path file tool))))
+
+(defun efrit-tool-navigate--with-buffer (file tool function)
+  "Call FUNCTION with a buffer visiting FILE current; nil FILE means the current buffer.
+FILE is checked as a read for TOOL and visited as a read tool must
+\(`efrit-tool-with-file-buffer': safe local variables only, no
+prompts); a buffer this call created is killed afterwards."
+  (if (or (null file) (string-empty-p file))
+      (with-current-buffer (efrit-tool-navigate--buffer nil tool)
+        (funcall function))
+    (efrit-tool-with-file-buffer (efrit-tool-navigate--path file tool) function)))
 
 (declare-function efrit-context-target-buffer "efrit-context-sources")
 
@@ -103,30 +119,31 @@ column to place point first, so the backend resolves the symbol in
 its scope."
   (efrit-tool-execute xref_references args
     (let* ((symbol (alist-get 'symbol args))
-           (file (alist-get 'file args))
-           (buf (efrit-tool-navigate--buffer file "xref_references")))
+           (file (alist-get 'file args)))
       (unless (and symbol (not (string-empty-p symbol)))
         (signal 'user-error (list "symbol is required")))
-      (with-current-buffer buf
-        (save-excursion
-          (when (alist-get 'line args)
-            (efrit-tool-navigate--goto (alist-get 'line args) (alist-get 'column args)))
-          (let* ((backend (xref-find-backend))
-                 (refs (condition-case err
-                           (if (and (eq backend 'etags) (not (bound-and-true-p tags-file-name))
-                                    (not (bound-and-true-p tags-table-list)))
-                               (signal 'user-error (list "the etags backend has no tags table; run visit-tags-table or use eglot/lsp"))
-                             (efrit-tool-navigate--no-prompts
-                               (xref-backend-references backend symbol)))
-                         (user-error (signal (car err) (cdr err)))
-                         (error (signal 'user-error (list (format "%s backend: %s" backend (error-message-string err)))))))
-                 (capped (efrit-tool-navigate--cap (mapcar #'efrit-tool-navigate--xref-item refs))))
-            (efrit-tool-success
-             `((backend . ,(format "%s" backend))
-               (symbol . ,symbol)
-               (count . ,(length refs))
-               (omitted . ,(cdr capped))
-               (references . ,(vconcat (car capped)))))))))))
+      (efrit-tool-navigate--with-buffer
+       file "xref_references"
+       (lambda ()
+         (save-excursion
+           (when (alist-get 'line args)
+             (efrit-tool-navigate--goto (alist-get 'line args) (alist-get 'column args)))
+           (let* ((backend (xref-find-backend))
+                  (refs (condition-case err
+                            (if (and (eq backend 'etags) (not (bound-and-true-p tags-file-name))
+                                     (not (bound-and-true-p tags-table-list)))
+                                (signal 'user-error (list "the etags backend has no tags table; run visit-tags-table or use eglot/lsp"))
+                              (efrit-tool-navigate--no-prompts
+                                (xref-backend-references backend symbol)))
+                          (user-error (signal (car err) (cdr err)))
+                          (error (signal 'user-error (list (format "%s backend: %s" backend (error-message-string err)))))))
+                  (capped (efrit-tool-navigate--cap (mapcar #'efrit-tool-navigate--xref-item refs))))
+             (efrit-tool-success
+              `((backend . ,(format "%s" backend))
+                (symbol . ,symbol)
+                (count . ,(length refs))
+                (omitted . ,(cdr capped))
+                (references . ,(vconcat (car capped))))))))))))
 
 ;;;; xref_apropos
 
@@ -135,22 +152,23 @@ its scope."
 ARGS: pattern (required, the backend's syntax: words for elisp and
 LSP, a regexp for etags); file (default the current buffer)."
   (efrit-tool-execute xref_apropos args
-    (let* ((pattern (alist-get 'pattern args))
-           (buf (efrit-tool-navigate--buffer (alist-get 'file args) "xref_apropos")))
+    (let ((pattern (alist-get 'pattern args)))
       (unless (and pattern (not (string-empty-p pattern)))
         (signal 'user-error (list "pattern is required")))
-      (with-current-buffer buf
-        (let* ((backend (xref-find-backend))
-               (defs (condition-case err
-                         (efrit-tool-navigate--no-prompts (xref-backend-apropos backend pattern))
-                       (error (signal 'user-error (list (format "%s backend: %s" backend (error-message-string err)))))))
-               (capped (efrit-tool-navigate--cap (mapcar #'efrit-tool-navigate--xref-item defs))))
-          (efrit-tool-success
-           `((backend . ,(format "%s" backend))
-             (pattern . ,pattern)
-             (count . ,(length defs))
-             (omitted . ,(cdr capped))
-             (definitions . ,(vconcat (car capped))))))))))
+      (efrit-tool-navigate--with-buffer
+       (alist-get 'file args) "xref_apropos"
+       (lambda ()
+         (let* ((backend (xref-find-backend))
+                (defs (condition-case err
+                          (efrit-tool-navigate--no-prompts (xref-backend-apropos backend pattern))
+                        (error (signal 'user-error (list (format "%s backend: %s" backend (error-message-string err)))))))
+                (capped (efrit-tool-navigate--cap (mapcar #'efrit-tool-navigate--xref-item defs))))
+           (efrit-tool-success
+            `((backend . ,(format "%s" backend))
+              (pattern . ,pattern)
+              (count . ,(length defs))
+              (omitted . ,(cdr capped))
+              (definitions . ,(vconcat (car capped)))))))))))
 
 ;;;; imenu_symbols
 
@@ -173,27 +191,28 @@ LSP, a regexp for etags); file (default the current buffer)."
   "The definitions of a file as imenu sees them, flattened, with lines.
 ARGS: file (default the current buffer)."
   (efrit-tool-execute imenu_symbols args
-    (let ((buf (efrit-tool-navigate--buffer (alist-get 'file args) "imenu_symbols")))
-      (with-current-buffer buf
-        (let* ((index (condition-case err
-                          (progn (setq imenu--index-alist nil)
-                                 (imenu--make-index-alist t))
-                        (error (signal 'user-error (list (format "imenu: %s" (error-message-string err)))))))
-               (flat (efrit-tool-navigate--flatten-imenu index))
-               (items (mapcar (lambda (e)
-                                (pcase-let ((`(,name ,kind ,pos) e))
-                                  (let ((line (save-excursion (goto-char pos) (line-number-at-pos))))
-                                    `((name . ,(substring-no-properties name))
-                                      (kind . ,(or kind "")) (line . ,line)
-                                      (text . ,(format "%s%s  line %d" (if kind (concat kind ": ") "") name line))))))
-                              (sort flat (lambda (a b) (< (nth 2 a) (nth 2 b))))))
-               (capped (efrit-tool-navigate--cap items)))
-          (efrit-tool-success
-           `((file . ,(or buffer-file-name (buffer-name)))
-             (mode . ,(symbol-name major-mode))
-             (count . ,(length items))
-             (omitted . ,(cdr capped))
-             (symbols . ,(vconcat (car capped))))))))))
+    (efrit-tool-navigate--with-buffer
+     (alist-get 'file args) "imenu_symbols"
+     (lambda ()
+       (let* ((index (condition-case err
+                         (progn (setq imenu--index-alist nil)
+                                (imenu--make-index-alist t))
+                       (error (signal 'user-error (list (format "imenu: %s" (error-message-string err)))))))
+              (flat (efrit-tool-navigate--flatten-imenu index))
+              (items (mapcar (lambda (e)
+                               (pcase-let ((`(,name ,kind ,pos) e))
+                                 (let ((line (save-excursion (goto-char pos) (line-number-at-pos))))
+                                   `((name . ,(substring-no-properties name))
+                                     (kind . ,(or kind "")) (line . ,line)
+                                     (text . ,(format "%s%s  line %d" (if kind (concat kind ": ") "") name line))))))
+                             (sort flat (lambda (a b) (< (nth 2 a) (nth 2 b))))))
+              (capped (efrit-tool-navigate--cap items)))
+         (efrit-tool-success
+          `((file . ,(or buffer-file-name (buffer-name)))
+            (mode . ,(symbol-name major-mode))
+            (count . ,(length items))
+            (omitted . ,(cdr capped))
+            (symbols . ,(vconcat (car capped))))))))))
 
 ;;;; treesit_info
 
@@ -218,47 +237,64 @@ ARGS: file (default the current buffer)."
       ,@(when with-text
           `((text . ,(truncate-string-to-width (treesit-node-text node t) 200 nil nil "…")))))))
 
-(defun efrit-tool-navigate--tree (node depth)
-  "NODE and its named children to DEPTH as nested alists."
+(defun efrit-tool-navigate--tree (node depth budget)
+  "NODE and its named children to DEPTH as nested alists.
+BUDGET is a one-element list holding how many more nodes may be
+listed; it is spent as the tree is built, and children past it are
+counted under `omitted' instead of listed.  A big file has hundreds
+of thousands of named nodes; the dispatcher would clip the result
+after all that work."
+  (cl-decf (car budget))
   (append (efrit-tool-navigate--node-alist node)
           (when (> depth 0)
-            `((children . ,(vconcat (mapcar (lambda (c) (efrit-tool-navigate--tree c (1- depth)))
-                                            (treesit-node-children node t))))))))
+            (let ((children nil) (omitted 0))
+              (dolist (child (treesit-node-children node t))
+                (if (> (car budget) 0)
+                    (push (efrit-tool-navigate--tree child (1- depth) budget) children)
+                  (cl-incf omitted)))
+              `((children . ,(vconcat (nreverse children)))
+                ,@(when (> omitted 0) `((omitted . ,omitted))))))))
 
 (defun efrit-tool-treesit-info (args)
   "The tree-sitter node at a position: its type, range, ancestors, children.
 ARGS: file (default the current buffer); line and column (default
 point); ancestors (default 3): how many parents to list; children
 (default t): list the named children; whole_tree (default nil): the
-whole tree to depth 20 instead."
+whole tree to depth 20 instead, at most `efrit-tool-navigate-max-results'
+nodes of it."
   (efrit-tool-execute treesit_info args
     (unless (and (fboundp 'treesit-available-p) (treesit-available-p))
       (signal 'user-error (list "this Emacs has no tree-sitter")))
-    (let ((buf (efrit-tool-navigate--buffer (alist-get 'file args) "treesit_info")))
-      (with-current-buffer buf
-        (unless (treesit-parser-list)
-          (signal 'user-error (list (format "no tree-sitter parser in %s (%s); the buffer needs a *-ts-mode"
-                                            (buffer-name) major-mode))))
-        (if (alist-get 'whole_tree args)
-            (efrit-tool-success
-             `((file . ,(or buffer-file-name (buffer-name)))
-               (tree . ,(efrit-tool-navigate--tree (treesit-buffer-root-node) 20))))
-          (save-excursion
-            (when (alist-get 'line args)
-              (efrit-tool-navigate--goto (alist-get 'line args) (alist-get 'column args)))
-            (let* ((node (treesit-node-at (point)))
-                   (up (or (alist-get 'ancestors args) 3))
-                   (ancestors (cl-loop for n = (treesit-node-parent node) then (treesit-node-parent n)
-                                       for i from 0 while (and n (< i up))
-                                       collect (efrit-tool-navigate--node-alist n)))
-                   (children (when (efrit-json-bool (if (assq 'children args) (alist-get 'children args) t))
-                               (mapcar (lambda (c) (efrit-tool-navigate--node-alist c t))
-                                       (treesit-node-children node t)))))
-              (efrit-tool-success
-               `((file . ,(or buffer-file-name (buffer-name)))
-                 (node . ,(efrit-tool-navigate--node-alist node t))
-                 (ancestors . ,(vconcat ancestors))
-                 (children . ,(vconcat children)))))))))))
+    (efrit-tool-navigate--with-buffer
+     (alist-get 'file args) "treesit_info"
+     (lambda ()
+       (unless (treesit-parser-list)
+         (signal 'user-error (list (format "no tree-sitter parser in %s (%s); the buffer needs a *-ts-mode"
+                                           (buffer-name) major-mode))))
+       (if (efrit-json-bool (alist-get 'whole_tree args))
+           (let* ((budget (list efrit-tool-navigate-max-results))
+                  (tree (efrit-tool-navigate--tree (treesit-buffer-root-node) 20 budget)))
+             (efrit-tool-success
+              `((file . ,(or buffer-file-name (buffer-name)))
+                (nodes . ,(- efrit-tool-navigate-max-results (max 0 (car budget))))
+                (omitted . ,(if (<= (car budget) 0) t :json-false))
+                (tree . ,tree))))
+         (save-excursion
+           (when (alist-get 'line args)
+             (efrit-tool-navigate--goto (alist-get 'line args) (alist-get 'column args)))
+           (let* ((node (treesit-node-at (point)))
+                  (up (or (alist-get 'ancestors args) 3))
+                  (ancestors (cl-loop for n = (treesit-node-parent node) then (treesit-node-parent n)
+                                      for i from 0 while (and n (< i up))
+                                      collect (efrit-tool-navigate--node-alist n)))
+                  (children (when (efrit-json-bool (if (assq 'children args) (alist-get 'children args) t))
+                              (mapcar (lambda (c) (efrit-tool-navigate--node-alist c t))
+                                      (treesit-node-children node t)))))
+             (efrit-tool-success
+              `((file . ,(or buffer-file-name (buffer-name)))
+                (node . ,(efrit-tool-navigate--node-alist node t))
+                (ancestors . ,(vconcat ancestors))
+                (children . ,(vconcat children)))))))))))
 
 ;;;; surrounding_context
 
@@ -275,7 +311,9 @@ whole tree to depth 20 instead."
 (defun efrit-tool-navigate--language-for (file)
   "The tree-sitter language a buffer visiting FILE would use, or nil.
 From `auto-mode-alist': the mode's name minus `-ts-mode'."
-  (when-let* ((mode (assoc-default file auto-mode-alist #'string-match-p)))
+  ;; an entry's value can be a list, (nil jka-compr) for a .gz: not a mode
+  (when-let* ((mode (assoc-default file auto-mode-alist #'string-match-p))
+              ((symbolp mode)))
     (let ((name (symbol-name mode)))
       (cond
        ((string-match "\\`\\(.+\\)-ts-mode\\'" name) (intern (match-string 1 name)))

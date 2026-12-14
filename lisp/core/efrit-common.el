@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'auth-source)
+(require 'cl-lib)
 ;; efrit-log will be required by modules that need it
 (declare-function efrit-log "efrit-log")
 (declare-function efrit-log-debug "efrit-log")
@@ -275,6 +276,28 @@ Handles both static strings and dynamic functions."
    (t "Unknown error")))
 
 ;;; Utilities
+
+(defconst efrit-base-major-modes '(fundamental-mode text-mode prog-mode special-mode)
+  "Major modes with no `derived-mode-parent' that a tool may still enter.")
+
+(defun efrit-major-mode-p (symbol)
+  "Non-nil when SYMBOL names a major mode this Emacs can enter.
+A mode name that comes from model text (a `mode' argument, a code
+fence's language) must not reach `funcall' unchecked: `cua-mode',
+`server-mode' and `kill-emacs' are all `fboundp'.  A major mode made
+by `define-derived-mode' carries a `derived-mode-parent'; the base
+modes are listed; a mode defined by hand counts when a file name maps
+to it.  Minor modes never qualify."
+  (and (symbolp symbol) symbol (fboundp symbol)
+       (not (memq symbol minor-mode-list))
+       (or (memq symbol efrit-base-major-modes)
+           (get symbol 'derived-mode-parent)
+           (cl-some (lambda (entry)
+                      (let ((mode (cdr entry)))
+                        (eq symbol (if (consp mode) (car mode) mode))))
+                    auto-mode-alist)
+           (rassq symbol major-mode-remap-alist))
+       t))
 
 (defun efrit-truncate-string (str max-length &optional mode)
   "Truncate STR to display within MAX-LENGTH.

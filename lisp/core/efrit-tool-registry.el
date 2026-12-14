@@ -39,6 +39,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'efrit-tool-spec)   ; the built-in names a registration may not take
 
 (declare-function efrit-log "efrit-log")
 
@@ -114,13 +115,9 @@ first in dispatch and the registration would never be reached."
   "The `efrit-registered-tool' called NAME, or nil."
   (cdr (assoc name efrit-tool-registry)))
 
-(declare-function efrit-tool-spec-get "efrit-tool-spec" (name))
-
 (defun efrit-tool-registry--builtin-p (name)
   "Non-nil if NAME is one of efrit's own tools (an `efrit-deftool')."
-  (and (fboundp 'efrit-tool-spec-get)
-       (efrit-tool-spec-get name)
-       t))
+  (and (efrit-tool-spec-get name) t))
 
 (defun efrit-tool-registry-schema ()
   "The registered tools as schema entries, in the shape of `efrit-tool-specs-schema'.
@@ -156,6 +153,9 @@ turn continues."
           (cond ((stringp result) result)
                 ((null result) "")
                 (t (format "%S" result))))
+      ;; the user said no at a sandbox prompt inside the tool: the
+      ;; dispatcher turns that into the denied result, not a failure
+      (efrit-sandbox-denied (signal (car err) (cdr err)))
       ((debug error)
        (when (fboundp 'efrit-log)
          (efrit-log 'warn "registered tool %s failed: %s" name (error-message-string err)))

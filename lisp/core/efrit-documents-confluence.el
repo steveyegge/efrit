@@ -155,7 +155,8 @@ file loads and again on `efrit-documents-confluence-register'."
            (hit (car (alist-get 'results result))))
       (or (alist-get 'id hit)
           (signal 'efrit-documents-error (list (format "no page titled %S in space %s" title space))))))
-   ((string-match "\\`tiny:\\(.+\\)\\'" id)
+   ;; the same key shape the URL matcher accepts: the marker may be the model's
+   ((string-match "\\`tiny:\\([A-Za-z0-9_-]+\\)\\'" id)
     ;; Tiny links redirect to the page; the API has no lookup for them,
     ;; but the redirect target carries pageId or /pages/ID.
     (let* ((url (format "%s/x/%s" (efrit-documents-confluence-base-url source) (match-string 1 id)))
@@ -164,6 +165,15 @@ file loads and again on `efrit-documents-confluence-register'."
                         (and resolved (not (string-match-p "\\`\\(title\\|tiny\\):" resolved)) resolved)))
           (signal 'efrit-documents-error (list (format "cannot resolve tiny link %s" url))))))
    (t id)))
+
+(defun efrit-documents-confluence--content-path (id)
+  "The API path of content ID (numeric), or signal `efrit-documents-error'.
+A `confluence:ID' reference is the model's text: a `?', `#' or `..'
+in it would rewrite the request."
+  (let ((id (format "%s" id)))
+    (unless (string-match-p "\\`[0-9]+\\'" id)
+      (signal 'efrit-documents-error (list (format "Confluence: %S is not a content id" id))))
+    (concat "/content/" (url-hexify-string id))))
 
 (defun efrit-documents-confluence--redirect-target (source url)
   "The Location a HEAD of URL redirects to, authenticated, or nil."
@@ -211,7 +221,7 @@ file loads and again on `efrit-documents-confluence-register'."
   (let ((id (efrit-documents-confluence--resolve-id source id)))
     (efrit-documents-confluence--doc
      source (efrit-documents-confluence--request
-             source (concat "/content/" id)
+             source (efrit-documents-confluence--content-path id)
              `(("expand" . ,efrit-documents-confluence--expand))))))
 
 (defun efrit-documents-confluence-storage-to-text (xhtml)
@@ -249,7 +259,7 @@ stay; shr renders the rest when libxml is available, else tags go."
 (cl-defmethod efrit-documents-source-fetch ((source efrit-document-source-confluence) id format)
   (let* ((id (efrit-documents-confluence--resolve-id source id))
          (content (efrit-documents-confluence--request
-                   source (concat "/content/" id)
+                   source (efrit-documents-confluence--content-path id)
                    `(("expand" . ,(concat "body.storage," efrit-documents-confluence--expand)))))
          (xhtml (or (alist-get 'value (alist-get 'storage (alist-get 'body content))) ""))
          (doc (efrit-documents-confluence--doc source content)))

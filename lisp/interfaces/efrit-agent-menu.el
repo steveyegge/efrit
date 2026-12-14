@@ -65,6 +65,7 @@
 
 (declare-function efrit-usage-indicator "efrit-usage")
 (declare-function efrit-repl-session-id "efrit-repl-session")
+(declare-function efrit-agent-settings-model-label "efrit-agent-settings" (&optional buffer))
 (defvar efrit-default-model)
 (defvar efrit-review-enabled)
 (defvar efrit-agent--instance)
@@ -84,7 +85,10 @@ Live: transient calls it on every redraw, so toggles show at once."
      (propertize (buffer-name) 'face 'bold)
      (format ": %s" (or status "no session"))
      (if queue (format ", %d queued" (length queue)) "")
-     (format "  ·  %s" (or (bound-and-true-p efrit-default-model) "model?"))
+     ;; this session's model (set per buffer from the header), not the default
+     (format "  ·  %s" (if (fboundp 'efrit-agent-settings-model-label)
+                           (efrit-agent-settings-model-label)
+                         (or (bound-and-true-p efrit-default-model) "model?")))
      (format "  ·  review %s" (if (bound-and-true-p efrit-review-enabled) "on" "off"))
      (if usage (format "  ·  %s" (substring-no-properties usage)) "")
      (if (and others (> others 0)) (format "  ·  %d other agent buffer%s (l)" others (if (= others 1) "" "s")) ""))))

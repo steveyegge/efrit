@@ -677,10 +677,15 @@ fire them)."
               (should (eq (alist-get :kind q) 'review))
               (should (string-match-p "still no" (alist-get :question q)))
               (should (member "Allow it this once" (alist-get :options q))))
-            ;; the session remembers it, with the batch signature
+            ;; the session remembers it, with the exact allowance key
+            ;; (tool, file and a digest of the input: the allowance is
+            ;; for the edit the user saw, not any edit to the file)
             (let ((meta (nth 3 (efrit-repl-session-pending-question session))))
               (should (eq (plist-get meta :kind) 'review))
-              (should (equal '("edit_file b.el") (plist-get meta :signature)))
+              (should (equal (efrit-review-batch-allowance-key
+                              (vector (test-review--tool-use "t2" "edit_file" '(("path" . "b.el")))))
+                             (plist-get meta :signature)))
+              (should (string-match-p "\\`edit_file b\\.el [0-9a-f]\\{12\\}\\'" (car (plist-get meta :signature))))
               ;; "allow" lets that batch through unreviewed, once
               (should (string-match-p "allows the action"
                                       (efrit-review-answer-escalation (efrit-repl-session-id session) meta "Allow it this once")))

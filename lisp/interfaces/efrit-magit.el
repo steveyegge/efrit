@@ -105,10 +105,15 @@ inside one hunk, else nil."
 
 (defun efrit-magit--send (shown api question)
   (require 'efrit-agent) (require 'efrit-agent-input) (require 'efrit-ui-helpers)
-  (efrit-brief-question-turn question)
-  (unless (efrit-submit shown api)
-    (efrit-brief-question-turn nil)
-    (user-error "efrit is busy; try again when the turn ends")))
+  (let ((started nil))
+    (unwind-protect
+        (progn (efrit-brief-question-turn question)
+               (setq started (efrit-submit shown api)))
+      ;; a started turn took the mark into its session; a busy session
+      ;; or a signal must not leave it armed for the next turn of any session
+      (efrit-brief-question-turn nil))
+    (unless started
+      (user-error "efrit is busy; try again when the turn ends"))))
 
 ;;;###autoload
 (defun efrit-magit (action &optional text)

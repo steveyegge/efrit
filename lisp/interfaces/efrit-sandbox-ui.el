@@ -283,43 +283,71 @@ always-ask lines stay excluded from it."
 
 (declare-function efrit-edit-in-buffer "efrit-ui-helpers")
 
+(defconst efrit-sandbox-ui--detail-cut-regexp "\n… \\[[0-9]+ more chars\\]\\'"
+  "The note `efrit-sandbox-eval--describe-form' ends a cut detail with.")
+
+(defun efrit-sandbox-ui--detail-cut-p (req)
+  "Non-nil when REQ's detail is the model's form cut short.
+The request carries only this text, so an edit would start from a
+truncated form: an unbalanced prefix fails to read after the user
+approved, and a prefix that happens to close early runs something
+neither party meant."
+  (let ((detail (efrit-sandbox-request-detail req)))
+    (and (stringp detail) (string-match-p efrit-sandbox-ui--detail-cut-regexp detail) t)))
+
 (defun efrit-sandbox-ui--editable-p ()
-  "Non-nil when the open request's input can be edited before allowing."
+  "Non-nil when the open request is of a kind whose input can be edited.
+The `e' suffix shows for these; `efrit-sandbox-ui--open-detail-cut-p'
+greys it out when the text to edit is cut short."
   (and efrit-sandbox-ui--request
        (efrit-sandbox-request-editable-p efrit-sandbox-ui--request)))
+
+(defun efrit-sandbox-ui--open-detail-cut-p ()
+  "Non-nil when the open request's detail is cut short (no edit possible)."
+  (and efrit-sandbox-ui--request
+       (efrit-sandbox-ui--detail-cut-p efrit-sandbox-ui--request)))
+
+(defun efrit-sandbox-ui--edit-label ()
+  "The `e' suffix's description: the action, or why it is greyed out."
+  (if (efrit-sandbox-ui--open-detail-cut-p)
+      "edit: not possible, the request holds the form cut short"
+    "edit the command / form, then run it once"))
 
 (defun efrit-sandbox-ui-edit-then-allow ()
   "Edit the shell line or the form of the open request, then allow it once.
 The tool runs what you wrote instead of what the model sent.  C-c C-k
 in the editor refuses the request (a cancelled edit is a no, not an
-escape that leaves the tool hanging)."
+escape that leaves the tool hanging); so does an editor that dies
+under the edit (its buffer killed), or any other error in it."
   (interactive)
   (require 'efrit-ui-helpers)
   (let* ((req efrit-sandbox-ui--request)
          (cap (efrit-sandbox-request-cap req))
-         (text (efrit-sandbox-request-detail req))
-         (edited (condition-case nil
-                     (efrit-edit-in-buffer
-                      ;; the elisp detail may carry a cut note; the form is
-                      ;; what the model sent, complete
-                      (if (eq cap 'elisp)
-                          (replace-regexp-in-string "\n… \\[[0-9]+ more chars\\]\\'" "" text)
-                        text)
-                      (pcase cap ('shell "the shell command") ('elisp "the Lisp form") (_ "the tool definition"))
-                      (pcase cap ('elisp 'emacs-lisp-mode) ('shell 'sh-mode) (_ 'js-json-mode)))
-                   (quit nil))))
-    (if (or (null edited) (string-empty-p (string-trim edited)))
-        (progn (message "Edit cancelled: request refused")
-               (efrit-sandbox-ui--choose nil))
-      (setf (efrit-sandbox-request-edited req) (string-trim-right edited))
-      (efrit-sandbox-ui--choose 'once))
-    ;; The editor ran in its own recursive edit, one level above the
-    ;; menu's.  Transient's post-exit hook fired during the first
-    ;; editor command, at the wrong depth, and did nothing; nobody is
-    ;; left to release the menu's wait (tour 2026-09-30: C-c C-c, then
-    ;; the tool hung).  Release it here; the depth guard makes this a
-    ;; no-op in the echo-area path and when the hook already did it.
-    (efrit-sandbox-ui--exit-recursive-edit)))
+         (text (efrit-sandbox-request-detail req)))
+    (unwind-protect
+        (let ((edited (condition-case err
+                          (if (efrit-sandbox-ui--detail-cut-p req)
+                              (progn (message "The form is cut short in this request; it cannot be edited")
+                                     nil)
+                            (efrit-edit-in-buffer
+                             text
+                             (pcase cap ('shell "the shell command") ('elisp "the Lisp form") (_ "the tool definition"))
+                             (pcase cap ('elisp 'emacs-lisp-mode) ('shell 'sh-mode) (_ 'js-json-mode))))
+                        (quit nil)
+                        (error (efrit-log 'warn "sandbox: the edit failed: %s" (error-message-string err))
+                               nil))))
+          (if (or (null edited) (string-empty-p (string-trim edited)))
+              (progn (message "Edit cancelled: request refused")
+                     (efrit-sandbox-ui--choose nil))
+            (setf (efrit-sandbox-request-edited req) (string-trim-right edited))
+            (efrit-sandbox-ui--choose 'once)))
+      ;; The editor ran in its own recursive edit, one level above the
+      ;; menu's.  Transient's post-exit hook fired during the first
+      ;; editor command, at the wrong depth, and did nothing; nobody is
+      ;; left to release the menu's wait (tour 2026-09-30: C-c C-c, then
+      ;; the tool hung).  Release it here; the depth guard makes this a
+      ;; no-op in the echo-area path and when the hook already did it.
+      (efrit-sandbox-ui--exit-recursive-edit))))
 
 (defun efrit-sandbox-ui-refuse-with-words ()
   "Refuse the open request and tell the model why, in a line of your own.
@@ -361,28 +389,58 @@ waiting until a key is pressed."
         (efrit-sandbox-ui--reopen-menu)
       (exit-recursive-edit))))
 
+(defcustom efrit-sandbox-ui-open-attempts 5
+  "How many times in a row the menu may fail to open before the echo area asks.
+A menu that fails to open the same way every time (a transient
+mismatch, an error in the heading) would otherwise be retried five
+times a second for as long as the request waits."
+  :type 'natnum
+  :group 'efrit-sandbox-ui)
+
+(defvar efrit-sandbox-ui--open-attempts 0
+  "Failed opens in a row of the menu for the request in `efrit-sandbox-ui--request'.")
+
+(defun efrit-sandbox-ui--open-menu (how)
+  "Open the request menu from a timer; HOW is \"open\" or \"reopen\" for the log.
+Only while the request is still pending at the depth of its wait.
+After `efrit-sandbox-ui-open-attempts' failures in a row the wait is
+released with the answer pending: `efrit-sandbox-ui--ask-with-menu'
+then asks in the echo area instead."
+  (when (and efrit-sandbox-ui--request
+             (eq efrit-sandbox-ui--answer 'pending)
+             efrit-sandbox-ui--depth
+             (= (recursion-depth) efrit-sandbox-ui--depth))
+    (condition-case err
+        (progn
+          (call-interactively #'efrit-sandbox-ask)
+          (setq efrit-sandbox-ui--open-attempts 0))
+      (error
+       (cl-incf efrit-sandbox-ui--open-attempts)
+       (efrit-log 'warn "sandbox: could not %s the prompt (attempt %d): %s"
+                  how efrit-sandbox-ui--open-attempts (error-message-string err))
+       (if (< efrit-sandbox-ui--open-attempts efrit-sandbox-ui-open-attempts)
+           (efrit-sandbox-ui--reopen-menu)
+         (efrit-log 'warn "sandbox: giving up on the menu; asking in the echo area")
+         (setq efrit-sandbox-ui--answer 'menu-failed)
+         (exit-recursive-edit))))))
+
 (defun efrit-sandbox-ui--reopen-menu ()
   "Put the request menu back after it closed without an answer."
   (when efrit-sandbox-ui--request
     (efrit-log 'info "sandbox: prompt for %s closed without an answer; reopening"
                (efrit-sandbox-describe-request efrit-sandbox-ui--request))
-    (run-at-time 0.2 nil
-                 (lambda ()
-                   (when (and efrit-sandbox-ui--request
-                              (eq efrit-sandbox-ui--answer 'pending)
-                              efrit-sandbox-ui--depth
-                              (= (recursion-depth) efrit-sandbox-ui--depth))
-                     (condition-case err
-                         (call-interactively #'efrit-sandbox-ask)
-                       (error (efrit-log 'warn "sandbox: could not reopen the prompt: %s"
-                                         (error-message-string err))
-                              (efrit-sandbox-ui--reopen-menu))))))))
+    (run-at-time 0.2 nil #'efrit-sandbox-ui--open-menu "reopen")))
 
-(defun efrit-sandbox-ui--define-menu ()
-  "Define `efrit-sandbox-ask' if transient is available.  Return non-nil on success."
-  (when (require 'transient nil t)
-    (unless (fboundp 'efrit-sandbox-ask)
-      (eval
+(defun efrit-sandbox-ui-show-grants ()
+  "Show the grants in force beside the menu, without selecting the listing.
+The menu still owns the keyboard: a selected listing invited a `q'
+to close it, and `q' in the menu aborts the turn."
+  (interactive)
+  (require 'efrit-permissions-ui)
+  (save-selected-window
+    (efrit-sandbox (efrit-sandbox-project-root))))
+
+(defconst efrit-sandbox-ui--menu-definition
        '(transient-define-prefix efrit-sandbox-ask ()
           "Allow the sandbox request?"
           [:description efrit-sandbox-ui--menu-description
@@ -396,8 +454,10 @@ waiting until a key is pressed."
             ("a" "any shell command, for this session" efrit-sandbox-ui-widen-to-any-shell
              :if efrit-sandbox-ui--shell-list-p)]
            ["Edit"
-            ("e" "edit the command / form, then run it once" efrit-sandbox-ui-edit-then-allow
-             :if efrit-sandbox-ui--editable-p)]
+            ("e" efrit-sandbox-ui-edit-then-allow
+             :description efrit-sandbox-ui--edit-label
+             :if efrit-sandbox-ui--editable-p
+             :inapt-if efrit-sandbox-ui--open-detail-cut-p)]
            ["Refuse"
             ("n" "no, the model continues without it"
              (lambda () (interactive) (efrit-sandbox-ui--choose nil)))
@@ -411,12 +471,21 @@ waiting until a key is pressed."
              :description efrit-sandbox-ui--toggle-label :transient t)
             ("y" "yank details to the kill ring" efrit-sandbox-ui-yank-details :transient t)
             ("b" "open details in a buffer" efrit-sandbox-ui-open-details :transient t)
-            ("l" "grants in force" (lambda () (interactive)
-                                     (require 'efrit-permissions-ui)
-                                     (efrit-sandbox (efrit-sandbox-project-root)))
-             :transient t)]])
-       t))
+            ("l" "grants in force" efrit-sandbox-ui-show-grants :transient t)]])
+  "The request menu, kept as data so a reload redefines it.
+Evaluated at load when transient is available: a definition guarded
+by `fboundp' alone survived `efrit-reload' with stale keys
+\(efrit-permissions-ui learned this with its own menus).")
+
+(defun efrit-sandbox-ui--define-menu ()
+  "Define `efrit-sandbox-ask' if transient is available.  Return non-nil on success."
+  (when (require 'transient nil t)
+    (unless (fboundp 'efrit-sandbox-ask)
+      (eval efrit-sandbox-ui--menu-definition t))
     (fboundp 'efrit-sandbox-ask)))
+
+(when (require 'transient nil t)
+  (eval efrit-sandbox-ui--menu-definition t))
 
 ;;; Answers from another Emacs (efrit-sync)
 ;;
@@ -479,7 +548,8 @@ reopens; the user can walk away and find the question still there.
 A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
   (setq efrit-sandbox-ui--request req
         efrit-sandbox-ui--answer 'pending
-        efrit-sandbox-ui--details-shown nil)
+        efrit-sandbox-ui--details-shown nil
+        efrit-sandbox-ui--open-attempts 0)
   (efrit-prompt-register-answerer #'efrit-sandbox-ui--answer-remotely
                                   (efrit-sandbox-ui--remote-options req)
                                   'sandbox (efrit-sandbox-ui--details-text req))
@@ -488,8 +558,11 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
         (progn
           (add-hook 'transient-post-exit-hook #'efrit-sandbox-ui--exit-recursive-edit)
           ;; Open the menu from the command loop, not from inside the
-          ;; tool's call stack: transient needs to be a command.
-          (run-at-time 0 nil (lambda () (call-interactively #'efrit-sandbox-ask)))
+          ;; tool's call stack: transient needs to be a command.  The
+          ;; same guarded opener as the reopen: a first open that
+          ;; failed left the tool in a recursive edit with no menu and
+          ;; nothing to bring one back.
+          (run-at-time 0 nil #'efrit-sandbox-ui--open-menu "open")
           (condition-case nil
               (recursive-edit)
             (quit (efrit-log 'info "sandbox: prompt refused with C-g") nil)))
@@ -498,6 +571,8 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
       (setq efrit-sandbox-ui--request nil)))
   (pcase efrit-sandbox-ui--answer
     ('pending nil)
+    ;; the menu would not open: ask the plain way
+    ('menu-failed (efrit-sandbox-ui--ask-in-echo-area req))
     ;; `w': the menu is gone, now ask for the words
     ('words (efrit-sandbox-ui--read-refusal-words req))
     (answer answer)))
@@ -514,7 +589,8 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
                        "[o]nce (this host allows one at a time)  [n]o  [N]o to all this turn  [q]abort turn  [?]details ")
                    (format "[o]nce  [s]ession  [p]roject %s  [n]o  [w]no, with words  [N]o to all this turn  [q]abort turn  [?]details "
                            (efrit-sandbox-abbreviate (efrit-sandbox-project-root)))))
-         (editable (efrit-sandbox-request-editable-p req))
+         (editable (and (efrit-sandbox-request-editable-p req)
+                        (not (efrit-sandbox-ui--detail-cut-p req))))
          (legend (if editable (concat legend "[e]dit then run once ") legend))
          (keys (append (if once-only '(?o ?n ?w ?N ?q ??) '(?o ?s ?p ?n ?w ?N ?q ??))
                        (and editable '(?e)))))
@@ -559,6 +635,9 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
                      (if (efrit-sandbox-ui-use-menu-p)
                          (efrit-sandbox-ui--ask-with-menu req)
                        (efrit-sandbox-ui--ask-in-echo-area req))))
+           ;; the menu may have widened the target (`a': any shell
+           ;; command); the outcome line names what is granted now
+           (what (efrit-sandbox-ui--scope-word req))
            ;; who decided, when it was not this keyboard (efrit-sync)
            (by (if-let* ((by (efrit-prompt-answered-by))) (format " — by %s" by) "")))
       (efrit-sandbox-ui--note

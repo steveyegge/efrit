@@ -43,6 +43,14 @@
   :type 'integer
   :group 'efrit-sync)
 
+(defcustom efrit-sync-max-handshake-frame-bytes 8192
+  "Longest frame accepted from a peer that has not authenticated yet.
+A `hello' is a key and a nonce, an `auth' a signature and a label:
+a few hundred bytes.  Anyone who reaches the listener sends these,
+so the budget before the handshake is done is small."
+  :type 'integer
+  :group 'efrit-sync)
+
 (defconst efrit-sync-protocol-version 1
   "The wire protocol this Emacs speaks.  Sent in `hello'; the host refuses others.")
 
@@ -62,32 +70,39 @@ the JSON is `json-serialize' output."
                             (logand (ash n -8) 255) (logand n 255))
             json)))
 
-(defun efrit-sync-wire-feed (inbox bytes)
+(defun efrit-sync-wire-feed (inbox bytes &optional handshake)
   "Append BYTES to INBOX, a unibyte buffer, and return the complete frames in it.
-Each frame is returned parsed: an alist with string keys (objects),
+Each frame is returned parsed: an alist with symbol keys (objects),
 vectors for arrays, `:false' and `:null' kept distinct from nil.  A
 partial frame stays in INBOX for the next feed.  A length over
 `efrit-sync-max-frame-bytes' or JSON that does not parse signals
-`efrit-sync-protocol-error'; the caller closes the link."
+`efrit-sync-protocol-error'; the caller closes the link.
+
+HANDSHAKE non-nil means the sender has not authenticated: a frame is
+capped at `efrit-sync-max-handshake-frame-bytes' and parsed into a
+hash table with string keys, so an unauthenticated peer interns no
+symbols (an interned symbol is never freed).  `efrit-sync-wire-type'
+and `efrit-sync-wire-get' read both shapes."
   (with-current-buffer inbox
     (set-buffer-multibyte nil)
     (goto-char (point-max))
     (insert bytes)
-    (let ((frames nil) (done nil))
+    (let ((frames nil) (done nil)
+          (max (if handshake efrit-sync-max-handshake-frame-bytes efrit-sync-max-frame-bytes)))
       (while (not done)
         (goto-char (point-min))
         (if (< (buffer-size) 4)
             (setq done t)
           (let ((n (logior (ash (char-after 1) 24) (ash (char-after 2) 16)
                            (ash (char-after 3) 8) (char-after 4))))
-            (when (> n efrit-sync-max-frame-bytes)
+            (when (> n max)
               (signal 'efrit-sync-protocol-error (list 'frame-too-large n)))
             (if (< (buffer-size) (+ 4 n))
                 (setq done t)
               (let ((text (decode-coding-string (buffer-substring 5 (+ 5 n)) 'utf-8)))
                 (delete-region 1 (+ 5 n))
                 (push (condition-case err
-                          (json-parse-string text :object-type 'alist :array-type 'array
+                          (json-parse-string text :object-type (if handshake 'hash-table 'alist) :array-type 'array
                                              :null-object :null :false-object :false)
                         (error (signal 'efrit-sync-protocol-error (list 'bad-json (error-message-string err)))))
                       frames))))))
@@ -95,12 +110,31 @@ partial frame stays in INBOX for the next feed.  A length over
 
 (defun efrit-sync-wire-type (frame)
   "FRAME's type, a string, or nil when it has none."
-  (let ((v (alist-get 't frame nil nil (lambda (a b) (equal (format "%s" a) (format "%s" b))))))
+  (let ((v (if (hash-table-p frame)
+               (gethash "t" frame)
+             (alist-get 't frame nil nil (lambda (a b) (equal (format "%s" a) (format "%s" b)))))))
     (and (stringp v) v)))
 
 (defun efrit-sync-wire-get (frame key)
-  "FRAME's value for KEY (a string); objects came back with symbol keys."
-  (alist-get (intern key) frame))
+  "FRAME's value for KEY (a string); objects came back with symbol keys.
+A handshake frame (a hash table, see `efrit-sync-wire-feed') keeps
+its keys as strings."
+  (if (hash-table-p frame)
+      (gethash key frame)
+    (alist-get (intern key) frame)))
+
+(defun efrit-sync-wire-as-alist (value)
+  "VALUE, a frame read with HANDSHAKE (objects as hash tables), in the alist shape.
+For a frame that arrived in the same feed as the `auth' that finished
+the handshake: the peer is authenticated by the time it is dispatched,
+so its keys may be interned now.  Any other VALUE comes back as is."
+  (cond
+   ((hash-table-p value)
+    (let ((out nil))
+      (maphash (lambda (k v) (push (cons (intern k) (efrit-sync-wire-as-alist v)) out)) value)
+      (nreverse out)))
+   ((vectorp value) (vconcat (mapcar #'efrit-sync-wire-as-alist value)))
+   (t value)))
 
 (defun efrit-sync-wire-frame (type &rest fields)
   "An outgoing frame alist of TYPE with FIELDS, a plist of string keys."
@@ -160,6 +194,19 @@ true/false (nil is false, not null).  The review `:prompt' (the full
 reviewer message, which quotes code) is deliberately absent: a peer
 sees the verdict.")
 
+(defun efrit-sync--json-string (string)
+  "STRING without text properties and without raw bytes.
+`json-serialize' refuses a string that holds an eight-bit raw
+character (a tool's `cat' of a binary file, kept by
+`decode-coding-string'); such a string in a logged event would fail
+every send and resend of it.  Each raw byte becomes U+FFFD."
+  (let ((text (substring-no-properties string)))
+    (unless (multibyte-string-p text)
+      (setq text (string-to-multibyte text)))
+    (if (string-match-p "[\x3fff80-\x3fffff]" text)
+        (replace-regexp-in-string "[\x3fff80-\x3fffff]" "�" text t t)
+      text)))
+
 (defun efrit-sync--json-value (value)
   "VALUE as something `json-serialize' takes, or nil when it cannot be sent.
 Strings lose their text properties; symbols become their names;
@@ -170,7 +217,7 @@ dropped (nil)."
   (cond
    ((null value) nil)
    ((eq value t) t)
-   ((stringp value) (substring-no-properties value))
+   ((stringp value) (efrit-sync--json-string value))
    ((numberp value) (if (and (floatp value) (or (isnan value) (= value 1.0e+INF) (= value -1.0e+INF)))
                         nil value))
    ((symbolp value) (symbol-name value))
@@ -231,7 +278,10 @@ renderers compare with `eq'.  Everything else stays a string: the
 renderers take strings for text, tool names and results."
   (when (equal (efrit-sync-wire-type frame) "event")
     (let* ((ev (efrit-sync-wire-get frame "ev"))
-           (type (and (stringp ev) (intern ev)))
+           ;; `intern-soft': the types and the symbolic values the
+           ;; renderers know exist already; an unknown one from the
+           ;; host is not worth a symbol that is never freed
+           (type (and (stringp ev) (intern-soft ev)))
            (symbolic '(status kind face verdict decision level))
            (out nil))
       (when (and type (assq type efrit-sync-event-fields))
@@ -243,7 +293,7 @@ renderers take strings for text, tool names and results."
               ('time (push (cons :time (and (numberp v) (time-convert v 'list))) out))
               (_ (push (cons (intern (concat ":" (symbol-name k)))
                              (if (memq k symbolic)
-                                 (and (stringp v) (intern v))
+                                 (and (stringp v) (intern-soft v))
                                (efrit-sync--lisp-value v)))
                        out)))))
         (cons (cons :type type) (cons (cons :remote t) (nreverse out)))))))

@@ -870,9 +870,8 @@ time, and rewrites the elapsed text in the boxed status header
         (when-let* ((start (text-property-any (point-min) (point-max)
                                               'efrit-agent-elapsed t)))
           (let ((end (or (next-single-property-change start 'efrit-agent-elapsed)
-                         (point-max)))
-                (inhibit-read-only t))
-            (save-excursion
+                         (point-max))))
+            (efrit-agent--with-render
               (goto-char start)
               (delete-region start end)
               (let ((new-start (point)))

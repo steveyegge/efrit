@@ -317,12 +317,17 @@ the live paths of its file options and the paths it names by literal."
        (when (plist-get entry :info) (format "  documented in: %s\n" (string-join (plist-get entry :info) ", ")))))))
 
 (defun efrit-emacs-index-search (query &optional limit)
-  "Entries whose name, summary, keywords, programs, files or hosts match QUERY (a regexp)."
+  "Entries whose name, summary, keywords, programs, files or hosts match QUERY.
+QUERY is a regexp; one that does not parse (the model's unbalanced
+paren) is matched as plain text instead of signalling out of the tool."
   (when (efrit-emacs-index-load)
-    (let ((case-fold-search t) (hits nil) (limit (or limit 20)))
+    (let ((case-fold-search t) (hits nil) (limit (or limit 20))
+          (regexp (condition-case nil
+                      (progn (string-match-p query "") query)
+                    (invalid-regexp (regexp-quote query)))))
       (cl-loop for e in (plist-get efrit-emacs-index--data :entries)
                while (< (length hits) limit)
-               when (cl-some (lambda (s) (and (stringp s) (string-match-p query s)))
+               when (cl-some (lambda (s) (and (stringp s) (string-match-p regexp s)))
                              (append (list (plist-get e :name) (plist-get e :summary))
                                      (plist-get e :keywords) (plist-get e :programs)
                                      (plist-get e :files) (plist-get e :paths) (plist-get e :hosts)

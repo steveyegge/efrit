@@ -189,6 +189,9 @@ the traditional progress buffer."
 (defvar efrit-do--force-complete nil
   "When t, forces session completion on next API response.")
 
+(defvar efrit-do--session-counter 0
+  "Sessions created this Emacs session; keeps two ids in one second apart.")
+
 ;; Circuit breaker state and error loop detection state moved to efrit-do-circuit-breaker.el
 ;; Tool schemas (JSON definitions for Claude) moved to efrit-do-schema.el
 
@@ -615,7 +618,8 @@ compatibility only."
 (defun efrit-do--create-session-for-command (command)
   "Create and initialize an Efrit session for COMMAND.
 Returns the session object, ready for async loop execution."
-  (let* ((session-id (format "efrit-do-%s" (format-time-string "%Y%m%d%H%M%S")))
+  (let* ((session-id (format "efrit-do-%s-%04d" (format-time-string "%Y%m%d%H%M%S")
+                             (cl-incf efrit-do--session-counter)))
          (session (efrit-session-create session-id command)))
     ;; Set as active session
     (efrit-session-set-active session)
@@ -703,14 +707,17 @@ Displays final results and processes queued commands."
     (message "Efrit: %s (session %s)"
              (pcase stop-reason
                ("end_turn" "completed")
+               ("session-complete" "completed")
                ("interrupted" "interrupted by user")
                ("api-error" "failed with API error")
                ("iteration-limit-exceeded" "hit iteration limit")
                (_ stop-reason))
              session-id)
-    
-    ;; Process next queued command if available (on normal completion)
-    (when (string= stop-reason "end_turn")
+
+    ;; Process next queued command if available (on normal completion:
+    ;; the model ended its turn, or called session_complete)
+    (when (and efrit-do-queue-auto-process
+               (member stop-reason '("end_turn" "session-complete")))
       (when-let* ((next-cmd (efrit-do-queue-pop-command)))
         (message "Efrit: starting queued command...")
         ;; Use run-at-time to avoid deep recursion
@@ -887,12 +894,10 @@ If SESSION-ID is provided, shows the progress buffer for that session."
      (t
       (message "No active session. Use M-x efrit-do to start a command.")))))
 
-;;;###autoload
-(defun efrit-do-show-queue ()
-  "Show the current command queue.
-Displays queued commands with their positions and status."
-  (interactive)
-  (efrit-session-show-queue))
+;; `efrit-do-show-queue' is efrit-do-queue's: it shows the queue
+;; `efrit-do' puts commands in (`efrit-do-queue--global-queue').  A
+;; second definition here showed `efrit-session--queue', which is
+;; always empty for this path.
 
 ;;;###autoload
 (defun efrit-do-repeat ()
@@ -1064,7 +1069,11 @@ This includes: history, context, results buffer, TODOs, and conversations."
   (efrit-do--save-context)
   (remove-hook 'kill-emacs-hook #'efrit-do--save-context))
 
-(add-hook 'after-init-hook #'efrit-do--initialize)
+;; efrit-do is loaded lazily, long after init: a hook added then never
+;; runs, and the kill-emacs save was never installed
+(if after-init-time
+    (efrit-do--initialize)
+  (add-hook 'after-init-hook #'efrit-do--initialize))
 
 (provide 'efrit-do)
 

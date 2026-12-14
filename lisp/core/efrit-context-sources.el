@@ -232,10 +232,9 @@ enclosing node (after ai-code-interface, 2026-09-28)."
            ;; a long region is cut on whole lines around point, not at
            ;; a character count from its start
            (text (if truncated
-                     (let ((w (save-restriction
-                                (narrow-to-region beg end)
-                                (efrit-text-window :start (min (max (point) beg) end)
-                                                   :chars efrit-context-region-max-chars))))
+                     (let ((w (efrit-text-window :start (min (max (point) beg) end)
+                                                 :chars efrit-context-region-max-chars
+                                                 :bounds (cons beg end))))
                        (concat (when (plist-get w :before-cut) "...\n")
                                (plist-get w :before) (plist-get w :after)
                                (when (plist-get w :after-cut) "\n...")))
@@ -262,10 +261,28 @@ enclosing node (after ai-code-interface, 2026-09-28)."
       (concat "Diagnostics on current line:\n  "
               (string-join (nreverse items) "\n  ")))))
 
+(defun efrit-context--git-dir (root)
+  "The git directory of the work tree at ROOT, as a directory name, or nil.
+`.git' is a directory in a main work tree and a file holding
+`gitdir: PATH' in a worktree or a submodule (PATH may be relative)."
+  (let ((dot-git (expand-file-name ".git" root)))
+    (cond
+     ((file-directory-p dot-git) (file-name-as-directory dot-git))
+     ((file-readable-p dot-git)
+      (with-temp-buffer
+        (insert-file-contents dot-git)
+        (goto-char (point-min))
+        (when (looking-at "gitdir:[ \t]*\\(.+?\\)[ \t]*$")
+          (file-name-as-directory (expand-file-name (match-string 1) root))))))))
+
 (defun efrit-context--git-branch (dir)
-  "Current git branch of DIR, or nil.  Cheap: reads .git/HEAD, no process."
-  (when-let* ((git (locate-dominating-file dir ".git"))
-              (head (expand-file-name ".git/HEAD" git)))
+  "Current git branch of DIR, or nil.  Cheap: reads the HEAD file, no process.
+Not `vc-git--symbolic-ref': it runs `git symbolic-ref' and caches the
+answer in the file's VC properties for the rest of the Emacs session,
+so a checkout made outside Emacs would never show here."
+  (when-let* ((root (locate-dominating-file dir ".git"))
+              (git-dir (efrit-context--git-dir root))
+              (head (expand-file-name "HEAD" git-dir)))
     (when (file-readable-p head)
       (with-temp-buffer
         (insert-file-contents head)

@@ -170,9 +170,13 @@ when the address is every interface or socat is missing."
                                         (setq efrit-sync-tls--listener nil))))))))
 
 (defun efrit-sync-tls-stop-listener ()
-  (when (process-live-p efrit-sync-tls--listener)
-    (set-process-sentinel efrit-sync-tls--listener nil)
-    (delete-process efrit-sync-tls--listener))
+  "Stop the socat listener and drop its output buffer (one per start, else they pile up)."
+  (when (processp efrit-sync-tls--listener)
+    (let ((buffer (process-buffer efrit-sync-tls--listener)))
+      (when (process-live-p efrit-sync-tls--listener)
+        (set-process-sentinel efrit-sync-tls--listener nil)
+        (delete-process efrit-sync-tls--listener))
+      (when (buffer-live-p buffer) (kill-buffer buffer))))
   (setq efrit-sync-tls--listener nil))
 
 ;;;; Pairing codes that say where to connect

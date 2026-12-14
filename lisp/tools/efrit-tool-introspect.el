@@ -87,7 +87,29 @@
   :type 'integer
   :group 'efrit-tool-introspect)
 
+(defcustom efrit-tool-introspect-secret-variable-regexp
+  (concat "api-key\\|password\\|passwd\\|secret\\|token\\|credential\\|cookie"
+          "\\|process-environment\\|initial-environment"
+          "\\|\\`efrit-auth--\\|\\`efrit-sync-auth--")
+  "Variables whose values the read tools never print, by name.
+`symbol_info', `live_state' and `emacs_apropos' return a redaction
+note for a matching name instead of the value: the value goes into
+the API request and the transcript, and `efrit-api-key', the OAuth
+tokens of `efrit-auth--tokens' or an ANTHROPIC_API_KEY in
+`process-environment' are one name away from any read tool."
+  :type 'regexp
+  :group 'efrit-tool-introspect)
+
+(defconst efrit-tool-introspect-redacted "<redacted: matches secret pattern>"
+  "What a read tool returns in place of a secret-bearing variable's value.")
+
 ;;;; Shared helpers
+
+(defun efrit-tool-introspect-secret-variable-p (symbol)
+  "Non-nil when SYMBOL's name matches `efrit-tool-introspect-secret-variable-regexp'."
+  (and (symbolp symbol) symbol
+       (string-match-p efrit-tool-introspect-secret-variable-regexp (symbol-name symbol))
+       t))
 
 (defun efrit-tool-introspect--print (value max)
   "VALUE printed, cut to MAX characters with a note."
@@ -98,6 +120,12 @@
     (if (<= (length text) max)
         text
       (format "%s … (+%d chars)" (substring text 0 max) (- (length text) max)))))
+
+(defun efrit-tool-introspect--print-value-of (symbol value max)
+  "VALUE of variable SYMBOL printed and cut to MAX, or the redaction note."
+  (if (efrit-tool-introspect-secret-variable-p symbol)
+      efrit-tool-introspect-redacted
+    (efrit-tool-introspect--print value max)))
 
 (defun efrit-tool-introspect--buffer (name tool)
   "The buffer NAME names (checked for TOOL), the target buffer when nil."
@@ -119,34 +147,44 @@
          (source (and file (ignore-errors (find-library-name (file-name-sans-extension (file-name-nondirectory file)))))))
     (when-let* ((path (or source file)))
       (condition-case nil
-          (let ((location (save-excursion
-                            (find-function-search-for-symbol symbol type path))))
-            (when (and (car location) (cdr location))
-              (with-current-buffer (car location)
-                (cons (buffer-file-name) (line-number-at-pos (cdr location))))))
+          ;; `find-function-search-for-symbol' visits the library with
+          ;; `find-file-noselect': the same bindings a read tool's
+          ;; visit gets, and the buffer it made goes afterwards
+          (let* ((before (buffer-list))
+                 (location (let ((enable-local-variables :safe)
+                                 (enable-local-eval nil)
+                                 (large-file-warning-threshold nil)
+                                 (revert-without-query '("")))
+                             (save-excursion
+                               (find-function-search-for-symbol symbol type path)))))
+            (unwind-protect
+                (when (and (car location) (cdr location))
+                  (with-current-buffer (car location)
+                    (cons (buffer-file-name) (line-number-at-pos (cdr location)))))
+              (when (and (buffer-live-p (car location)) (not (memq (car location) before)))
+                (kill-buffer (car location)))))
         (error (cons path nil))))))
 
 (defun efrit-tool-introspect--definition-text (file line)
   "The top-level form starting at LINE of FILE, or nil."
   (when (and file line (file-readable-p file))
-    (let ((buf (find-buffer-visiting file)))
-      (with-current-buffer (or buf (find-file-noselect file t))
-        (prog1
-            (save-excursion
-              (save-restriction
-                (widen)
-                (goto-char (point-min))
-                (forward-line (1- line))
-                (let ((start (point)))
-                  (condition-case nil
-                      (progn (forward-sexp)
-                             (let ((text (buffer-substring-no-properties start (point))))
-                               (if (<= (length text) efrit-tool-introspect-source-max-chars)
-                                   text
-                                 (concat (substring text 0 efrit-tool-introspect-source-max-chars)
-                                         (format "\n;; … +%d chars" (- (length text) efrit-tool-introspect-source-max-chars))))))
-                    (error nil)))))
-          (unless buf (kill-buffer)))))))
+    (efrit-tool-with-file-buffer
+     file
+     (lambda ()
+       (save-excursion
+         (save-restriction
+           (widen)
+           (goto-char (point-min))
+           (forward-line (1- line))
+           (let ((start (point)))
+             (condition-case nil
+                 (progn (forward-sexp)
+                        (let ((text (buffer-substring-no-properties start (point))))
+                          (if (<= (length text) efrit-tool-introspect-source-max-chars)
+                              text
+                            (concat (substring text 0 efrit-tool-introspect-source-max-chars)
+                                    (format "\n;; … +%d chars" (- (length text) efrit-tool-introspect-source-max-chars))))))
+               (error nil)))))))))
 
 ;;;; symbol_info
 
@@ -177,8 +215,10 @@ default the target buffer); include_source (default t); include_callers
   (efrit-tool-execute symbol_info args
     (let* ((name (or (alist-get 'symbol args) ""))
            (symbol (intern-soft name))
-           (include-source (let ((v (alist-get 'include_source args))) (if (null v) t (not (eq v :json-false)))))
-           (include-callers (let ((v (alist-get 'include_callers args))) (and v (not (eq v :json-false)))))
+           ;; absent means the default; an explicit false (nil once the
+           ;; dispatcher has coerced it) must not read as absent
+           (include-source (let ((v (alist-get 'include_source args 'unset))) (if (eq v 'unset) t (efrit-json-bool v))))
+           (include-callers (efrit-json-bool (alist-get 'include_callers args)))
            (buf (efrit-tool-introspect--buffer (alist-get 'buffer args) "symbol_info")))
       (when (string-empty-p name) (signal 'user-error (list "symbol is required")))
       (unless symbol
@@ -223,13 +263,14 @@ default the target buffer); include_source (default t); include_callers
                      (line . ,(cdr var-loc))
                      (buffer_local . ,(if (local-variable-if-set-p symbol buf) t :json-false))
                      (value_in . ,(buffer-name buf))
-                     (value . ,(efrit-tool-introspect--print (buffer-local-value symbol buf)
-                                                             efrit-tool-introspect-value-max-chars))
+                     (value . ,(efrit-tool-introspect--print-value-of symbol (buffer-local-value symbol buf)
+                                                                      efrit-tool-introspect-value-max-chars))
                      ,@(when (and (local-variable-p symbol buf) (default-boundp symbol))
-                         `((default_value . ,(efrit-tool-introspect--print (default-value symbol)
-                                                                           efrit-tool-introspect-value-max-chars))))
+                         `((default_value . ,(efrit-tool-introspect--print-value-of symbol (default-value symbol)
+                                                                                    efrit-tool-introspect-value-max-chars))))
                      ,@(when (custom-variable-p symbol)
-                         `((standard_value . ,(efrit-tool-introspect--print
+                         `((standard_value . ,(efrit-tool-introspect--print-value-of
+                                               symbol
                                                (ignore-errors (eval (car (get symbol 'standard-value)) t))
                                                efrit-tool-introspect-value-max-chars))))
                      ,@(when include-source
@@ -271,8 +312,8 @@ called."
                        (feature . ,(if (featurep sym) t :json-false))
                        (library . ,(ignore-errors (locate-library name)))
                        ,@(when (boundp sym)
-                           `((value . ,(efrit-tool-introspect--print (buffer-local-value sym buf)
-                                                                     efrit-tool-introspect-value-max-chars))
+                           `((value . ,(efrit-tool-introspect--print-value-of sym (buffer-local-value sym buf)
+                                                                              efrit-tool-introspect-value-max-chars))
                              (buffer_local . ,(if (local-variable-p sym buf) t :json-false))))
                        ,@(when (fboundp sym)
                            `((function_kind . ,(cond ((macrop sym) "macro") ((commandp sym) "command") (t "function")))
@@ -548,9 +589,12 @@ separate decision (see the description).  Local entries come first."
                           `((context_before . ,(string-trim-right before "\n"))
                             (context_after . ,(string-trim-right after "\n")))))
                     found))
-            ;; an empty match must still advance
+            ;; an empty match must still advance; at the buffer's edge
+            ;; ("$" on the last line) there is nowhere to go, so stop
             (when (= (match-beginning 0) (match-end 0))
-              (if from-end (backward-char 1) (forward-char 1))))
+              (if from-end
+                  (if (bobp) (setq n max) (backward-char 1))
+                (if (eobp) (setq n max) (forward-char 1)))))
           (nreverse found))))))
 
 (defun efrit-tool-buffer-scan (args)

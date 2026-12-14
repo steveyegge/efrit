@@ -106,6 +106,9 @@
   "Pixel width of the preview an image mention gets in the input."
   :type 'integer)
 
+(defconst efrit-agent-mention-image-max-bytes (* 5 1024 1024)
+  "Largest image attached for a mention, in bytes: the API's limit per image.")
+
 (defconst efrit-agent-mention-regexp
   "\\(?:^\\|[^[:alnum:]_.@]\\)@\\(?:\"\\([^\"\n]+\\)\"\\|\\([^[:space:]\"\n]+\\)\\)"
   "A mention: `@path' or `@\"path with spaces\"', at a word boundary.
@@ -149,11 +152,16 @@ takes it apart."
       (setq start (match-end 0)))
     (nreverse out)))
 
+(defun efrit-agent-mention--read-limit ()
+  "Bytes read of a mentioned file: enough for the clip, not the whole file."
+  (* 4 efrit-agent-mention-max-chars))
+
 (defun efrit-agent-mention-range-text (file start end)
   "The text for a range mention: what to say and which lines of FILE.
-Returns (LABEL . TEXT); TEXT is lines START..END of FILE."
+Returns (LABEL . TEXT); TEXT is lines START..END of FILE, read within
+`efrit-agent-mention--read-limit' bytes."
   (with-temp-buffer
-    (insert-file-contents file)
+    (insert-file-contents file nil 0 (efrit-agent-mention--read-limit))
     (let* ((total (count-lines (point-min) (point-max)))
            (start (max 1 (min start total)))
            (end (max start (min end total))))
@@ -171,7 +179,14 @@ not a quote of the text (cheaper than `efrit-agent-quote-region' for a
 long region, and the model can read around it)."
   (interactive "r")
   (unless buffer-file-name (user-error "This buffer visits no file"))
-  (let* ((root (ignore-errors (efrit-tool--get-project-root)))
+  (require 'efrit-agent)
+  (require 'efrit-agent-input)
+  ;; relative to the AGENT buffer's root: the mention is resolved
+  ;; there when it is sent (`efrit-agent-mention--resolve'), so a path
+  ;; made relative to this file's own project named another project's
+  ;; file of the same name, or none
+  (let* ((buf (efrit-agent-target-buffer))
+         (root (with-current-buffer buf (ignore-errors (efrit-tool--get-project-root))))
          (path (if (and root (string-prefix-p (file-name-as-directory root) buffer-file-name))
                    (file-relative-name buffer-file-name root)
                  buffer-file-name))
@@ -179,14 +194,11 @@ long region, and the model can read around it)."
          (l2 (line-number-at-pos (max start (1- end))))
          (mention (efrit-agent-mention-text (format "%s#L%d-L%d" path l1 l2))))
     (deactivate-mark)
-    (require 'efrit-agent)
-    (require 'efrit-agent-input)
-    (let ((buf (efrit-agent-target-buffer)))
-      (with-current-buffer buf
-        (goto-char (point-max))
-        (unless (or (bobp) (memq (char-before) '(?\s ?\n))) (insert " "))
-        (insert mention " "))
-      (efrit-agent-display buf t))))
+    (with-current-buffer buf
+      (goto-char (point-max))
+      (unless (or (bobp) (memq (char-before) '(?\s ?\n))) (insert " "))
+      (insert mention " "))
+    (efrit-agent-display buf t)))
 
 (declare-function efrit-agent-target-buffer "efrit-agent-input")
 (declare-function efrit-agent-display "efrit-agent-core")
@@ -200,6 +212,29 @@ long region, and the model can read around it)."
   (and (fboundp 'image-supported-file-p)
        (image-supported-file-p file)))
 
+(defun efrit-agent-mention--readable-p (file)
+  "Non-nil when FILE may be read for a mention.
+A local regular file the user can read that is not a sensitive one
+\(`efrit-sensitive-file-patterns').  Mention text is not always typed
+by the user: `efrit-agent-quote-region' copies the model's own output
+into the input, and a `> ' prefix does not stop the mention regexp.
+So a remote name is refused (it would open a connection from the
+input, past the per-host policy) and a key or credentials file is
+refused.  Any error in the checks refuses too."
+  (condition-case nil
+      (and (stringp file)
+           (not (file-remote-p file))
+           (file-regular-p file)
+           (file-readable-p file)
+           (not (efrit-tool--is-sensitive-file file))
+           t)
+    (error nil)))
+
+(defun efrit-agent-mention--image-size-ok-p (file)
+  "Non-nil when image FILE is within `efrit-agent-mention-image-max-bytes'."
+  (let ((size (file-attribute-size (file-attributes file))))
+    (and size (<= size efrit-agent-mention-image-max-bytes))))
+
 (defun efrit-agent-mention--clip (text)
   "TEXT cut to `efrit-agent-mention-max-chars', with a note when cut."
   (if (<= (length text) efrit-agent-mention-max-chars)
@@ -212,13 +247,24 @@ long region, and the model can read around it)."
   "TEXT with the contents of every mentioned, readable, non-image file appended.
 Each file follows as a fenced block headed by its mention.  Mentions
 of files that do not exist stay as written: the model can ask.
-Images are left to `efrit-agent-mentions-content-blocks'."
+Images are left to `efrit-agent-mentions-content-blocks'; one over
+the size limit gets a note here instead.  Remote and sensitive files
+are not read (`efrit-agent-mention--readable-p'); a file is read up to
+`efrit-agent-mention--read-limit' bytes, never whole."
   (let ((blocks nil))
     (dolist (path (efrit-agent-mentions-in text))
       (pcase-let* ((`(,bare ,start ,end) (efrit-agent-mention-split path))
                    (file (efrit-agent-mention--resolve bare)))
-        (when (and (file-regular-p file) (file-readable-p file)
-                   (not (efrit-agent-mention--image-p file)))
+        (cond
+         ((not (efrit-agent-mention--readable-p file)) nil)
+         ((efrit-agent-mention--image-p file)
+          (unless (efrit-agent-mention--image-size-ok-p file)
+            (push (format "%s: image not attached, %d bytes is over the %d byte limit"
+                          (efrit-agent-mention-text path)
+                          (file-attribute-size (file-attributes file))
+                          efrit-agent-mention-image-max-bytes)
+                  blocks)))
+         (t
           (condition-case err
               (push (if start
                         ;; a range: only those lines, labelled
@@ -233,22 +279,29 @@ Images are left to `efrit-agent-mentions-content-blocks'."
                               (efrit-agent-mention--clip
                                (string-trim-right
                                 (with-temp-buffer
-                                  (insert-file-contents file)
+                                  (insert-file-contents file nil 0 (efrit-agent-mention--read-limit))
                                   (buffer-string))))))
                     blocks)
             (error
-             (efrit-log 'warn "mention: cannot read %s: %s" file (error-message-string err)))))))
+             (efrit-log 'warn "mention: cannot read %s: %s" file (error-message-string err))))))))
     (if blocks
         (concat text "\n\nThe files mentioned above:\n\n" (string-join (nreverse blocks) "\n\n"))
       text)))
 
 (defun efrit-agent-mentions-content-blocks (text)
   "Image content blocks for the images mentioned in TEXT, for the API.
-Each is ((type . \"image\") (source . ((type . \"base64\") (media_type . M) (data . D))))."
+Each is ((type . \"image\") (source . ((type . \"base64\") (media_type . M) (data . D)))).
+An image over `efrit-agent-mention-image-max-bytes' is skipped with a
+message; `efrit-agent-mentions-expand' tells the model so."
   (let (blocks)
     (dolist (path (efrit-agent-mentions-in text))
       (let ((file (efrit-agent-mention--resolve (car (efrit-agent-mention-split path)))))
-        (when (and (file-regular-p file) (efrit-agent-mention--image-p file))
+        (when (and (efrit-agent-mention--readable-p file)
+                   (efrit-agent-mention--image-p file)
+                   (or (efrit-agent-mention--image-size-ok-p file)
+                       (progn (message "efrit: %s not attached: over the %d byte image limit"
+                                       path efrit-agent-mention-image-max-bytes)
+                              nil)))
           (let ((type (pcase (downcase (or (file-name-extension file) ""))
                         ("jpg" "image/jpeg") ("jpeg" "image/jpeg") ("png" "image/png")
                         ("gif" "image/gif") ("webp" "image/webp") (_ nil))))
@@ -268,18 +321,39 @@ Each is ((type . \"image\") (source . ((type . \"base64\") (media_type . M) (dat
 (defvar efrit-agent-mention--files-cache nil
   "(ROOT . FILES) of the last listing, cleared when completion ends.")
 
+(defun efrit-agent-mention--walk-files (root limit)
+  "Up to LIMIT files under ROOT, relative to it, breadth first.
+Directories whose own name starts with a dot, and node_modules, are
+not entered; a dot elsewhere in the path (`~/.emacs.d/lisp/') is
+fine.  The cap holds during the walk: a listing of the whole tree
+first (`directory-files-recursively') blocked Emacs on the first TAB
+in a large tree, and `/\\.' matched the root's own path, so nothing
+under a dot directory was ever listed."
+  (let ((out nil) (count 0)
+        (dirs (list (file-name-as-directory root))))
+    (while (and dirs (< count limit))
+      (let ((dir (pop dirs)))
+        (dolist (entry (ignore-errors (directory-files dir t directory-files-no-dot-files-regexp t)))
+          (let ((leaf (file-name-nondirectory entry)))
+            (cond
+             ((file-directory-p entry)
+              (unless (or (string-prefix-p "." leaf) (equal leaf "node_modules"))
+                (setq dirs (nconc dirs (list entry)))))
+             ((< count limit)
+              (push (file-relative-name entry root) out)
+              (cl-incf count)))))))
+    (nreverse out)))
+
 (defun efrit-agent-mention--project-files ()
-  "Relative paths of the project's files, cached for this completion."
+  "Relative paths of the project's files, cached for this completion.
+At most `efrit-agent-mention-max-files', from the VCS listing or a walk."
   (let ((root (ignore-errors (efrit-tool--get-project-root))))
     (when root
       (if (equal root (car efrit-agent-mention--files-cache))
           (cdr efrit-agent-mention--files-cache)
         (let* ((default-directory root)
-               (files (or (efrit-vcs-files root)
-                          (let ((all (directory-files-recursively root "." nil
-                                                                  (lambda (d) (not (string-match-p "/\\.\\|/node_modules\\'" d))))))
-                            (mapcar (lambda (f) (file-relative-name f root))
-                                    (seq-take all efrit-agent-mention-max-files))))))
+               (files (or (seq-take (efrit-vcs-files root) efrit-agent-mention-max-files)
+                          (efrit-agent-mention--walk-files root efrit-agent-mention-max-files))))
           (setq efrit-agent-mention--files-cache (cons root files))
           files)))))
 
@@ -301,22 +375,41 @@ Each is ((type . \"image\") (source . ((type . \"base64\") (media_type . M) (dat
   "The definitions of FILE as ((LABEL START END) ...), from imenu.
 LABEL is the symbol name (\"Class.method\" for nested entries), START
 and END its 1-based line range (END: the line before the next
-definition, or the file's last line)."
-  (let ((buf (find-file-noselect file)))
-    (with-current-buffer buf
-      (let* ((index (condition-case nil
-                        (progn (setq imenu--index-alist nil) (imenu--make-index-alist t))
-                      (error nil)))
-             (flat (efrit-agent-mention--flatten-imenu index))
-             (sorted (sort flat (lambda (a b) (< (cdr a) (cdr b)))))
-             (last-line (line-number-at-pos (point-max)))
-             (out nil))
-        (while sorted
-          (let* ((this (pop sorted))
-                 (start (line-number-at-pos (cdr this)))
-                 (end (if sorted (max start (1- (line-number-at-pos (cdr (car sorted))))) last-line)))
-            (push (list (car this) start end) out)))
-        (nreverse out)))))
+definition, or the file's last line).
+
+A buffer already visiting FILE is read as it is, with its imenu cache
+left alone.  Otherwise the file is indexed in a temporary buffer in
+its major mode, with file-local variables off and the mode hooks
+delayed: `find-file-noselect' ran the hooks and `.dir-locals.el' of an
+untrusted checkout from TAB, could prompt mid-completion, and left a
+visiting buffer behind each time."
+  (cl-flet ((index-here ()
+              (let* ((index (condition-case nil
+                                (let ((imenu--index-alist nil) (imenu-auto-rescan t))
+                                  (imenu--make-index-alist t))
+                              (error nil)))
+                     (flat (efrit-agent-mention--flatten-imenu index))
+                     (sorted (sort flat (lambda (a b) (< (cdr a) (cdr b)))))
+                     (last-line (line-number-at-pos (point-max)))
+                     (out nil))
+                (while sorted
+                  (let* ((this (pop sorted))
+                         (start (line-number-at-pos (cdr this)))
+                         (end (if sorted (max start (1- (line-number-at-pos (cdr (car sorted))))) last-line)))
+                    (push (list (car this) start end) out)))
+                (nreverse out))))
+    (if-let* ((existing (get-file-buffer file)))
+        (with-current-buffer existing (index-here))
+      (with-temp-buffer
+        (insert-file-contents file)
+        ;; the mode is chosen by the file's name; the buffer visits
+        ;; nothing, so the name is unset again before the index runs
+        (let ((enable-local-variables nil))
+          (setq-local buffer-file-name file)
+          (delay-mode-hooks (set-auto-mode))
+          (setq-local buffer-file-name nil))
+        (set-buffer-modified-p nil)
+        (index-here)))))
 
 (defun efrit-agent-mention--flatten-imenu (index &optional prefix)
   "INDEX as a flat list of (LABEL . POSITION)."
@@ -553,7 +646,10 @@ bytes is long over.  nil keeps them forever."
          (dir (file-name-as-directory
                (expand-file-name (format "%s-%s" name (substring (md5 (expand-file-name root)) 0 8))
                                  efrit-agent-dropped-directory))))
-    (make-directory dir t)
+    ;; private: a screenshot of a terminal or a password manager is a
+    ;; secret as often as not, and it stays here for days
+    (with-file-modes #o700
+      (make-directory dir t))
     (efrit-agent-dropped-prune dir)
     dir))
 
@@ -568,17 +664,22 @@ bytes is long over.  nil keeps them forever."
 
 (defun efrit-agent-dnd--keep (file)
   "FILE, or a copy under `efrit-agent-dropped-dir' when FILE is temporary.
-The OS deletes a dragged screenshot soon after the drop."
-  (let ((root (ignore-errors (efrit-tool--get-project-root)))
-        (tmp (file-name-as-directory (expand-file-name temporary-file-directory))))
-    (if (and (string-prefix-p tmp (expand-file-name file))
-             (not (and root (string-prefix-p (file-name-as-directory root) (expand-file-name file)))))
+The OS deletes a dragged screenshot soon after the drop.  Truenames
+are compared: on macOS `temporary-file-directory' is /var/folders/…
+and the dropped URL names /private/var/folders/…, so a prefix test
+on the raw names never matched (ef-0cm had the same mismatch)."
+  (let* ((root (ignore-errors (efrit-tool--get-project-root)))
+         (tmp (file-name-as-directory (file-truename (expand-file-name temporary-file-directory))))
+         (true (file-truename (expand-file-name file))))
+    (if (and (string-prefix-p tmp true)
+             (not (and root (string-prefix-p (file-name-as-directory (file-truename root)) true))))
         (let ((dest (expand-file-name
                      (format "%s-%s.%s" (format-time-string "%Y%m%d-%H%M%S")
                              (substring (md5 file) 0 6)
                              (or (file-name-extension file) "bin"))
                      (efrit-agent-dropped-dir))))
-          (copy-file file dest t)
+          (with-file-modes #o600
+            (copy-file file dest t))
           dest)
       file)))
 
@@ -648,7 +749,8 @@ TIFF is converted to `efrit-agent-paste-image-format' when
          (stamp (format "%s-%s" (format-time-string "%Y%m%d-%H%M%S") (substring (md5 data) 0 6)))
          (path (expand-file-name (format "paste-%s.%s" stamp ext) dir)))
     (let ((coding-system-for-write 'binary))
-      (with-temp-file path (set-buffer-multibyte nil) (insert data)))
+      (with-file-modes #o600
+        (with-temp-file path (set-buffer-multibyte nil) (insert data))))
     ;; the API takes png/jpeg/gif/webp; convert the rest when we can
     (if (and (member ext '("tiff" "bmp" "img"))
              (fboundp 'image-convert-p)
@@ -658,7 +760,8 @@ TIFF is converted to `efrit-agent-paste-image-format' when
           (if (and converted (image-property converted :data))
               (progn
                 (let ((coding-system-for-write 'binary))
-                  (with-temp-file dest (set-buffer-multibyte nil) (insert (image-property converted :data))))
+                  (with-file-modes #o600
+                    (with-temp-file dest (set-buffer-multibyte nil) (insert (image-property converted :data)))))
                 (delete-file path)
                 dest)
             path))

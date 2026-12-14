@@ -152,7 +152,7 @@ DO NOT USE for Emacs operations like opening files - use eval_sexp instead."
   :params ((command string "The shell command to execute" :required t)))
 
 (efrit-deftool "buffer_create"
-  :class write :handler efrit-do--handle-buffer-create :args :both
+  :class write :handler efrit-do--handle-buffer-create :args :tool-input
   :description "Create a read-only report buffer for output too long for the conversation. Not shown automatically: the user opens it from the tool row. Short results belong in your reply instead."
   :params ((name string "Buffer name (e.g. '*efrit-report: Files*')" :required t)
            (content string "Buffer content" :required t)
@@ -169,8 +169,8 @@ DO NOT USE for Emacs operations like opening files - use eval_sexp instead."
   :params ((sort_by (enum "status" "priority") "Optional sorting criteria")))
 
 (efrit-deftool "display_in_buffer"
-  :class control :handler efrit-do--handle-display-in-buffer :args :both
-  :description "Display content in a specific buffer."
+  :class write :handler efrit-do--handle-display-in-buffer :args :both
+  :description "Display content in a specific buffer. The buffer is erased first, so name a new buffer or one efrit created; a buffer the user visits is refused."
   :params ((buffer_name string "Buffer name" :required t)
            (content string "Content to display" :required t)
            (window_height number "Optional window height")))
@@ -262,7 +262,7 @@ The session PAUSES until the user responds, however long that takes; there is no
   :params ((action string "Short description of what will happen" :required t)
            (details (array string) "Optional list of specific items affected (files, settings, etc.)")
            (severity (enum "info" "warning" "danger") "Severity level: info (y/n), warning (highlighting), danger (type 'yes')")
-           (options (array string) "Custom choices (default: ['Yes', 'No'])")))
+           (options (array string) "Custom choices (default: ['Yes', 'No']). The first option is the affirmative one: confirmed is true when the user chooses it")))
 
 (efrit-deftool "checkpoint"
   :class write :handler efrit-do--handle-checkpoint :args :tool-input
@@ -806,7 +806,7 @@ EXAMPLES:
 - emacs_apropos query=\"^tramp-.*method\" kind=\"variable\"   (regexp)"
   :params ((query string "Words describing the job (two or more words match symbols containing at least two), or a regexp" :required t)
            (kind (enum "command" "function" "variable" "all") "What to search (default: command, i.e. things a user can M-x)")
-           (include_values boolean "Report current values of matching variables (default: true)")
+           (include_values boolean "Report current values of matching variables (default: false; a secret-bearing name is redacted either way)")
            (include_internal boolean "Include private symbols with -- in the name (default: false)")
            (max integer "Most results to return (default: 25)")))
 
@@ -849,7 +849,7 @@ IMPORTANT: This is the ONLY way to actually SEE image contents. Do NOT use find-
   :params ((path string "Path to the image file (required)" :required t)))
 
 (efrit-deftool "format_file"
-  :class write :handler efrit-do--handle-format-file :args :tool-input
+  :class exec :handler efrit-do--handle-format-file :args :tool-input
   :description "Auto-format a file using the appropriate formatter. Use after making edits to ensure consistent code style.
 
 EXAMPLES:
@@ -872,14 +872,14 @@ Returns a diff showing formatting changes, or a message if file was already form
   :params ((path string "File path to format (required)" :required t)))
 
 (efrit-deftool "beads_ready"
-  :class read :handler efrit-do--handle-beads-ready :args :tool-input
+  :class exec :handler efrit-do--handle-beads-ready :args :tool-input
   :description "Get ready work (unblocked issues) from beads issue tracker. No blockers, ready to work on immediately. Useful for finding tasks to work on next."
   :params ((limit integer "Maximum number of issues to return (optional)")
            (priority integer "Filter by priority level (optional, 0-4)")
            (assignee string "Filter by assignee username (optional)")))
 
 (efrit-deftool "beads_create"
-  :class write :handler efrit-do--handle-beads-create :args :tool-input
+  :class exec :handler efrit-do--handle-beads-create :args :tool-input
   :description "Create a new issue in beads issue tracker. Returns the created issue ID."
   :params ((title string "Issue title (required)" :required t)
            (type string "Issue type: bug, feature, task, epic, chore (optional)")
@@ -888,7 +888,7 @@ Returns a diff showing formatting changes, or a message if file was already form
            (acceptance string "Acceptance criteria (optional)")))
 
 (efrit-deftool "beads_update"
-  :class write :handler efrit-do--handle-beads-update :args :tool-input
+  :class exec :handler efrit-do--handle-beads-update :args :tool-input
   :description "Update an existing issue in beads issue tracker. Returns the updated issue details."
   :params ((id string "Issue ID (required)" :required t)
            (status string "New status: open, in_progress, blocked, closed (optional)")
@@ -897,13 +897,13 @@ Returns a diff showing formatting changes, or a message if file was already form
            (description string "Updated description (optional)")))
 
 (efrit-deftool "beads_close"
-  :class write :handler efrit-do--handle-beads-close :args :tool-input
+  :class exec :handler efrit-do--handle-beads-close :args :tool-input
   :description "Close an issue in beads issue tracker. Returns confirmation of closure."
   :params ((id string "Issue ID (required)" :required t)
            (reason string "Reason for closure (optional)")))
 
 (efrit-deftool "beads_list"
-  :class read :handler efrit-do--handle-beads-list :args :tool-input
+  :class exec :handler efrit-do--handle-beads-list :args :tool-input
   :description "List issues from beads issue tracker with optional filtering. Returns list of matching issues."
   :params ((status string "Filter by status: open, in_progress, blocked, closed (optional)")
            (priority integer "Filter by priority level (optional)")
@@ -912,7 +912,7 @@ Returns a diff showing formatting changes, or a message if file was already form
            (limit integer "Maximum issues to return (optional)")))
 
 (efrit-deftool "beads_show"
-  :class read :handler efrit-do--handle-beads-show :args :tool-input
+  :class exec :handler efrit-do--handle-beads-show :args :tool-input
   :description "Show detailed information about a specific issue in beads issue tracker. Returns full issue details including dependencies."
   :params ((id string "Issue ID (required)" :required t)))
 

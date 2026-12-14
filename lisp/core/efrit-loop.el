@@ -131,8 +131,10 @@ REASON is the engine's stop reason; the adapter translates it to its
 own conventions.  ERROR-MESSAGE and COMPLETION-MESSAGE are surfaced to
 the user where the session type supports it."
   ;; A "continue once" raise of a limit lasts for this turn only.
-  ;; This session's project only: another session's raise stands.
-  (efrit-limits-reset-once (efrit-limits-project-root))
+  ;; This session's only: another session's raise stands, even on the
+  ;; same checkout.
+  (efrit-limits-reset-once (efrit-limits-project-root)
+                           (funcall (efrit-loop-adapter-id-fn adapter) session))
   (when (fboundp 'efrit-reconnect-reset)
     (efrit-reconnect-reset (funcall (efrit-loop-adapter-id-fn adapter) session)))
   (efrit-publish 'turn-complete
@@ -759,9 +761,29 @@ the turn is handed to the user instead."
        (lambda ()
        (when (efrit-loop-adapter-thinking-p adapter)
          (efrit-publish 'thinking-stop `((:session-id . ,session-id))))
+       (cond
+        ;; the user cancelled while the reviewer was out: the turn is
+        ;; gone (or about to be), nothing of the batch runs
+        ((not (efrit-loop--session-active-p session adapter))
+         (efrit-log 'info "%s %s: review verdict %s arrived after the turn ended; dropped"
+                    name session-id (car verdict)))
+        ((funcall (efrit-loop-adapter-interrupt-p-fn adapter) session)
+         (efrit-log 'info "%s %s: review verdict %s arrived after a cancel; the batch does not run"
+                    name session-id (car verdict))
+         (efrit-loop--finish session adapter
+                             (funcall (efrit-loop-adapter-on-interrupt-fn adapter) session)))
+        (t
        (let ((count (efrit-review-note-verdict session-id (car verdict)
                                                (efrit-review-batch-signature content))))
          (pcase (car verdict)
+           ;; the review call itself failed and the policy let the batch
+           ;; through: no cover for later edits, no vouch read, the
+           ;; transcript must not say a reviewer approved anything
+           ((guard (efrit-review-verdict-unreviewed-p verdict))
+            (efrit-log 'info "%s %s: batch runs unreviewed by policy (%s)" name session-id
+                       (efrit-review-verdict-reason verdict))
+            (setq efrit-review--last-vouch nil)
+            (funcall (efrit-loop-adapter-execute-tools-fn adapter) session content))
            ('approve
             ;; later plain edits to these files this turn need no new
             ;; review (docs/designs/review-per-file.md)
@@ -839,10 +861,14 @@ the turn is handed to the user instead."
                  session adapter "review-rejected"
                  (format "The reviewer rejected the same proposal %d times this turn. Last reason: %s"
                          count (or reason "none given"))))
-               (t (funcall (efrit-loop-adapter-continue-fn adapter) session)))))))))))))
+               (t (funcall (efrit-loop-adapter-continue-fn adapter) session)))))))))))))))
 
 (declare-function efrit-review-describe-batch "efrit-review")
 (declare-function efrit-review-batch-signature "efrit-review")
+(declare-function efrit-review-batch-allowance-key "efrit-review")
+(declare-function efrit-review-verdict-unreviewed-p "efrit-review")
+(declare-function efrit-review-verdict-reason "efrit-review")
+(defvar efrit-review-escalation-options)
 (defvar efrit-unattended-mode)
 
 (defun efrit-loop--escalate-review (session adapter content count reason)
@@ -855,14 +881,15 @@ so the agent buffer shows the menu and the next input is the answer."
          (batch (efrit-review-describe-batch content))
          (question (format "The reviewer rejected this %d times: %s\nLast reason: %s\nWhat should the model do?"
                            count (string-trim batch) (or reason "none given")))
-         (options '("Allow it this once" "Drop it and continue the task" "Stop here")))
+         (options efrit-review-escalation-options))
     (efrit-log 'info "%s %s: review disagreement escalated to the user after %d rejections"
                (efrit-loop-adapter-name adapter) session-id count)
     ;; the REPL session remembers what was asked, so the answer can
-    ;; be turned into an allow (see `efrit-review-answer-escalation')
+    ;; be turned into an allow (see `efrit-review-answer-escalation');
+    ;; the allowance is for these exact inputs, not any edit to the files
     (when-let* ((fn (efrit-loop-adapter-set-pending-question-fn adapter)))
       (funcall fn session question options
-               (list :kind 'review :signature (efrit-review-batch-signature content)
+               (list :kind 'review :signature (efrit-review-batch-allowance-key content)
                      :count count :reason reason)))
     (efrit-publish 'question `((:session-id . ,session-id) (:question . ,question)
                                (:options . ,options) (:kind . review)))
@@ -939,6 +966,16 @@ and the results read as under `deny'; the caller ends the turn.
 Returns the kind of the answer."
   (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
          (kind (efrit-deferred-answer-kind answer)))
+    ;; a target the session file could not describe (an older format,
+    ;; a hand edit) cannot be granted as "the exact request the user
+    ;; saw": the answer is read as a denial and the user is told
+    (when (and (eq kind 'allow) (null (efrit-deferred-target deferred)))
+      (efrit-log 'warn "%s %s: deferred permission has no usable target; allow read as deny"
+                 (efrit-loop-adapter-name adapter) session-id)
+      (efrit-publish 'note `((:session-id . ,session-id) (:kind . sandbox) (:face . warning)
+                             (:text . ,(format "⛨ %s: the deferred request's target could not be read back from the session; not granted, the call is denied"
+                                               (or (efrit-deferred-tool deferred) "a tool")))))
+      (setq kind 'deny))
     (efrit-log 'info "%s %s: deferred permission answered %s" (efrit-loop-adapter-name adapter) session-id kind)
     (efrit-publish 'permission-answered `((:session-id . ,session-id) (:answer . ,(symbol-name kind))
                                           (:tool . ,(efrit-deferred-tool deferred))))
@@ -1044,6 +1081,18 @@ continues the loop."
                    (nth 0 tool-use-info)
                    (efrit-provenance-stamp session-id (nth 0 tool-use-info) (nth 1 tool-use-info)
                                            (nth 2 tool-use-info) efrit-deferred-skipped-result nil)
+                   t)
+                  results))
+           ;; the stream could not parse this call's input and marked it
+           ;; (efrit-api-stream--tool-input): answer the id, run nothing
+           ((efrit-tool-use-bad-input item)
+            (efrit-log 'warn "%s %s: tool %s (id: %s) not run: %s"
+                       name session-id (nth 1 tool-use-info) (nth 0 tool-use-info)
+                       (efrit-tool-use-bad-input item))
+            (push (efrit-api-build-tool-result
+                   (nth 0 tool-use-info)
+                   (format "Error: this call was not run. %s. Send it again with complete JSON input."
+                           (efrit-tool-use-bad-input item))
                    t)
                   results))
            (t
@@ -1194,9 +1243,15 @@ a dispatcher that still returns a string gets it wrapped as ok."
             (let* ((wrap (efrit-loop-adapter-wrap-dispatch-fn adapter))
                    (run (efrit-loop-adapter-dispatch-fn adapter))
                    (dispatch (lambda () (funcall run tool-item)))
-                   (result (if wrap
-                               (funcall wrap session dispatch)
-                             (funcall dispatch))))
+                   ;; both transports deliver the response from a
+                   ;; process sentinel or a timer, where Emacs binds
+                   ;; `inhibit-quit' to t: without this binding a C-g
+                   ;; during a tool was never a `quit' here, it waited
+                   ;; and landed in the next prompt
+                   (result (let ((inhibit-quit nil))
+                             (if wrap
+                                 (funcall wrap session dispatch)
+                               (funcall dispatch)))))
               (unless (efrit-tool-result-p result)
                 (error "Dispatcher for %s returned %s, not an efrit-tool-result"
                        tool-name (type-of result)))

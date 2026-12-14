@@ -212,18 +212,23 @@ auto-approve-clean skips the prompt only for a clean verdict."
 serious first with a location and an indented note, footer.  The plain
 text form and the rendered form carry the same words."
   (let* ((long (mapconcat #'identity (make-list 30 "word") " "))
+         (dir (file-name-as-directory (make-temp-file "efrit-pr-layout-" t)))
          (v (list :verdict 'reject :summary long :saw-everything t
                   :findings (list (list :severity 'low :file "b.el" :line 2 :note "minor")
                                   (list :severity 'high :file "a.el" :line 10 :note long)
-                                  (list :severity 'medium :file nil :line nil :note "no file"))
+                                  (list :severity 'medium :file nil :line nil :note "no file")
+                                  (list :severity 'info :file "../../init.el" :line 1 :note "outside"))
                   :reads '("a.el" "a.el" "b.el")))
-         (info (list :name "pkg" :version "2.0" :old-version "1.0" :dir "/nonexistent/"
+         (info (list :name "pkg" :version "2.0" :old-version "1.0" :dir dir
                      :files '("a.el" "b.el") :diff "d" :news nil))
          (efrit-package-review-model "rev")
          (efrit-package-review-fill-column 60)
-         (plain (efrit-package-review-report info v)))
+         (plain (progn
+                  (dolist (f '("a.el" "b.el"))
+                    (with-temp-file (expand-file-name f dir) (insert ";; x\n")))
+                  (efrit-package-review-report info v))))
     (should (string-prefix-p "REJECT  pkg 2.0  (from 1.0)\n" plain))
-    (should (string-match-p "^1 high, 1 medium, 1 low$" plain))
+    (should (string-match-p "^1 high, 1 medium, 1 low, 1 info$" plain))
     ;; the long summary was filled
     (should (cl-every (lambda (l) (<= (length l) 60)) (split-string plain "\n")))
     (should (< 1 (cl-count-if (lambda (l) (string-match-p "\\`word word" l)) (split-string plain "\n"))))
@@ -242,10 +247,15 @@ text form and the rendered form carry the same words."
       (goto-char (point-min))
       (should (search-forward "a.el:10" nil t))
       (should (button-at (1- (point))))
+      ;; a location the model named outside the package is text, not a button
+      (goto-char (point-min))
+      (should (search-forward "../../init.el:1" nil t))
+      (should-not (button-at (1- (point))))
       (goto-char (point-min))
       (search-forward "\nHIGH a.el")
       (should (memq 'efrit-package-review-high
-                    (let ((f (get-text-property (1+ (match-beginning 0)) 'face))) (if (listp f) f (list f)))))))
+                    (let ((f (get-text-property (1+ (match-beginning 0)) 'face))) (if (listp f) f (list f))))))
+    (delete-directory dir t))
   ;; no verdict: NO VERDICT badge, no severity counts of note, the raw answer shown
   (let* ((v (list :verdict 'error :summary "not a verdict" :raw "I cannot."))
          (info (list :name "pkg" :version "1" :files nil))

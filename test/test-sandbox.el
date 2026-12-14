@@ -14,6 +14,8 @@
   "Run BODY with a fresh temp project as the sandbox root and clean tables."
   (declare (indent 0))
   `(let* ((root (file-name-as-directory (make-temp-file "efrit-sb-" t)))
+          ;; a project grant registers its root in the data directory
+          (efrit-data-directory (file-name-as-directory (make-temp-file "efrit-sb-data-" t)))
           (efrit-project-root root)
           (efrit-sandbox-enabled t)
           (efrit-sandbox-default-project-grants '(read))
@@ -33,7 +35,8 @@
           ;; this back on
           (efrit-sandbox-shell-refuse-emacs-equivalents nil))
      (unwind-protect (progn ,@body)
-       (delete-directory root t))))
+       (delete-directory root t)
+       (delete-directory efrit-data-directory t))))
 
 (defvar efrit-project-root)
 
@@ -392,6 +395,9 @@ an exact-line target is never persisted."
   "Bad caps, relative targets, non-project scopes, and non-JSON are ignored."
   (test-sb--in-project
     (let ((file (efrit-sandbox-store-file root)))
+      ;; a hand-written file in a root efrit never registered is not read
+      ;; at all: register the root first, as a grant saved here would
+      (efrit-settings-register-project root)
       (make-directory (file-name-directory file) t)
       (with-temp-file file
         (insert "{\"version\":1,\"grants\":["
@@ -737,8 +743,10 @@ that does not exist; nothing here touches the file)."
                                 asked)
               answer))
            (efrit-sandbox-remote-hosts
+            ;; a plain name covers itself and its subdomains only; a
+            ;; prefix family is a regexp, whole-string anchored
             '(("open-box" . (:read allow :write ask))
-              ("locked-" . (:read deny :write deny))
+              ("locked-.*" . (:read deny :write deny))
               ("careful\\.example\\.org" . (:read ask :write once))))
            (efrit-sandbox-remote-default '(:read ask :write once))
            (open "/ssh:me@open-box:/srv/app/x.txt")

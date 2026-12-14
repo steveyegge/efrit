@@ -15,6 +15,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'loaddefs-gen nil t)   ; Emacs 29+
 ;; Emacs 28 fallback; deprecated from 29 where loaddefs-gen is used instead
 (with-suppressed-warnings ((obsolete autoload))
@@ -51,7 +52,6 @@
     out))
 
 (when noninteractive
-  (require 'cl-lib)
   (efrit-gen-autoloads))
 
 (provide 'efrit-gen-autoloads)

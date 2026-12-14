@@ -18,7 +18,7 @@
 
 ;;; Version Management
 
-(defconst efrit-version "0.35.19"
+(defconst efrit-version "0.36.0"
   "Version number of Efrit.
 This is the canonical version used throughout the project.
 Update this when releasing new versions.")
@@ -127,8 +127,6 @@ This is called automatically when the data directory is initialized."
 (when efrit-auto-initialize
   (efrit-config-initialize))
 
-(provide 'efrit-config)
-
 ;;; Session Safety Limits
 ;; These are the canonical, shared limits for all Efrit modes (chat, do, executor).
 ;; Individual modules may provide local overrides, but these are the defaults.
@@ -194,5 +192,7 @@ articles ran past 8192 and was cut; current Claude models allow far
 more.  Lower it if your endpoint or model rejects the value."
   :type 'integer
   :group 'efrit)
+
+(provide 'efrit-config)
 
 ;;; efrit-config.el ends here

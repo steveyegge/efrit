@@ -131,7 +131,10 @@ Uses proper accessor functions to avoid fragility when struct changes."
   (efrit-agent--in-agent-buffer event
     (efrit-agent--init-pending-tools)
     (let* ((tool-name (alist-get :tool event))
-           (row (efrit-agent--add-tool-call tool-name (alist-get :input event)))
+           ;; the API's tool_use id goes on the row: display_hint
+           ;; names the call by it (the row's own id is a counter)
+           (row (efrit-agent--add-tool-call tool-name (alist-get :input event)
+                                            (alist-get :tool-id event)))
            (key (or (alist-get :tool-id event) tool-name)))
       (puthash key
                (cons (list :id row :start-time (current-time))
@@ -401,8 +404,11 @@ the line keys to open, copy or move the file."
   (setq efrit-agent--activity-counter 0))
 
 (defun efrit-agent--on-session-end (event)
-  (efrit-agent-end-session (alist-get :success event) nil nil nil
-                           (efrit-agent--event-buffer event)))
+  "Subscriber: an efrit-do session ended; close it in its own buffer.
+Only when the event names one: `efrit-agent-end-session' falls back
+to the current agent buffer, which is whatever the user is reading."
+  (when-let* ((buffer (efrit-agent--event-buffer event)))
+    (efrit-agent-end-session (alist-get :success event) nil nil nil buffer)))
 
 ;;; Questions
 

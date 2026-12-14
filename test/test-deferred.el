@@ -155,8 +155,11 @@ question describes them in the sandbox's words."
         (should (equal target (efrit-deferred-target back)))
         (should (equal target from-file))
         (should (string-match-p (regexp-quote words) (efrit-deferred-question d))))))
-  ;; a target nobody can rebuild falls back to the catch-all
-  (should (eq t (efrit-deferred-target-from-json '(("kind" . "weird"))))))
+  ;; a target nobody can rebuild is nil, never the catch-all t: the
+  ;; loop reads nil as "cannot replay" and denies
+  (should-not (efrit-deferred-target-from-json '(("kind" . "weird"))))
+  (should-not (efrit-deferred-target-from-json '(("kind" . "host"))))
+  (should-not (efrit-deferred-target-from-json 42)))
 
 (defmacro test-deferred--with-loop (responses tool-fn &rest body)
   "Run BODY with the API stubbed to RESPONSES and the tool dispatcher to TOOL-FN (item → string).

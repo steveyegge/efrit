@@ -46,6 +46,9 @@
 (declare-function efrit-agent-dropped-dir "efrit-agent-mentions")
 (declare-function efrit-agent--in-input-region-p "efrit-agent-input")
 (declare-function efrit-agent-define-slash-command "efrit-agent-mentions")
+(declare-function efrit-agent-buffers "efrit-agent-core")
+(declare-function efrit-agent-instance-for-project "efrit-agent-instances")
+(declare-function efrit-agent-display "efrit-agent-core")
 (declare-function efrit-tool-introspect--construct-pieces "efrit-tool-introspect")
 (declare-function x-export-frames "xfns.c")
 
@@ -84,7 +87,8 @@ Signals `user-error' where frames cannot be exported."
                                  (efrit-agent-dropped-dir)))
          (bytes (efrit-agent-screenshot--png frame)))
     (let ((coding-system-for-write 'binary))
-      (with-temp-file path (set-buffer-multibyte nil) (insert bytes)))
+      (with-file-modes #o600
+        (with-temp-file path (set-buffer-multibyte nil) (insert bytes))))
     path))
 
 ;;;; Layout
@@ -164,24 +168,41 @@ be mapped (image pixel = frame pixel * factor)."
 
 ;;;; The command
 
+(defun efrit-agent-screenshot--target-buffer ()
+  "The agent buffer a screenshot goes to: this one, the project's, or the latest.
+Signals `user-error' when there is no agent buffer: the mention and
+the layout block landed at the end of whatever buffer was current
+\(a source file, from M-x in another frame)."
+  (or (and (derived-mode-p 'efrit-agent-mode) (current-buffer))
+      (and (fboundp 'efrit-agent-instance-for-project)
+           (ignore-errors (efrit-agent-instance-for-project)))
+      (car (efrit-agent-buffers))
+      (user-error "No agent buffer to attach the screenshot to; open one first")))
+
 (defun efrit-agent-attach-screenshot (&optional note)
-  "Capture the selected frame and attach it to the input, with its layout.
+  "Capture the selected frame and attach it to the agent input, with its layout.
 The image becomes a mention (previewed); the layout follows as a
 fenced block the model reads with it.  NOTE, when given, is put
-before both.  `/shot [note]' from the input."
+before both.  `/shot [note]' from the input.  From another buffer or
+frame (M-x), the frame is captured as it is and the mention goes to
+the agent buffer (`efrit-agent-screenshot--target-buffer')."
   (interactive)
   (require 'efrit-agent-mentions)
   (require 'efrit-agent-input)
   ;; The agent buffer is the selected window while the user types the
   ;; command: capture the frame as it is, which includes that buffer.
   ;; The user who wants another frame selects it and uses M-x.
-  (let* ((frame (selected-frame))
+  (let* ((target (efrit-agent-screenshot--target-buffer))
+         (frame (selected-frame))
          (layout (efrit-agent-screenshot-layout frame))
          (path (efrit-agent-screenshot-capture frame)))
-    (unless (efrit-agent--in-input-region-p) (goto-char (point-max)))
-    (when (and note (not (string-empty-p note))) (insert note " "))
-    (efrit-agent-dnd--insert-mention path)
-    (insert "\n```layout\n" layout "```\n")
+    (with-current-buffer target
+      (unless (efrit-agent--in-input-region-p) (goto-char (point-max)))
+      (when (and note (not (string-empty-p note))) (insert note " "))
+      (efrit-agent-dnd--insert-mention path)
+      (insert "\n```layout\n" layout "```\n"))
+    (unless (eq target (current-buffer))
+      (efrit-agent-display target t))
     (efrit-log 'info "screenshot: %s (%d windows)" path (length (window-list frame 'nomini)))
     (message "efrit: frame captured to %s; the layout is in the input" (abbreviate-file-name path))
     path))

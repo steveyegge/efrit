@@ -172,12 +172,20 @@ an alist of extras from the caller merged over the backend's own.")
 KIND is what was asked for (`image' or `video').  Signals an error
 with a readable message when the response has none.")
 
+(defconst efrit-media--reserved-request-fields '("model" "prompt" "input" "n")
+  "Request fields the protocol sets itself; no option may set them.
+`json-encode' writes a duplicate key twice and the endpoint keeps the
+last one, so an option named \"model\" or \"n\" would override the
+backend's pinned model or bill ten images instead of one.")
+
 (defun efrit-media--merge-options (backend options)
-  "BACKEND's options with OPTIONS laid over them."
+  "BACKEND's options with OPTIONS laid over them, the reserved fields removed.
+Keys are compared by name, whether strings or symbols."
   (let ((merged (copy-alist (efrit-media-backend-options backend))))
     (dolist (o options)
       (setf (alist-get (car o) merged nil nil #'equal) (cdr o)))
-    merged))
+    (cl-remove-if (lambda (o) (member (format "%s" (car o)) efrit-media--reserved-request-fields))
+                  merged)))
 
 (defun efrit-media--json-parse (text)
   "TEXT as nested alists with symbol keys, lists for arrays, nil for null/false."
@@ -208,16 +216,28 @@ A string or symbol key reads an object member, an integer an array element."
             ("n" . 1))
           (efrit-media--merge-options backend options)))
 
+(defconst efrit-media--extension-regexp "\\`[a-z0-9]\\{1,5\\}\\'"
+  "What a file extension may look like when the endpoint names it.")
+
+(defun efrit-media--safe-extension (extension)
+  "EXTENSION when it is a short word of letters and digits, else \"png\".
+The endpoint chose it: a value such as `png/../../x' must not become
+part of the path the bytes are written to."
+  (if (and (stringp extension) (string-match-p efrit-media--extension-regexp extension))
+      extension
+    "png"))
+
 (cl-defmethod efrit-media-parse ((_protocol (eql 'openai-images)) _kind text)
   (let* ((obj (efrit-media--json-parse text))
          (first (efrit-media--json-get obj "data" 0))
          (b64 (efrit-media--json-get first "b64_json"))
          (url (efrit-media--json-get first "url"))
-         (format (or (efrit-media--json-get obj "output_format")
-                     (efrit-media--json-get first "output_format")
-                     "png")))
+         (format (efrit-media--safe-extension
+                  (format "%s" (or (efrit-media--json-get obj "output_format")
+                                   (efrit-media--json-get first "output_format")
+                                   "png")))))
     (cond
-     (b64 (cons (efrit-media--decode-base64 b64 "image") (format "%s" format)))
+     (b64 (cons (efrit-media--decode-base64 b64 "image") format))
      (url (error "efrit-media: the endpoint returned a URL (%s), not the image bytes; ask it for b64_json" url))
      (t (error "efrit-media: no image in the response: %s"
                (or (efrit-media--json-get obj "error" "message")
@@ -281,13 +301,18 @@ A string or symbol key reads an object member, an integer an array element."
     (if (string-empty-p slug) "media" (truncate-string-to-width slug 40))))
 
 (defun efrit-media-file-name (prompt extension)
-  "A fresh path under `efrit-media-directory' for PROMPT's result with EXTENSION."
+  "A fresh path under `efrit-media-directory' for PROMPT's result with EXTENSION.
+EXTENSION passes `efrit-media--safe-extension'; the path is checked to
+lie in the directory before it is handed to a writer."
   (make-directory efrit-media-directory t)
-  (let* ((base (format "%s-%s" (format-time-string "%Y%m%d-%H%M%S") (efrit-media--slug prompt)))
+  (let* ((extension (efrit-media--safe-extension extension))
+         (base (format "%s-%s" (format-time-string "%Y%m%d-%H%M%S") (efrit-media--slug prompt)))
          (path (expand-file-name (concat base "." extension) efrit-media-directory))
          (n 1))
     (while (file-exists-p path)
       (setq path (expand-file-name (format "%s-%d.%s" base (cl-incf n) extension) efrit-media-directory)))
+    (unless (file-in-directory-p path efrit-media-directory)
+      (error "efrit-media: %s is not under %s" path efrit-media-directory))
     path))
 
 (defun efrit-media--sidecar (file)
@@ -316,29 +341,33 @@ A string or symbol key reads an object member, an integer an array element."
           (json-parse-buffer :object-type 'alist :array-type 'list))))))
 
 (defun efrit-media--finish (job response error)
-  "Turn JOB's RESPONSE text (or ERROR) into a file for the callback."
-  (let ((callback (efrit-media-job-callback job))
-        (backend (efrit-media-job-backend job)))
+  "Turn JOB's RESPONSE text (or ERROR) into a file for the callback.
+The callback runs once, outside the error handler: a callback that
+signals must not be called again with its own error."
+  (let* ((callback (efrit-media-job-callback job))
+         (backend (efrit-media-job-backend job))
+         (outcome
+          (condition-case err
+              (cond
+               (error
+                (cons nil (if (equal error "cancelled") error
+                            (format "%s: %s" (efrit-media-backend-name backend) error))))
+               (t
+                (pcase-let* ((`(,bytes . ,ext) (efrit-media-parse (efrit-media-backend-protocol backend)
+                                                                  (efrit-media-job-kind job) response))
+                             (file (efrit-media-file-name (efrit-media-job-prompt job) ext)))
+                  (let ((coding-system-for-write 'no-conversion))
+                    (with-temp-file file
+                      (set-buffer-multibyte nil)
+                      (insert bytes)))
+                  (efrit-media--write-sidecar file job)
+                  (setq efrit-media-last file)
+                  (efrit-log 'info "media: %s made %s in %.0fs" (efrit-media-backend-name backend)
+                             (file-name-nondirectory file) (float-time (time-since (efrit-media-job-started job))))
+                  (cons file nil))))
+            (error (cons nil (error-message-string err))))))
     (setq efrit-media--active (delq job efrit-media--active))
-    (condition-case err
-        (cond
-         (error
-          (funcall callback nil (if (equal error "cancelled") error
-                                  (format "%s: %s" (efrit-media-backend-name backend) error))))
-         (t
-          (pcase-let* ((`(,bytes . ,ext) (efrit-media-parse (efrit-media-backend-protocol backend)
-                                                            (efrit-media-job-kind job) response))
-                       (file (efrit-media-file-name (efrit-media-job-prompt job) ext)))
-            (let ((coding-system-for-write 'no-conversion))
-              (with-temp-file file
-                (set-buffer-multibyte nil)
-                (insert bytes)))
-            (efrit-media--write-sidecar file job)
-            (setq efrit-media-last file)
-            (efrit-log 'info "media: %s made %s in %.0fs" (efrit-media-backend-name backend)
-                       (file-name-nondirectory file) (float-time (time-since (efrit-media-job-started job))))
-            (funcall callback file nil))))
-      (error (funcall callback nil (error-message-string err))))))
+    (funcall callback (car outcome) (cdr outcome))))
 
 (cl-defun efrit-media-generate (prompt callback &key kind backend options)
   "Generate KIND (`image' by default) from PROMPT with BACKEND; call CALLBACK.

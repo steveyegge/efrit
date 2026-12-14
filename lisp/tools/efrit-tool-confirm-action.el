@@ -118,18 +118,26 @@ REASON is optional reason for rejection (e.g., 'timeout, 'user_rejected)."
 
 (defun efrit-confirm--prompt-user (action details severity options)
   "Ask the user with efrit's chooser; wait as long as they take.
-Returns response plist with :confirmed, :choice, :response_time_seconds, :reason.
+Returns response plist with :confirmed, :choice, :affirmative,
+:response_time_seconds, :reason.
 One menu for every severity (2026-10-21: the info prompt was a bare
 `y-or-n-p' in the echo area).  info/warning: y and n, or the caller's
 OPTIONS as keys; danger: the yes is spelled out and the key is Y, so
-a reflex y does not confirm it."
+a reflex y does not confirm it.  With the caller's own OPTIONS the
+first one is the affirmative: `confirmed' is whether the user chose
+it, and :affirmative names it so the result can say so (until 0.35.19
+only a choice spelled \"yes\" confirmed, and \"Continue\" was reported
+as a refusal)."
   (require 'efrit-choice)
   (let* ((start-time (current-time))
          (options-list (or options '("Yes" "No")))
+         (custom (and (not (eq severity 'danger))
+                      (not (equal options-list '("Yes" "No")))))
+         (affirmative (if custom (car options-list) "Yes"))
          (items (cond
                  ((eq severity 'danger)
                   '(("Y" "YES, do it (destructive)" "Yes") ("n" "no" "No")))
-                 ((equal options-list '("Yes" "No"))
+                 ((not custom)
                   '(("y" "yes" "Yes") ("n" "no" "No")))
                  (t (mapcar (lambda (o) (list nil o o)) options-list))))
          (detail (concat (pcase severity ('danger "DANGER: destructive, not undoable\n") ('warning "warning\n") (_ ""))
@@ -140,8 +148,9 @@ a reflex y does not confirm it."
                    ('cancelled nil)
                    (`(:typed . ,s) s)
                    (s s))))
-    (list :confirmed (and (stringp choice) (string= (downcase choice) "yes"))
+    (list :confirmed (and (stringp choice) (string= (downcase choice) (downcase affirmative)))
           :choice choice
+          :affirmative (and custom affirmative)
           :reason (and (null choice) "user_cancelled")
           :response_time_seconds (float-time (time-subtract (current-time) start-time)))))
 
@@ -196,19 +205,27 @@ Returns a standard tool response with confirmation result."
         (setq efrit-confirm--last-response response)
 
         ;; Build result
-        (efrit-tool-success
-         (if (plist-get response :confirmed)
-             ;; Confirmed
-             `((confirmed . t)
-               (choice . ,(plist-get response :choice))
-               (response_time_seconds . ,(plist-get response :response_time_seconds)))
-           ;; Rejected or cancelled; say so in words
-           `((confirmed . :json-false)
-             (choice . ,(or (plist-get response :choice) :null))
-             (reason . ,(or (plist-get response :reason) "user_rejected"))
-             (note . ,(if (equal (plist-get response :reason) "user_cancelled")
-                          "The user cancelled the prompt (C-g); nothing was run."
-                        "The user declined; nothing was run.")))))))))
+        (let ((affirmative (plist-get response :affirmative))
+              (choice (plist-get response :choice)))
+          (efrit-tool-success
+           (if (plist-get response :confirmed)
+               ;; Confirmed
+               `((confirmed . t)
+                 (choice . ,choice)
+                 (response_time_seconds . ,(plist-get response :response_time_seconds))
+                 ,@(when affirmative
+                     `((note . ,(format "confirmed means the user chose the first option, %s" affirmative)))))
+             ;; Rejected or cancelled; say so in words
+             `((confirmed . :json-false)
+               (choice . ,(or choice :null))
+               (reason . ,(or (plist-get response :reason) "user_rejected"))
+               (note . ,(cond
+                         ((equal (plist-get response :reason) "user_cancelled")
+                          "The user cancelled the prompt (C-g); nothing was run.")
+                         (affirmative
+                          (format "The user chose %s, not the first option %s; nothing was run."
+                                  choice affirmative))
+                         (t "The user declined; nothing was run.")))))))))))
 
 ;;; Interactive Testing
 

@@ -118,36 +118,53 @@ note; any other error is FAIL with the error text."
   (efrit-log 'info "live %s [%s] %s: %s" id role status (or note ""))
   status)
 
+(defvar efrit-live-quit-stops-run nil
+  "When non-nil, C-g during a step is re-signalled after the step is recorded.
+The test drive binds it: its rule is that one C-g stops the drive,
+and section 14 runs a dozen live steps in a row.  Nil for the
+orchestrator, where a quit is one step's FAIL and the next step runs.")
+
 (defun efrit-live-run (id)
   "Run live step ID; return its status as a string (\"PASS\", \"FAIL\", \"SKIP\").
 The entry point for `emacsclient -e': the string is what the client
-prints.  The note is in the results file and in `*efrit-log*'."
+prints.  The note is in the results file and in `*efrit-log*'.
+A step's value must be PASS, FAIL, SKIP or (STATUS . NOTE): anything
+else is a FAIL, so a stray value (a status string from a nested
+`efrit-live-run', nil) cannot pass."
   (interactive (list (completing-read "Live step: " (mapcar #'car efrit-live--steps) nil t)))
   (let* ((step (or (alist-get id efrit-live--steps nil nil #'equal)
                    (error "No live step %s" id)))
          (role (plist-get step :role))
          (t0 (float-time))
+         (quit-seen nil)
          (outcome
-          (condition-case err
-              ;; nobody is at the keyboard: whatever runs under this
-              ;; step's wait loop -- the model's tools, a timer of the
-              ;; user's own config -- must not raise a prompt only a key
-              ;; can answer.  A package upgrade's `.dir-locals.el'
-              ;; question ("apply? y, n, !, i, +") sat on top of 1.2c for
-              ;; an hour on the mini (2026-12-10); the step's timeout
-              ;; cannot fire beneath it.
-              (let* ((enable-local-variables :safe)
-                     (r (funcall (plist-get step :fn))))
-                (pcase r
-                  (`(,st . ,note) (cons st note))
-                  ((or 'PASS 'FAIL 'SKIP) (cons r nil))
-                  (_ (cons 'PASS (and r (format "%s" r))))))
-            (efrit-live-fail (cons 'FAIL (cadr err)))
-            (quit (cons 'FAIL "interrupted"))
-            (error (cons 'FAIL (format "error: %s" (error-message-string err)))))))
+          (unwind-protect
+              (condition-case err
+                  ;; nobody is at the keyboard: whatever runs under this
+                  ;; step's wait loop -- the model's tools, a timer of the
+                  ;; user's own config -- must not raise a prompt only a key
+                  ;; can answer.  A package upgrade's `.dir-locals.el'
+                  ;; question ("apply? y, n, !, i, +") sat on top of 1.2c for
+                  ;; an hour on the mini; the step's timeout
+                  ;; cannot fire beneath it.
+                  (let* ((enable-local-variables :safe)
+                         (r (funcall (plist-get step :fn))))
+                    (pcase r
+                      (`(,(and st (or 'PASS 'FAIL 'SKIP)) . ,note) (cons st note))
+                      ((or 'PASS 'FAIL 'SKIP) (cons r nil))
+                      (_ (cons 'FAIL (format "step returned %S" r)))))
+                (efrit-live-fail (cons 'FAIL (cadr err)))
+                (quit (setq quit-seen t) (cons 'FAIL "interrupted"))
+                (error (cons 'FAIL (format "error: %s" (error-message-string err)))))
+            ;; the step's event capture ends with the step: a subscription
+            ;; left on the bus would record every event of every session
+            ;; for the rest of the Emacs
+            (efrit-live-unwatch))))
     (let ((status (efrit-live--record id role (car outcome) (cdr outcome) (- (float-time) t0))))
       (when (called-interactively-p 'any)
         (message "efrit-live %s: %s%s" id status (if (cdr outcome) (format " — %s" (cdr outcome)) "")))
+      (when (and quit-seen efrit-live-quit-stops-run)
+        (signal 'quit nil))
       (symbol-name status))))
 
 (defvar efrit-live--background (make-hash-table :test 'equal)
@@ -217,8 +234,15 @@ between machines itself; this is for the in-Emacs handshakes."
 (defvar efrit-live--events nil "Events since `efrit-live-watch', newest first.")
 (defvar efrit-live--watching nil)
 
+(defconst efrit-live--events-cap 20000
+  "Most events kept; the oldest go first.  A safety net for a watch
+left on outside `efrit-live-run' (which unsubscribes when the step
+ends): a long-lived Emacs must not keep every event of every session.")
+
 (defun efrit-live--on-event (event)
-  (push event efrit-live--events))
+  (push event efrit-live--events)
+  (let ((last (nthcdr (1- efrit-live--events-cap) efrit-live--events)))
+    (when (cdr last) (setcdr last nil))))
 
 (defun efrit-live-watch ()
   "Start recording bus events (idempotent); clears the record."
@@ -468,7 +492,6 @@ mean to answer use `efrit-live-answer', never this."
 (defvar efrit-guard-min-calls)
 (defvar efrit-guard-errors)
 (declare-function efrit-limits-set "efrit-limits" (name value scope &optional root))
-(declare-function efrit-limits-reset-session "efrit-limits")
 (declare-function efrit-timers-list "efrit-timers" (&optional session-id now))
 (declare-function efrit-timers-cancel "efrit-timers" (id &optional session-id))
 (declare-function efrit-notes-live "efrit-notes" (&optional root))
@@ -639,9 +662,12 @@ live, step 1.2d), and nothing defers."
                             (lambda (e) (string-match-p "\\[timer #" (or (alist-get :input e) ""))))
      efrit-live-turn-timeout)
     (efrit-live-check (efrit-live-notes "a timer starts this turn") "no ⏲ note on the timer's turn")
-    ;; the flag must not leak: a user's turn right after is attended
+    ;; the flag must not leak: a user's turn right after is attended.
+    ;; The flag is session-local: outside `efrit-with-session' the symbol
+    ;; holds the global nil whatever the session stored
     (efrit-live-turn "Reply with the single word attended.")
-    (efrit-live-check (not (bound-and-true-p efrit-prompt-turn-unattended)) "unattended flag still set after the timer turn")
+    (efrit-live-check (not (efrit-with-session (efrit-live-session-id) efrit-prompt-turn-unattended))
+                      "unattended flag still set after the timer turn")
     'PASS))
 
 (efrit-live-defstep "1.5a" solo "look-back: at the cap the model looks back with no tools and the turn ends with that answer"
@@ -657,7 +683,9 @@ live, step 1.2d), and nothing defers."
             (efrit-live-check lb "no look-back event")
             (efrit-live-check (null (efrit-live-events 'look-back-verdict (efrit-live-session-id))) "a judge ran while attended")
             (cons 'PASS (format "status %s" (alist-get :status lb)))))
-      (efrit-limits-reset-session))))
+      ;; only the scratch project's override: `efrit-limits-reset-session'
+      ;; would drop the user's own session raises in every project
+      (efrit-limits-set 'max-iterations nil 'session (efrit-live-project)))))
 
 (efrit-live-defstep "1.5b" solo "look-back: under YOLO the judge decides; only CONTINUE goes on"
   (require 'efrit-limits)
@@ -688,7 +716,7 @@ live, step 1.2d), and nothing defers."
               (efrit-live-check (= continued (cl-count 'continue verdicts))
                                 "continued %d times for verdicts %S" continued verdicts)
               (cons 'PASS (format "verdicts %S" verdicts))))))
-      (efrit-limits-reset-session))))
+      (efrit-limits-set 'max-iterations nil 'session (efrit-live-project)))))
 
 (efrit-live-defstep "1.6" solo "guard: repeated failures get one PROCESS CHECK redirect"
   (require 'efrit-guard)
@@ -737,7 +765,12 @@ live, step 1.2d), and nothing defers."
         (efrit-notes-forget (car (plist-get newest :refs)) root)
         (efrit-live-check (null (plist-get (efrit-notes-get (plist-get newest :id) root) :refs))
                           "the forgotten id is still cited")
-        (cons 'PASS (format "%d live note(s)" (length (efrit-notes-live root))))))))
+        (let ((remaining (length (efrit-notes-live root))))
+          ;; the correcting note goes too: the scratch root is deleted at
+          ;; the end of the run, and the user's notes.json would keep one
+          ;; orphan project per run
+          (efrit-notes-forget (plist-get newest :id) root)
+          (cons 'PASS (format "%d live note(s) before the cleanup" remaining)))))))
 
 (efrit-live-defstep "1.8" solo "handoff: the session is held, input queues, the id and the timers move"
   (require 'efrit-handoff)
@@ -786,6 +819,33 @@ live, step 1.2d), and nothing defers."
       (cons 'PASS (format "locals %d guard %d provenance %d for %d buffer(s)"
                           (hash-table-count efrit-session--locals) (hash-table-count efrit-guard--records)
                           (hash-table-count efrit-provenance--turn) (length (efrit-agent-buffers)))))))
+
+(declare-function efrit-notes-all "efrit-notes" (&optional root))
+
+(defun efrit-live-cleanup ()
+  "Remove what the solo steps made; return a note saying what went.
+The scratch agent buffer, the scratch project, the outside directory,
+and every note filed under the scratch root in the user's notes.json
+\(its root is a temp directory: nothing else will ever ask for them)."
+  (require 'efrit-notes)
+  (let ((root efrit-live--root) (notes 0))
+    (when root
+      (dolist (id (mapcar (lambda (n) (plist-get n :id)) (efrit-notes-all root)))
+        (when (ignore-errors (efrit-notes-forget id root) t) (cl-incf notes))))
+    (when (buffer-live-p efrit-live--buffer)
+      (let ((kill-buffer-query-functions nil))
+        (with-current-buffer efrit-live--buffer
+          (when (efrit-agent--session-busy-p) (ignore-errors (efrit-agent-cancel))))
+        (kill-buffer efrit-live--buffer)))
+    (setq efrit-live--buffer nil)
+    (dolist (dir (list root efrit-live--outside-dir))
+      (when (and dir (file-directory-p dir))
+        (delete-directory dir t)))
+    (setq efrit-live--root nil efrit-live--outside-dir nil)
+    (format "%d note(s) forgotten; %s" notes (if root (abbreviate-file-name root) "no scratch project"))))
+
+(efrit-live-defstep "1.x-cleanup" solo "remove the scratch project, its buffer, the outside directory and its notes"
+  (cons 'PASS (efrit-live-cleanup)))
 
 ;;;; Phases 2–3: sync host and peer (two Emacsen; the orchestrator sequences them)
 
@@ -948,7 +1008,8 @@ With a TLS listener, the TLS form that also names the address and pins the certi
   'PASS)
 
 (efrit-live-defstep "2.14-host" host "handoff with a peer attached: the peer step checks it followed"
-  (efrit-live-run "1.8"))
+  ;; the inner run's status is a string; the step's value must be the symbol
+  (intern (efrit-live-run "1.8")))
 
 (efrit-live-defstep "3.1-host" host "TLS listener on efrit-sync-tls-bind (set it first); prints the TLS pairing code"
   (require 'efrit-sync-host) (require 'efrit-sync-tls)
@@ -1058,7 +1119,7 @@ With a TLS listener, the TLS form that also names the address and pins the certi
          (ssh (efrit-sync-link-ssh link)))
     (efrit-live-check (processp ssh) "this link has no ssh forward (local or TLS); use 2.12-peer with a host restart")
     (delete-process ssh)
-    (efrit-live-run "2.12-peer")))
+    (intern (efrit-live-run "2.12-peer"))))
 
 (defvar efrit-live--replica nil
   "The replica buffer 2.13-peer opened, for the steps after it.

@@ -125,19 +125,25 @@ the end marker is dropped unless ORIGINAL ended with one."
 (defun efrit-rewrite-trim-echo (reply before after)
   "REPLY without a prefix that repeats the end of BEFORE or a suffix
 that repeats the start of AFTER.  Models often echo both; the longest
-match of at least one full line is removed (after minuet 2)."
+match of at least one full line is removed (after minuet 2).  A match
+of newlines alone is not a line: BEFORE ends with the region's own
+newline and AFTER may begin with one, and those belong to the reply."
   (let ((out reply))
     ;; prefix echoing the tail of BEFORE
     (cl-loop for i from (min (length before) (length out)) downto 1
              for tail = (substring before (- (length before) i))
-             when (and (string-prefix-p tail out) (string-match-p "\n" tail))
+             when (and (string-prefix-p tail out) (efrit-rewrite--line-p tail))
              do (setq out (substring out i)) and return nil)
     ;; suffix echoing the head of AFTER
     (cl-loop for i from (min (length after) (length out)) downto 1
              for head = (substring after 0 i)
-             when (and (string-suffix-p head out) (string-match-p "\n" head))
+             when (and (string-suffix-p head out) (efrit-rewrite--line-p head))
              do (setq out (substring out 0 (- (length out) i))) and return nil)
     out))
+
+(defun efrit-rewrite--line-p (text)
+  "Non-nil when TEXT holds a newline and at least one other character."
+  (and (string-match-p "\n" text) (string-match-p "[^\n]" text)))
 
 ;;;###autoload
 (defun efrit-rewrite-region (start end instruction)

@@ -336,9 +336,6 @@ non-nil."
 
 ;; Security validation completely removed
 
-(defvar efrit-tools--eval-fix-note nil
-  "What `efrit-elisp-fix' did to the expression being evaluated, for the result.")
-
 (defun efrit-tools-eval-sexp (sexp-string)
   "Evaluate the Lisp expression in SEXP-STRING and return the result as a string.
 Handles parsing, evaluation, error handling, and result formatting."
@@ -361,40 +358,40 @@ Handles parsing, evaluation, error handling, and result formatting."
   (efrit-tools--increment-rate-limit "eval_sexp")
 
   ;; Unbalanced parens are fixed before the read when the fix reads;
-  ;; the result says so, so the model sees what it sent was off
-  (let ((fix (and (not (condition-case nil (progn (efrit-tools--safe-read sexp-string) t) (error nil)))
-                  (efrit-elisp-fix sexp-string))))
+  ;; the result says so, so the model sees what it sent was off.  The
+  ;; note is local to this call: a denial below leaves nothing behind
+  ;; for the next expression's result.
+  (let* ((fix (and (not (condition-case nil (progn (efrit-tools--safe-read sexp-string) t) (error nil)))
+                   (efrit-elisp-fix sexp-string)))
+         (fix-note (cdr fix)))
     (when fix
-      (efrit-log 'info "eval_sexp: %s" (cdr fix))
-      (setq efrit-tools--eval-fix-note (cdr fix)
-            sexp-string (car fix))))
+      (efrit-log 'info "eval_sexp: %s" fix-note)
+      (setq sexp-string (car fix)))
 
-  (let ((result-data (condition-case err
-                         (efrit-tools--eval-with-context
-                          (efrit-tools--parse-sexp-string sexp-string))
-                       ;; A sandbox denial is not an eval error: let it
-                       ;; reach the dispatcher, which ends the turn
-                       (efrit-sandbox-denied (signal (car err) (cdr err)))
-                       (error (efrit-tools--handle-eval-error err sexp-string)))))
+    (let ((result-data (condition-case err
+                           (efrit-tools--eval-with-context
+                            (efrit-tools--parse-sexp-string sexp-string))
+                         ;; A sandbox denial is not an eval error: let it
+                         ;; reach the dispatcher, which ends the turn
+                         (efrit-sandbox-denied (signal (car err) (cdr err)))
+                         (error (efrit-tools--handle-eval-error err sexp-string)))))
 
-    ;; Return formatted result
-    (prog1
-        (concat
-         (if (plist-get result-data :success)
-             (concat (format "%s" (plist-get result-data :result))
-                     ;; side effects worth knowing about
-                     (when-let* ((ms (plist-get result-data :messages)))
-                       (format "\n[messages during evaluation: %s]"
-                               (efrit-truncate-string (mapconcat #'identity ms " | ") 400)))
-                     (when-let* ((bs (plist-get result-data :changed-buffers)))
-                       (format "\n[buffers changed: %s]" (mapconcat #'identity bs ", "))))
-           (format "Error evaluating %s: %s"
-                   (efrit-truncate-string (plist-get result-data :input) 30)
-                   (plist-get result-data :error)))
-         (when efrit-tools--eval-fix-note
-           (format "\n[Your expression was unbalanced: %s. Fixed before evaluation; write balanced Lisp.]"
-                   efrit-tools--eval-fix-note)))
-      (setq efrit-tools--eval-fix-note nil))))
+      ;; Return formatted result
+      (concat
+       (if (plist-get result-data :success)
+           (concat (format "%s" (plist-get result-data :result))
+                   ;; side effects worth knowing about
+                   (when-let* ((ms (plist-get result-data :messages)))
+                     (format "\n[messages during evaluation: %s]"
+                             (efrit-truncate-string (mapconcat #'identity ms " | ") 400)))
+                   (when-let* ((bs (plist-get result-data :changed-buffers)))
+                     (format "\n[buffers changed: %s]" (mapconcat #'identity bs ", "))))
+         (format "Error evaluating %s: %s"
+                 (efrit-truncate-string (plist-get result-data :input) 30)
+                 (plist-get result-data :error)))
+       (when fix-note
+         (format "\n[Your expression was unbalanced: %s. Fixed before evaluation; write balanced Lisp.]"
+                 fix-note))))))
 
 ;;; Safe Text Manipulation Functions
 
@@ -714,17 +711,26 @@ Arguments:
 
 ;;; Pure Tools for Claude to Use Explicitly
 
+(defvar efrit-tool-report-buffer)   ; efrit-tool-edit-buffer.el: the buffers efrit made
+
 (defun efrit-tools-create-buffer (name content &optional mode)
   "Create a buffer with NAME and CONTENT, optionally setting MODE.
 This is a pure executor tool - no smart decisions about formatting.
-MODE can be a symbol like \\='markdown-mode, \\='org-mode, \\='text-mode, etc."
+MODE can be a symbol like \\='markdown-mode, \\='org-mode, \\='text-mode, etc.
+Only a major mode is entered (`efrit-major-mode-p'): the name comes
+from the model.  An existing buffer of that NAME is erased, so it
+passes the sandbox's buffer check first (a file outside the project
+needs a grant)."
+  (when-let* ((existing (get-buffer name)))
+    (efrit-sandbox-check-buffer existing "buffer_create"))
   (let ((buffer (get-buffer-create name)))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert content)
-        (when (and mode (fboundp mode))
+        (when (efrit-major-mode-p mode)
           (funcall mode))
+        (setq-local efrit-tool-report-buffer t)
         (goto-char (point-min))
         (setq buffer-read-only t)))
     
@@ -755,11 +761,19 @@ This provides explicit sorting control to Claude rather than hardcoded logic."
 
 (defun efrit-tools-display-in-buffer (buffer-name content &optional window-height)
   "Display CONTENT in buffer BUFFER-NAME with optional WINDOW-HEIGHT.
-Pure display control tool for Claude."
+Pure display control tool for Claude.  The buffer is erased first, so
+an existing one must be one efrit made (`efrit-tool-report-buffer'):
+a file the user visits, or the agent buffer itself, is refused."
+  (when-let* ((existing (get-buffer buffer-name)))
+    (unless (and (local-variable-p 'efrit-tool-report-buffer existing)
+                 (buffer-local-value 'efrit-tool-report-buffer existing))
+      (error "Buffer %s exists and efrit did not create it; display in a new buffer name" buffer-name))
+    (efrit-sandbox-check-buffer existing "display_in_buffer"))
   (with-current-buffer (get-buffer-create buffer-name)
     (let ((inhibit-read-only t))
       (erase-buffer)
-      (insert content)))
+      (insert content)
+      (setq-local efrit-tool-report-buffer t)))
   (display-buffer (get-buffer buffer-name) 
                   `(display-buffer-reuse-window
                     display-buffer-below-selected

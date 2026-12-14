@@ -79,8 +79,12 @@ Through VC (`efrit-vcs-diff'); context_lines is honoured via
 `vc-git-diff-switches' for Git.  Returns a standard tool response."
   (efrit-tool-execute vcs_diff args
     (let* ((path-input (alist-get 'path args))
-           (staged (alist-get 'staged args))
-           (commit (alist-get 'commit args))
+           (staged (efrit-json-bool (alist-get 'staged args)))
+           ;; checked here too, before any VC call: a commit that starts
+           ;; with "-" would reach git as an option
+           (commit (condition-case err
+                       (efrit-vcs-check-revision (alist-get 'commit args))
+                     (efrit-vcs-error (signal 'user-error (cdr err)))))
            (context-lines (or (alist-get 'context_lines args) 3))
            (path-info (efrit-resolve-path path-input 'read "vcs_diff"))
            (path (plist-get path-info :path))

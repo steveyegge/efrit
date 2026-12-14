@@ -55,10 +55,10 @@
 (declare-function efrit-agent-new-instance "efrit-agent-instances")
 (declare-function efrit-agent-tab-line-label-default "efrit-agent-tab-line")
 (declare-function efrit-agent-relocate-session "efrit-agent-instances")
+(declare-function efrit-agent-settings-model-label "efrit-agent-settings" (&optional buffer))
 (declare-function eshell "eshell")
 (defvar efrit-agent--repl-session)
 (defvar efrit-agent--instance)
-(defvar efrit-default-model)
 
 (defconst efrit-agent-dashboard-buffer "*efrit agents*")
 
@@ -78,9 +78,10 @@
   "Tag agent BUFFER's session with FOLDER (\"Work/Billing\"); empty clears it.
 Nothing moves on disk; the dashboard groups by it."
   (interactive
-   (let ((buf (or (and (derived-mode-p 'efrit-agent-mode) (current-buffer))
-                  (and (derived-mode-p 'tabulated-list-mode) (tabulated-list-get-id))
-                  (user-error "No agent buffer here"))))
+   (let ((buf (cond ((derived-mode-p 'efrit-agent-mode) (current-buffer))
+                    ;; a folder heading row has a string id, not a buffer
+                    ((derived-mode-p 'tabulated-list-mode) (efrit-agent-dashboard--require-buffer))
+                    (t (user-error "No agent buffer here")))))
      (list buf (read-string "Folder (empty for none): " (efrit-agent-folder buf)))))
   (let ((session (buffer-local-value 'efrit-agent--repl-session buffer))
         (folder (string-trim (replace-regexp-in-string "/+" "/" folder) "/+" "/+")))
@@ -91,14 +92,34 @@ Nothing moves on disk; the dashboard groups by it."
 
 ;;;; Rows
 
+(defconst efrit-agent-dashboard-vc-cache-seconds 5
+  "How long a root's branch and dirty count are reused between redraws.")
+
+(defvar efrit-agent-dashboard--vc-cache (make-hash-table :test 'equal)
+  "ROOT → (TIME BRANCH . DIRTY), the VC facts of the last redraws.")
+
+(defun efrit-agent-dashboard--vc-info (root)
+  "(BRANCH . DIRTY) of the tree at ROOT, cached for `efrit-agent-dashboard-vc-cache-seconds'.
+Each is a VC subprocess with a blocking wait; a redraw per event ran
+them for every row, inside the REPL loop's callback."
+  (let ((hit (gethash root efrit-agent-dashboard--vc-cache))
+        (now (float-time)))
+    (if (and hit (< (- now (car hit)) efrit-agent-dashboard-vc-cache-seconds))
+        (cdr hit)
+      (let* ((vc-root (ignore-errors (efrit-vcs-root root)))
+             (info (cons (or (and vc-root (ignore-errors (efrit-vcs-branch vc-root))) "")
+                         (and vc-root (ignore-errors (length (efrit-vcs-status-files vc-root)))))))
+        (puthash root (cons now info) efrit-agent-dashboard--vc-cache)
+        info))))
+
 (defun efrit-agent-dashboard--row (buf)
   "The dashboard row for agent BUF."
   (with-current-buffer buf
     (let* ((session efrit-agent--repl-session)
            (root (or (and session (efrit-repl-session-project-root session)) default-directory))
-           (vc-root (ignore-errors (efrit-vcs-root root)))
-           (branch (or (and vc-root (ignore-errors (efrit-vcs-branch vc-root))) ""))
-           (dirty (and vc-root (ignore-errors (length (efrit-vcs-status-files vc-root)))))
+           (vc-info (efrit-agent-dashboard--vc-info root))
+           (branch (car vc-info))
+           (dirty (cdr vc-info))
            (status (cond ((buffer-local-value 'efrit-agent--waiting buf) "waiting")
                          (session (format "%s" (efrit-repl-session-status session)))
                          (t "no session")))
@@ -115,7 +136,9 @@ Nothing moves on disk; the dashboard groups by it."
                     (if dirty (number-to-string dirty) "")
                     (efrit-pill status :state (intern status))
                     (if (> queue 0) (number-to-string queue) "")
-                    (or (bound-and-true-p efrit-default-model) "")
+                    ;; the session's own model (the header dropdown
+                    ;; sets one per buffer), not the global default
+                    (efrit-agent-settings-model-label buf)
                     (if last (format-time-string "%H:%M:%S" last) ""))))))
 
 (defun efrit-agent-dashboard--folder-row (folder count)
@@ -295,10 +318,27 @@ Machina's z, 2026-10-14)."
           (list " " (if logo (efrit-agent-logo-clickable logo "efrit agents dashboard") "")
                 " " (efrit-agent-dashboard--header)))))
 
-(defun efrit-agent-dashboard--on-change (_event)
+(defvar efrit-agent-dashboard--refresh-timer nil
+  "The idle refresh a status or attention event scheduled, or nil.")
+
+(defun efrit-agent-dashboard--refresh ()
+  "Redraw the dashboard when it is shown."
+  (setq efrit-agent-dashboard--refresh-timer nil)
   (when-let* ((buf (get-buffer efrit-agent-dashboard-buffer)))
     (when (get-buffer-window buf t)
       (with-current-buffer buf (revert-buffer)))))
+
+(defun efrit-agent-dashboard--on-change (_event)
+  "Subscriber: schedule one idle redraw of the shown dashboard.
+Not a redraw inside the publisher: `status' comes from the REPL
+loop's response callback, and the rows' VC calls blocked it there,
+once per agent per event; a burst of events is one redraw."
+  (when-let* ((buf (get-buffer efrit-agent-dashboard-buffer)))
+    (when (get-buffer-window buf t)
+      (when (timerp efrit-agent-dashboard--refresh-timer)
+        (cancel-timer efrit-agent-dashboard--refresh-timer))
+      (setq efrit-agent-dashboard--refresh-timer
+            (run-with-idle-timer 0.5 nil #'efrit-agent-dashboard--refresh)))))
 
 (defun efrit-agent-dashboard--unsubscribe ()
   (efrit-unsubscribe 'status #'efrit-agent-dashboard--on-change)

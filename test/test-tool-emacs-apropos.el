@@ -30,10 +30,15 @@
          (rl (seq-find (lambda (e) (equal (alist-get 'symbol e) "recentf-list")) entries)))
     (should rl)
     (should (equal (alist-get 'kind rl) "variable"))
-    ;; the live value is reported
-    (should (stringp (alist-get 'value rl)))
+    ;; values come on request only: a query like "api key" would print the key
+    (should-not (assq 'value rl))
     ;; and commands are not among variable results
     (should-not (seq-find (lambda (e) (equal (alist-get 'kind e) "command")) entries)))
+  (let* ((r (efrit-tool-emacs-apropos '((query . "recentf list") (kind . "variable") (include_values . t))))
+         (entries (append (alist-get 'results (alist-get 'result r)) nil))
+         (rl (seq-find (lambda (e) (equal (alist-get 'symbol e) "recentf-list")) entries)))
+    ;; the live value is reported when asked for
+    (should (stringp (alist-get 'value rl))))
   ;; kind=command excludes plain functions
   (should-not (member "file-name-sans-extension" (test-apropos--symbols "file name extension")))
   (should (member "file-name-sans-extension" (test-apropos--symbols "file name extension" '(kind . "function")))))

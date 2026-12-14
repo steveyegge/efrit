@@ -369,13 +369,18 @@ typed character made typing stutter (tzz, 2026-10-16)."
 Never moves buffer point, and never touches a window the user has
 scrolled up to read.  Windows that were at the end before the last
 insert (see `efrit-agent--note-followers') are moved to the end;
-when that list is empty (first output) every window is."
+when that list is empty (first output) every window is.  The selected
+window's point is the buffer's point: when it sits in the input, the
+user is typing there, and only the view is scrolled (a cursor dragged
+to the end on every flush ate the C-b that went back to fix a typo)."
   (let* ((followers (or efrit-agent--follow-windows
                         (get-buffer-window-list (current-buffer) nil t)))
          (target (point-max)))
     (dolist (w followers)
       (when (and (window-live-p w) (eq (window-buffer w) (current-buffer)))
-        (set-window-point w target)
+        (unless (and (eq w (selected-window))
+                     (efrit-agent--in-input-region-p))
+          (set-window-point w target))
         ;; Show the tail without recentering the user's own point
         (with-selected-window w
           (save-excursion
@@ -400,13 +405,12 @@ when that list is empty (first output) every window is."
   (when-let* ((ind efrit-agent--thinking-indicator)
               (start (marker-position (car ind)))
               (end (marker-position (cdr ind))))
-    (let ((inhibit-read-only t) (buffer-undo-list t)
-          (label (save-excursion
+    (let ((label (save-excursion
                    (goto-char start)
                    (let ((s (buffer-substring-no-properties start (line-end-position))))
                      ;; "  <spinner> label"
                      (string-trim (if (> (length s) 4) (substring s 4) ""))))))
-      (save-excursion
+      (efrit-agent--with-render
         (goto-char start)
         (delete-region start end)
         (insert (propertize (efrit-agent--thinking-line label) 'read-only t))
@@ -421,9 +425,8 @@ The indicator is removed when content arrives or explicitly hidden."
              (marker-position efrit-agent--conversation-end))
     ;; held text goes in before the indicator line, not after it
     (efrit-agent--stream-flush)
-    (let ((inhibit-read-only t) (buffer-undo-list t)
-          start-marker end-marker)
-      (save-excursion
+    (let (start-marker end-marker)
+      (efrit-agent--with-render
         (goto-char (marker-position efrit-agent--conversation-end))
         (setq start-marker (point-marker))
         ;; Insert the thinking indicator
@@ -446,16 +449,16 @@ The indicator is removed when content arrives or explicitly hidden."
 Also stops the header-line spinner."
   (efrit-agent--spinner-stop)
   (when efrit-agent--thinking-indicator
-    (let ((inhibit-read-only t) (buffer-undo-list t)
-          (start-marker (car efrit-agent--thinking-indicator))
+    (let ((start-marker (car efrit-agent--thinking-indicator))
           (end-marker (cdr efrit-agent--thinking-indicator)))
       (when (and (marker-position start-marker)
                  (marker-position end-marker))
-        (delete-region start-marker end-marker)
-        ;; Update conversation end marker if needed
-        (when (> (marker-position efrit-agent--conversation-end)
-                 (marker-position start-marker))
-          (set-marker efrit-agent--conversation-end start-marker)))
+        (efrit-agent--with-render
+          (delete-region start-marker end-marker)
+          ;; Update conversation end marker if needed
+          (when (> (marker-position efrit-agent--conversation-end)
+                   (marker-position start-marker))
+            (set-marker efrit-agent--conversation-end start-marker))))
       ;; Clean up markers
       (set-marker start-marker nil)
       (set-marker end-marker nil))
@@ -465,12 +468,11 @@ Also stops the header-line spinner."
   "Update the thinking indicator TEXT without removing and re-adding.
 This provides smooth updates for changing thinking status."
   (if efrit-agent--thinking-indicator
-      (let ((inhibit-read-only t) (buffer-undo-list t)
-            (start-marker (car efrit-agent--thinking-indicator))
+      (let ((start-marker (car efrit-agent--thinking-indicator))
             (end-marker (cdr efrit-agent--thinking-indicator)))
         (when (and (marker-position start-marker)
                    (marker-position end-marker))
-          (save-excursion
+          (efrit-agent--with-render
             (goto-char start-marker)
             (delete-region start-marker end-marker)
             (insert (propertize (efrit-agent--thinking-line text) 'read-only t))
@@ -688,15 +690,14 @@ If no block exists, inserts one."
     (efrit-agent--setup-regions))
   ;; End any streaming message first (so Claude's text is finalized before TODOs)
   (efrit-agent--stream-end-message)
-  (let ((inhibit-read-only t) (buffer-undo-list t)
-        (formatted (efrit-agent--format-todos-block todos)))
+  (let ((formatted (efrit-agent--format-todos-block todos)))
     (if efrit-agent--todos-region
         ;; Update existing block in-place
         (let ((start-marker (car efrit-agent--todos-region))
               (end-marker (cdr efrit-agent--todos-region)))
           (when (and (marker-position start-marker)
                      (marker-position end-marker))
-            (save-excursion
+            (efrit-agent--with-render
               (delete-region start-marker end-marker)
               (goto-char start-marker)
               (when (> (length formatted) 0)
@@ -707,7 +708,7 @@ If no block exists, inserts one."
       ;; Insert new block (if there are todos)
       (when (> (length formatted) 0)
         (let (start-marker end-marker)
-          (save-excursion
+          (efrit-agent--with-render
             (goto-char (marker-position efrit-agent--conversation-end))
             (setq start-marker (point-marker))
             (insert (propertize formatted
@@ -727,12 +728,12 @@ If no block exists, inserts one."
 (defun efrit-agent--clear-todos-inline ()
   "Remove the inline TODO block if present."
   (when efrit-agent--todos-region
-    (let ((inhibit-read-only t) (buffer-undo-list t)
-          (start-marker (car efrit-agent--todos-region))
+    (let ((start-marker (car efrit-agent--todos-region))
           (end-marker (cdr efrit-agent--todos-region)))
       (when (and (marker-position start-marker)
                  (marker-position end-marker))
-        (delete-region start-marker end-marker))
+        (efrit-agent--with-render
+          (delete-region start-marker end-marker)))
       ;; Clean up markers
       (set-marker start-marker nil)
       (set-marker end-marker nil))

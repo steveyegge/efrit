@@ -193,8 +193,10 @@ a local one is set here through the same functions the keys use."
   "Add NAME to MENU as a model choice, marked when it is CURRENT.
 KEY-PREFIX makes the binding distinct from NAME's own: `define-key'
 replaces an existing key in place, so a model listed twice (recent
-and in the full list) needs two keys."
-  (define-key menu (vector (intern (concat key-prefix name)))
+and in the full list) needs two keys.  Every model key starts with
+`model:' for the same reason: a gateway alias named `default',
+`other' or `refresh' replaced the fixed entry of that name."
+  (define-key menu (vector (intern (concat "model:" key-prefix name)))
               `(menu-item ,(if (equal name current) (format "● %s" name) (format "   %s" name))
                           (lambda () (interactive) (efrit-agent-settings--set "model" ,name)))))
 

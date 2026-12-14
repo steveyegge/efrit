@@ -106,16 +106,15 @@
   (when-let* ((loc (efrit-tool-introspect--file-line symbol 'function))
               (file (car loc)) (line (cdr loc))
               ((file-readable-p file)))
-    (let ((buf (find-buffer-visiting file)))
-      (with-current-buffer (or buf (find-file-noselect file t))
-        (prog1
-            (save-excursion
-              (save-restriction
-                (widen)
-                (goto-char (point-min))
-                (forward-line (1- line))
-                (condition-case nil (read (current-buffer)) (error nil))))
-          (unless buf (kill-buffer)))))))
+    (efrit-tool-with-file-buffer
+     file
+     (lambda ()
+       (save-excursion
+         (save-restriction
+           (widen)
+           (goto-char (point-min))
+           (forward-line (1- line))
+           (condition-case nil (read (current-buffer)) (error nil))))))))
 
 (defun efrit-tool-contract--walk (form fn &optional values-only)
   "Call FN on every cons and symbol in FORM, quoted data included.
@@ -289,7 +288,9 @@ include_callers (default t)."
   (efrit-tool-execute library_contract args
     (let* ((name (or (alist-get 'symbol args) ""))
            (symbol (intern-soft name))
-           (include-callers (let ((v (alist-get 'include_callers args))) (if (null v) t (not (eq v :json-false))))))
+           ;; absent means the default t; an explicit false (nil once the
+           ;; dispatcher has coerced it) must not read as absent
+           (include-callers (let ((v (alist-get 'include_callers args 'unset))) (if (eq v 'unset) t (efrit-json-bool v)))))
       (when (string-empty-p name) (signal 'user-error (list "symbol is required")))
       (unless (and symbol (fboundp symbol))
         (signal 'user-error

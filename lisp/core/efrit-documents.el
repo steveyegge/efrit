@@ -429,6 +429,20 @@ document plists without :text, providers' answers first."
 
 ;;;; Tools for the model
 
+(defun efrit-documents-int-arg (input key default min max)
+  "The integer argument KEY of tool INPUT (an alist with string keys), within MIN..MAX.
+A missing, null or non-numeric value is DEFAULT; a numeric string is
+read.  Tool arguments are model text: \"20\" or -5 must give a bounded
+number, never a Lisp error or an empty result."
+  (let* ((raw (alist-get key input nil nil #'equal))
+         (number (cond ((integerp raw) raw)
+                       ((numberp raw) (truncate raw))
+                       ((and (stringp raw)
+                             (string-match-p "\\`[[:space:]]*-?[0-9]+[[:space:]]*\\'" raw))
+                        (string-to-number raw))
+                       (t default))))
+    (max min (min max number))))
+
 (defun efrit-documents--listing (docs)
   "DOCS as lines a model can pick from."
   (mapconcat (lambda (d)
@@ -448,7 +462,7 @@ document plists without :text, providers' answers first."
   "doc_search: documents matching words, optionally within dates and one source."
   (let* ((text (alist-get "query" input nil nil #'equal))
          (source (alist-get "source" input nil nil #'equal))
-         (limit (min 50 (or (alist-get "limit" input nil nil #'equal) 10)))
+         (limit (efrit-documents-int-arg input "limit" 10 1 50))
          (query (list :text (and text (split-string text "[[:space:]]+" t))
                       :since (alist-get "since" input nil nil #'equal)
                       :until (alist-get "until" input nil nil #'equal)

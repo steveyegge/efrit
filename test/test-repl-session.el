@@ -237,7 +237,7 @@ the ids.  A complete history is left alone."
                           (puthash "name" "eval_sexp" h) (puthash "input" (make-hash-table) h) h))
               (res (id) `((type . "tool_result") (tool_use_id . ,id) (content . "ok")))
               (ids (m) (cl-loop for b in (efrit-repl-session--content-blocks m)
-                                collect (efrit-repl-session--block-get b "tool_use_id"))))
+                                collect (efrit-content-block-get b "tool_use_id"))))
       ;; dangling at the end of the history
       (setf (efrit-repl-session-api-messages s)
             (list '((role . "user") (content . "go"))

@@ -177,15 +177,20 @@ its origin."
            (budget (or budget efrit-session-diff-max-chars))
            (parts nil) (omitted nil) (used 0))
       (dolist (entry (gethash id efrit-session-diff--files))
-        (when-let* ((diff (efrit-session-diff--one (car entry) (cdr entry))))
-          (if (or omitted (> (+ used (length diff) 1) budget))
-              (push (abbreviate-file-name (car entry)) omitted)
-            (push diff parts)
-            (cl-incf used (1+ (length diff))))))
+        ;; past the budget nothing more is shown, so nothing more is
+        ;; diffed: each diff is temp files and a subprocess, and a
+        ;; session over thirty files ran them all on every request
+        (if omitted
+            (push (abbreviate-file-name (car entry)) omitted)
+          (when-let* ((diff (efrit-session-diff--one (car entry) (cdr entry))))
+            (if (> (+ used (length diff) 1) budget)
+                (push (abbreviate-file-name (car entry)) omitted)
+              (push diff parts)
+              (cl-incf used (1+ (length diff)))))))
       (when (or parts omitted)
         (concat (mapconcat #'identity (nreverse parts) "\n")
                 (when omitted
-                  (format "%s[%d more changed file%s not shown for size: %s]"
+                  (format "%s[%d more file%s this session wrote not shown for size: %s]"
                           (if parts "\n" "") (length omitted) (if (cdr omitted) "s" "")
                           (mapconcat #'identity (nreverse omitted) ", "))))))))
 

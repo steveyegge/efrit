@@ -33,9 +33,14 @@
 (require 'project)
 (require 'efrit-agent-core)
 (require 'efrit-repl-session)
+;; at the top: the `interactive' spec of the autoloaded
+;; `efrit-agent-new-worktree-instance' calls `efrit-vcs-root' before
+;; the body's require ran (void-function in a fresh Emacs)
+(require 'efrit-vcs)
 
 (defvar efrit-agent--repl-session)
 (declare-function efrit-agent-mode "efrit-agent")
+(declare-function efrit-agent--create-repl-session "efrit-agent-input")
 
 (defgroup efrit-agent-instances nil
   "Several agent buffers, by project."
@@ -110,8 +115,7 @@ Returns the buffer, in `efrit-agent-mode' with a fresh REPL session."
       (setq efrit-agent--instance (list :project root :name name :number number))
       (efrit-agent--init-regions)
       (efrit-agent--setup-regions)
-      (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
-      (setf (efrit-repl-session-buffer efrit-agent--repl-session) buf))
+      (efrit-agent--create-repl-session))
     (unless (member root efrit-agent--projects)
       (setq efrit-agent--projects (append efrit-agent--projects (list root))))
     buf))

@@ -39,8 +39,9 @@
 ;; it falls back to `read-multiple-choice' / `completing-read-multiple'.
 ;;
 ;; Keys are assigned from the labels when not given: digits 1-9, then
-;; letters a-z skipping efrit's own (t, q, RET).  More than 35 choices
-;; is a list, not a menu: the caller gets `completing-read-multiple'.
+;; letters a-z skipping efrit's own (t, q, RET).  More choices than
+;; the pool has keys (33) is a list, not a menu: the caller gets
+;; `completing-read-multiple'.
 
 ;;; Code:
 
@@ -76,8 +77,20 @@
   "Face of a toggled-on choice in a multi-select chooser."
   :group 'efrit-choice)
 
-(defcustom efrit-choice-menu-max 35
-  "Most choices shown as a transient menu; beyond that, completion is used."
+(defconst efrit-choice--key-pool
+  (append (mapcar #'number-to-string (number-sequence 1 9))
+          (mapcar #'char-to-string (number-sequence ?a ?z)))
+  "The keys given to items that have none, in order.")
+
+(defconst efrit-choice--reserved-keys '("t" "q" "RET" "C-g")
+  "Keys the chooser itself uses; never assigned to an item.")
+
+(defcustom efrit-choice-menu-max
+  (length (cl-set-difference efrit-choice--key-pool efrit-choice--reserved-keys :test #'equal))
+  "Most choices shown as a transient menu; beyond that, completion is used.
+The default is the number of keys the pool can give out (33); with
+more items than that, some would get no key and the menu could not
+be defined."
   :type 'integer
   :group 'efrit-choice)
 
@@ -93,18 +106,20 @@
 (defvar efrit-choice--depth nil)
 (defvar efrit-choice--allow-typed t)
 
-(defconst efrit-choice--reserved-keys '("t" "q" "RET" "C-g")
-  "Keys the chooser itself uses; never assigned to an item.")
-
 (defun efrit-choice--assign-keys (items)
   "ITEMS with a key for each: (KEY LABEL VALUE SELECTED), keys unique.
 An item is (KEY LABEL VALUE [SELECTED]) or (LABEL VALUE [SELECTED]);
-a nil KEY is filled from 1-9 then a-z."
-  (let ((used nil) (pool (append (mapcar #'number-to-string (number-sequence 1 9))
-                                 (mapcar #'char-to-string (number-sequence ?a ?z))))
+a nil KEY is filled from 1-9 then a-z.  The keyed shape is told by
+position: KEY nil or a string, LABEL nil or a string, three or more
+elements.  Testing KEY with `stringp' alone read (nil LABEL VALUE),
+the shape both question producers send, as (LABEL VALUE SELECTED):
+a nil label (the menu failed to draw) and every item
+preselected."
+  (let ((used nil) (pool efrit-choice--key-pool)
         (out nil))
     (dolist (it items)
-      (let* ((full (if (and (stringp (car it)) (>= (length it) 3)
+      (let* ((full (if (and (>= (length it) 3)
+                            (or (null (car it)) (stringp (car it)))
                             (or (null (nth 1 it)) (stringp (nth 1 it))))
                        it
                      (cons nil it)))
@@ -201,7 +216,9 @@ the suffixes are the items."
       (exit-recursive-edit))))
 
 (defun efrit-choice--menu-available-p ()
-  (and (not noninteractive) (display-graphic-p) (require 'transient nil t)))
+  "Non-nil when the transient menu can be shown: interactive, transient loads.
+A terminal frame counts; transient draws there too."
+  (and (not noninteractive) (require 'transient nil t)))
 
 ;;;; Answers from another Emacs (efrit-sync)
 
@@ -245,16 +262,43 @@ use) or delivers the answer (non-blocking use)."
 
 ;;;; Fallbacks without a menu
 
-(defun efrit-choice--read-plain (heading items multi)
-  "Ask with the minibuffer: `read-multiple-choice' or `completing-read-multiple'."
-  (if multi
-      (let* ((labels (mapcar (lambda (it) (nth 1 it)) items))
-             (initial (mapconcat (lambda (it) (nth 1 it)) (cl-remove-if-not (lambda (it) (nth 3 it)) items) ","))
-             (picked (completing-read-multiple (concat heading " (toggle by name): ") labels nil t initial)))
-        (mapcar (lambda (it) (nth 2 it)) (cl-remove-if-not (lambda (it) (member (nth 1 it) picked)) items)))
-    (let* ((choices (mapcar (lambda (it) (list (string-to-char (nth 0 it)) (nth 1 it))) items))
-           (got (read-multiple-choice heading choices)))
-      (nth 2 (cl-find-if (lambda (it) (= (string-to-char (nth 0 it)) (car got))) items)))))
+(defun efrit-choice--single-char-keys (items)
+  "ITEMS with every key one character, as `read-multiple-choice' reads them.
+A longer key (\"16\") is replaced by a free key from the pool; two
+such items collided on their first character before.  An item is
+left with a nil key when the pool is used up."
+  (let ((used (cl-remove-if-not (lambda (k) (and (stringp k) (= (length k) 1)))
+                                (mapcar #'car items))))
+    (mapcar (lambda (it)
+              (if (and (stringp (nth 0 it)) (= (length (nth 0 it)) 1))
+                  it
+                (let ((key (cl-find-if (lambda (k) (not (or (member k used) (member k efrit-choice--reserved-keys))))
+                                       efrit-choice--key-pool)))
+                  (push key used)
+                  (cons key (cdr it)))))
+            items)))
+
+(defun efrit-choice--read-plain (heading items multi &optional detail)
+  "Ask with the minibuffer: `read-multiple-choice' or `completing-read-multiple'.
+DETAIL is shown under HEADING: the terminal user reads the same
+warning and list as the menu shows.  More single choices than the
+key pool holds are read by label with `completing-read'."
+  (let ((prompt (if (and detail (not (string-empty-p detail)))
+                    (concat heading "\n" detail)
+                  heading)))
+    (if multi
+        (let* ((labels (mapcar (lambda (it) (nth 1 it)) items))
+               (initial (mapconcat (lambda (it) (nth 1 it)) (cl-remove-if-not (lambda (it) (nth 3 it)) items) ","))
+               (picked (completing-read-multiple (concat prompt " (toggle by name): ") labels nil t initial)))
+          (mapcar (lambda (it) (nth 2 it)) (cl-remove-if-not (lambda (it) (member (nth 1 it) picked)) items)))
+      (let ((keyed (efrit-choice--single-char-keys items)))
+        (if (cl-every (lambda (it) (stringp (nth 0 it))) keyed)
+            (let* ((choices (mapcar (lambda (it) (list (string-to-char (nth 0 it)) (nth 1 it))) keyed))
+                   (got (read-multiple-choice prompt choices)))
+              (nth 2 (cl-find-if (lambda (it) (= (string-to-char (nth 0 it)) (car got))) keyed)))
+          (let* ((labels (mapcar (lambda (it) (nth 1 it)) items))
+                 (picked (completing-read (concat prompt ": ") labels nil t)))
+            (nth 2 (cl-find picked items :key (lambda (it) (nth 1 it)) :test #'equal))))))))
 
 ;;;; Entry point
 
@@ -274,7 +318,7 @@ and notifications.  Waits as long as the user takes."
          ((or (not (efrit-choice--menu-available-p))
               (> (length items) efrit-choice-menu-max))
           (condition-case nil
-              (efrit-choice--read-plain heading items multi)
+              (efrit-choice--read-plain heading items multi detail)
             (quit 'cancelled)))
          (t
           (setq efrit-choice--heading heading
@@ -310,10 +354,18 @@ and notifications.  Waits as long as the user takes."
   "Callback of a non-blocking chooser, called with the answer once.")
 
 (defun efrit-choice--deliver ()
-  "After the menu closes in non-blocking mode: hand the answer to the callback."
-  (when (and efrit-choice--on-answer (not (eq efrit-choice--answer 'pending)))
+  "After the menu closes in non-blocking mode: hand the answer to the callback.
+A menu that closed still `pending' (C-g, or another transient took
+the keyboard and exited) is delivered as `cancelled': the callback
+and the hook are cleared either way.  Left in place, the stale
+callback deferred every later `efrit-choice-open' for the rest of
+the Emacs session and fired on the next blocking chooser's answer.
+Transient runs this hook only for a real exit, not when one prefix
+replaces another, so a menu still on screen is never cancelled here."
+  (when efrit-choice--on-answer
     (remove-hook 'transient-post-exit-hook #'efrit-choice--deliver)
-    (let ((fn efrit-choice--on-answer) (answer efrit-choice--answer))
+    (let ((fn efrit-choice--on-answer)
+          (answer (if (eq efrit-choice--answer 'pending) 'cancelled efrit-choice--answer)))
       (setq efrit-choice--on-answer nil)
       (funcall fn answer))))
 

@@ -64,10 +64,11 @@ Set by `efrit-resume-session', consumed by `efrit-do'.")
 ;;; Transcript Storage
 
 (defun efrit-transcript-directory ()
-  "Return the transcript storage directory, creating if needed."
+  "The transcript directory, created private to the user.
+Transcripts carry tool results: file contents the model read."
   (let ((dir (or efrit-transcript-directory
                  (expand-file-name "transcripts" efrit-data-directory))))
-    (unless (file-directory-p dir)
+    (with-file-modes #o700
       (make-directory dir t))
     dir))
 
@@ -85,12 +86,18 @@ Returns first 80 chars of the command."
 (defun efrit-transcript--session-to-transcript (session)
   "Convert SESSION struct to a transcript alist for persistence."
   (let* ((messages (efrit-session-api-messages session))
-         (message-count (length messages)))
+         (message-count (length messages))
+         ;; the session's own directory: this runs from the completion
+         ;; hook, in whatever buffer is current when the callback fires
+         (buffer (efrit-session-buffer session))
+         (project-dir (if (buffer-live-p buffer)
+                          (buffer-local-value 'default-directory buffer)
+                        default-directory)))
     `((id . ,(efrit-session-id session))
       (created_at . ,(format-time-string "%Y-%m-%dT%H:%M:%SZ"
                                          (efrit-session-start-time session)))
       (updated_at . ,(format-time-string "%Y-%m-%dT%H:%M:%SZ"))
-      (project_dir . ,default-directory)
+      (project_dir . ,project-dir)
       (message_count . ,message-count)
       (snippet . ,(efrit-transcript--extract-snippet session))
       (command . ,(efrit-session-command session))

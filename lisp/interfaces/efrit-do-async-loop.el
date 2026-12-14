@@ -28,7 +28,7 @@
 (require 'efrit-common)
 (require 'efrit-session)
 (require 'efrit-loop)
-(declare-function efrit-review-forget-session \"efrit-review\")
+(declare-function efrit-review-forget-session "efrit-review")
 (require 'efrit-tools)
 (require 'efrit-sandbox)   ; efrit-tools--reset-rate-limits
 (require 'efrit-progress)

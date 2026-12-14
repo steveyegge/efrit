@@ -339,11 +339,16 @@ program is an error result, not a signal."
 ;;; Tests for efrit-do--handle-glob-files
 ;;; ============================================================
 
+(defconst test-do-handlers--checkout
+  (expand-file-name ".." (file-name-directory (or load-file-name buffer-file-name)))
+  "The checkout: glob_files resolves a relative pattern against the project root.")
+
 (ert-deftest test-handle-glob-files-returns-string ()
   "Test glob_files returns a string, not a symbol.
 This is a regression test for ef-lwj where paren imbalance caused
 the function to return 'efrit-do--handle-request-user-input instead."
-  (let* ((input (make-hash-table :test 'equal)))
+  (let* ((efrit-project-root test-do-handlers--checkout)
+         (input (make-hash-table :test 'equal)))
     (puthash "pattern" "lisp/core" input)
     (puthash "extension" "el" input)
     (let ((result (efrit-do--handle-glob-files input)))
@@ -361,7 +366,8 @@ the function to return 'efrit-do--handle-request-user-input instead."
 
 (ert-deftest test-handle-glob-files-defaults-extension ()
   "Test glob_files defaults extension to '*' (all files)."
-  (let* ((input (make-hash-table :test 'equal)))
+  (let* ((efrit-project-root test-do-handlers--checkout)
+         (input (make-hash-table :test 'equal)))
     (puthash "pattern" "lisp/core" input)
     ;; No extension provided - should default to "*"
     (let ((result (efrit-do--handle-glob-files input)))

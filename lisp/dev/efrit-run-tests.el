@@ -174,6 +174,11 @@ directory is deleted then."
                  (or (nth 2 r) (format "exit %d, no summary; tail:\n%s" (nth 4 r) (nth 5 r)))))
       (kill-emacs (min efrit-run-tests--status-cap (length bad))))))
 
-(efrit-run-tests-main)
+;; only as a batch script: a `load-library' or `require' from a live
+;; Emacs must not start every suite and then exit that Emacs
+(when noninteractive
+  (efrit-run-tests-main))
+
+(provide 'efrit-run-tests)
 
 ;;; efrit-run-tests.el ends here

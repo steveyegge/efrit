@@ -33,6 +33,7 @@
   (declare (indent 0))
   `(let* ((efrit-data-directory (make-temp-file "efrit-sh-" t))
           (efrit-sync-auth--devices nil) (efrit-sync-auth--devices-loaded nil)
+          (efrit-sync-auth--hosts nil) (efrit-sync-auth--hosts-loaded nil)
           (efrit-sync-auth--pairings nil)
           (efrit-sync-host--peers nil) (efrit-sync-peer--links nil)
           (efrit-sync-host--logs (make-hash-table :test 'equal))
@@ -63,6 +64,12 @@
   (let ((key (test-sh--fake-key n)))
     (cl-letf (((symbol-function 'efrit-sync-auth-ensure-key) (lambda () key)))
       (efrit-sync-connect "local" (efrit-sync-pairing-new scopes)))))
+
+(defun test-share--device-p (record n)
+  "Whether device RECORD (or a peer's record) is fake device N: by fingerprint.
+The record keeps the key without its comment, so the `deviceN' tag
+of `test-sh--fake-key' is not in it."
+  (equal (alist-get 'id record) (efrit-sync-auth-fingerprint (test-sh--fake-key n))))
 
 (defun test-share--text (buf)
   (with-current-buffer buf (buffer-substring-no-properties (point-min) (point-max))))
@@ -176,7 +183,7 @@ A's device label; a region too."
     (should (test-sh--pump (lambda () (with-current-buffer host (efrit-sync-share-cursors)))))
     (let ((cur (car (with-current-buffer host (efrit-sync-share-cursors)))))
       (should (= 5 (cdr cur)))
-      (should (equal (alist-get 'label (car (cl-remove-if-not (lambda (d) (string-search "device1" (alist-get 'key d))) (efrit-sync-auth-devices))))
+      (should (equal (alist-get 'label (car (cl-remove-if-not (lambda (d) (test-share--device-p d 1)) (efrit-sync-auth-devices))))
                      (car cur))))
     ;; relayed to B with the label from the sites table
     (should (test-sh--pump (lambda () (with-current-buffer b (efrit-sync-share-cursors)))))
@@ -430,7 +437,7 @@ sends them: all three converge with everyone's edits in."
     (let ((efrit-sync-reconnect-seconds 0.3)
           (efrit-sync-share-batch-idle-seconds 0.05))
       ;; drop A's socket on the host side
-      (let ((a-peer (cl-find-if (lambda (p) (string-search "device1" (alist-get 'key (efrit-sync-peer-record p))))
+      (let ((a-peer (cl-find-if (lambda (p) (test-share--device-p (efrit-sync-peer-record p) 1))
                                 (efrit-sync-host-peers))))
         (should a-peer)
         (efrit-sync-host--drop a-peer "test fault"))
@@ -564,7 +571,7 @@ the overlays follow new remote edits; the mode off removes them.
         (let ((sites (sort (mapcar (lambda (ov) (overlay-get ov 'efrit-sync-share-author)) efrit-sync-share--authors) #'<)))
           (should (equal '(0 1) sites)))
         (should (equal "local" (efrit-sync-share-author-at 1)))
-        (should (equal (alist-get 'label (cl-find-if (lambda (d) (string-search "device1" (alist-get 'key d)))
+        (should (equal (alist-get 'label (cl-find-if (lambda (d) (test-share--device-p d 1))
                                                      (efrit-sync-auth-devices)))
                        (efrit-sync-share-author-at (1+ (length "host text\n")))))
         ;; distinct backgrounds, from the pill palette

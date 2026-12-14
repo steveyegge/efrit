@@ -217,10 +217,26 @@ scope has no changes."
 
 (defun efrit-code-review--safe-relative (scope path)
   "PATH as a path relative to SCOPE's root, or nil when it leaves the root."
-  (let* ((root (efrit-code-review-scope-root scope))
-         (full (expand-file-name path root))
-         (rel (file-relative-name full root)))
-    (and (not (string-prefix-p ".." rel)) (not (file-name-absolute-p rel)) rel)))
+  (when (stringp path)
+    (let* ((root (efrit-code-review-scope-root scope))
+           (full (expand-file-name path root))
+           (rel (file-relative-name full root)))
+      (and (not (string-prefix-p ".." rel)) (not (file-name-absolute-p rel)) rel))))
+
+(defun efrit-code-review-work-tree-file (scope path)
+  "The absolute name of PATH in SCOPE's work tree, or nil.
+Nil when PATH is not a relative path inside the root, or when what it
+names (through a symlink) lies outside the root: a finding's :file is
+model text, or comes from a saved review a remote may have carried."
+  (when (and (stringp path) (not (string-empty-p path))
+             (not (file-name-absolute-p path)) (not (file-remote-p path)))
+    (when-let* ((rel (efrit-code-review--safe-relative scope path)))
+      (let* ((root (file-name-as-directory (file-truename (efrit-code-review-scope-root scope))))
+             (file (expand-file-name rel root))
+             (true (file-truename file)))
+        (and (> (length true) (length root))
+             (string-prefix-p root true)
+             file)))))
 
 (defun efrit-code-review-file-at-scope (scope path)
   "The text of PATH at SCOPE's reviewed revision, or nil.
@@ -386,17 +402,24 @@ The replacement is done by text in the file as it is now, not by the
 patch's line numbers: a unique `old_lines' is replaced, a missing or
 repeated one fails.  A buffer visiting the file is edited and saved so
 the user sees the change.  Returns (OK . NOTE)."
-  (let* ((root (efrit-code-review-scope-root scope))
-         (file (expand-file-name (plist-get f :file) root))
+  (let* ((file (efrit-code-review-work-tree-file scope (plist-get f :file)))
          (old (plist-get f :old-lines))
          (new (plist-get f :new-lines))
-         (buf (find-buffer-visiting file)))
+         (buf (and file (find-buffer-visiting file)))
+         (coding nil))
     (cond
-     ((not (file-exists-p file)) (cons nil "file does not exist in the work tree"))
+     ((null file) (cons nil "the file's path leaves the repository"))
+     ((not (file-regular-p file)) (cons nil "file does not exist in the work tree"))
      ((and buf (buffer-modified-p buf)) (cons nil "the file's buffer has unsaved changes"))
+     ((not (and (stringp old) (stringp new))) (cons nil "the suggestion has no old_lines/new_lines"))
      (t
-      (let* ((text (if buf (with-current-buffer buf (buffer-substring-no-properties (point-min) (point-max)))
-                     (with-temp-buffer (insert-file-contents file) (buffer-string))))
+      (let* ((text (if buf
+                       (with-current-buffer buf
+                         (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max))))
+                     (with-temp-buffer
+                       (insert-file-contents file)
+                       (setq coding last-coding-system-used)
+                       (buffer-string))))
              (hits (efrit-code-review-occurrences text old)))
         (cond
          ((null hits) (cons nil "old_lines no longer in the file"))
@@ -405,11 +428,18 @@ the user sees the change.  Returns (OK . NOTE)."
           (if buf
               (with-current-buffer buf
                 (save-excursion
-                  (goto-char (point-min))
-                  (search-forward old)
-                  (replace-match new t t))
+                  (save-restriction
+                    (widen)
+                    (goto-char (point-min))
+                    ;; the hit was counted case-sensitively: find that one
+                    (let ((case-fold-search nil))
+                      (search-forward old))
+                    (replace-match new t t)))
                 (save-buffer))
-            (with-temp-file file (insert (string-replace old new text))))
+            ;; the file's own coding system, so a CRLF or latin-1 file
+            ;; comes back with one changed block, not every line
+            (let ((coding-system-for-write coding))
+              (with-temp-file file (insert (string-replace old new text)))))
           (cons t (format "line %d" (car hits))))))))))
 
 (defun efrit-code-review-apply-queued (scope findings)
@@ -429,9 +459,10 @@ not stop the rest.  Returns the list of (FINDING . NOTE) attempted."
 (cl-defstruct (efrit-code-review-state (:constructor efrit-code-review-state-create)
                                        (:copier nil))
   "One review in flight: the SCOPE, the MESSAGES so far, the ROUNDS used,
-the raw SUBMITTED findings once submit_review ran, and the tool CALLS log
+the raw SUBMITTED findings once submit_review ran (SUBMITTED-P says it
+ran, since an empty submission is still one), and the tool CALLS log
 \((NAME . SECONDS) ...)."
-  scope messages (rounds 0) submitted (calls nil) cancelled)
+  scope messages (rounds 0) submitted submitted-p (calls nil) cancelled)
 
 ;;;; Tools
 
@@ -571,6 +602,7 @@ the raw SUBMITTED findings once submit_review ran, and the tool CALLS log
          (let ((raw (append (gethash "findings" input) nil)))
            (setf (efrit-code-review-state-submitted state)
                  (mapcar #'efrit-code-review-normalize (seq-filter #'hash-table-p raw)))
+           (setf (efrit-code-review-state-submitted-p state) t)
            (format "Review of %d finding(s) received." (length raw))))
         (_ (format "Error: unknown tool %s" name))))))
 
@@ -651,7 +683,7 @@ End with exactly one submit_review call.  Never answer in prose."
                       (list `((role . "assistant") (content . ,content)))))
         (efrit-code-review--answer-tools state uses)
         (cond
-         ((efrit-code-review-state-submitted state)
+         ((efrit-code-review-state-submitted-p state)
           (cons 'done (list :status 'ok)))
          ((>= (efrit-code-review-state-rounds state) efrit-code-review-max-rounds)
           (cons 'done (list :status 'error
@@ -880,7 +912,10 @@ Read by `efrit-code-review-promote-after-commit'.")
       t)))
 
 (defun efrit-code-review--parse-saved (scope text)
-  "The result plist for SCOPE from saved TEXT, or nil when it does not parse."
+  "The result plist for SCOPE from saved TEXT, or nil when it does not parse.
+The findings go through the gates again: the store (a git note a
+remote may have carried) is not trusted for the :file or the :patch,
+which is rebuilt from old/new lines against the reviewed revision."
   (condition-case err
       (let* ((data (json-parse-string text :object-type 'alist :array-type 'list :null-object nil))
              (findings
@@ -888,13 +923,14 @@ Read by `efrit-code-review-promote-after-commit'.")
                         (efrit-code-review-finding
                          (intern (alist-get 'type j)) (alist-get 'file j)
                          :lines (alist-get 'lines j) :title (alist-get 'title j)
-                         :description (alist-get 'description j) :patch (alist-get 'patch j)
+                         :description (alist-get 'description j)
                          :old-lines (alist-get 'old_lines j) :new-lines (alist-get 'new_lines j)
                          :downgraded (alist-get 'downgraded j)
                          ;; what was applied stays applied; a queue does not survive
                          :state (if (equal (alist-get 'state j) "applied") 'applied
                                   (if (equal (alist-get 'type j) "suggestion") 'pending 'applied))))
-                      (alist-get 'findings data))))
+                      (alist-get 'findings data)))
+             (findings (efrit-code-review-gate scope findings)))
         (list :status 'ok :scope scope :findings findings :saved t
               :model (alist-get 'model data) :at (alist-get 'at data) :rounds (alist-get 'rounds data)))
     (error (efrit-log 'warn "code review: saved review for %s does not parse: %s"
@@ -933,7 +969,7 @@ an amend) gets no note, and a message says so."
                 (assoc-delete-all root efrit-code-review--last-staged #'equal))
           (if (efrit-code-review--notes-add root "HEAD" (cdr entry))
               (message "efrit: the code review is now a note on %s"
-                       (substring (or (efrit-code-review--git root "rev-parse" "HEAD") "?") 0 10))
+                       (truncate-string-to-width (or (efrit-code-review--git root "rev-parse" "HEAD") "?") 10))
             (message "efrit: could not attach the review note to HEAD")))
          (t
           ;; keep the entry: the user may amend into the reviewed content

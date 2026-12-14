@@ -16,6 +16,7 @@
           (root (file-name-as-directory (make-temp-file "efrit-notes-proj" t)))
           (efrit-notes--store nil) (efrit-notes--loaded nil)
           (efrit-notes--file-mtime nil) (efrit-notes--removed nil)
+          (efrit-notes--read-failures 0) (efrit-notes--dirty nil)
           (efrit-notes--daily nil) (efrit-notes-consolidate-daily nil))
      (unwind-protect
          (cl-letf (((symbol-function 'efrit-tool--get-project-root) (lambda () root)))
@@ -75,8 +76,9 @@ round-trips."
       (should (equal '(2 4) (mapcar (lambda (n) (plist-get n :id)) (efrit-notes-live)))))))
 
 (ert-deftest test-notes-limits-and-broken-file ()
-  "A note's text and its refs are bounded; an unreadable file is moved
-aside and the store starts empty rather than being overwritten later."
+  "A note's text and its refs are bounded; an unreadable file is left
+for two more reads, never written over meanwhile, then moved aside, and
+the store starts empty rather than being overwritten later."
   (test-notes--with-store
     (let ((efrit-notes-max-chars 50) (efrit-notes-max-refs 1))
       (should-error (efrit-notes-add "long" (make-string 51 ?x)))
@@ -84,12 +86,24 @@ aside and the store starts empty rather than being overwritten later."
       (should (efrit-notes-add "b" "2"))
       (should-error (efrit-notes-add "c" "3" "fact" '(1 2)))
       (should (efrit-notes-add "c" "3" "fact" '(1 1))))
-    (with-temp-file (efrit-notes-file) (insert "{broken"))
-    (setq efrit-notes--loaded nil)
-    (should (null (efrit-notes-all)))
-    (should (file-exists-p (concat (efrit-notes-file) ".broken")))
-    (efrit-notes-add "fresh" "start")
-    (should (= 1 (length (efrit-notes-all))))))
+    (cl-flet ((file-text () (with-temp-buffer (insert-file-contents (efrit-notes-file)) (buffer-string))))
+      (with-temp-file (efrit-notes-file) (insert "{broken"))
+      (setq efrit-notes--loaded nil)
+      ;; the first failed read keeps the file: a sync tool may still be writing it
+      (should (null (efrit-notes-all)))
+      (should-not (file-exists-p (concat (efrit-notes-file) ".broken")))
+      ;; a save after the second failed read is held back, not written over it
+      (efrit-notes-save)
+      (should efrit-notes--dirty)
+      (should (equal "{broken" (file-text)))
+      (should-not (file-exists-p (concat (efrit-notes-file) ".broken")))
+      ;; the third failed read moves the file aside; the held save and
+      ;; the new note then reach the file
+      (efrit-notes-add "fresh" "start")
+      (should (file-exists-p (concat (efrit-notes-file) ".broken")))
+      (should-not efrit-notes--dirty)
+      (should (= 1 (length (efrit-notes-all))))
+      (should (string-match-p "fresh" (file-text))))))
 
 (ert-deftest test-notes-two-emacsen-share-the-file ()
   "A note another Emacs wrote survives this one's save; a note this Emacs

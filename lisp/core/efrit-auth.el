@@ -210,7 +210,9 @@ name, the user, whether the OAuth2 fields are there, the scope."
   "Make the next token lookup for HOST/USER refresh the access token."
   (when-let* ((token (gethash (cons host user) efrit-auth--tokens)))
     ;; An empty request cache makes `oauth2-refresh-access' refresh.
-    (eval `(setf (oauth2-token-request-cache ,token) nil) t)))
+    ;; Through the slot offset, not the accessor's setf: oauth2 is not
+    ;; loaded at compile time, so its setf expander is unknown then.
+    (setf (aref token (cl-struct-slot-offset 'oauth2-token 'request-cache)) nil)))
 
 (defun efrit-auth-authorization (host &optional user)
   "The value of the Authorization header for HOST (and USER).

@@ -102,6 +102,12 @@ SESSION-ID, a batch covered by an earlier approval says so."
      ((null judgeable) nil)
      ((not (efrit-review-enabled-p)) "review off")
      ((and session-id (efrit-review-covered-reason session-id content)))
+     ;; the loop's `efrit-review-applies-p' consumed the user's
+     ;; allowance for this batch just before asking here; the mark it
+     ;; left says so, once (the batch the user was asked
+     ;; about was the one batch with no row at all)
+     ((and session-id (efrit-review--take-user-allowed-mark session-id))
+      "allowed by you after the review escalation")
      ((not (efrit-review-applies-p content))
       (format "read-only turn (%s)"
               (mapconcat #'identity
@@ -250,21 +256,67 @@ the one who can vouch for it (0.12.12; a read is not reviewed otherwise)."
            (ignore-errors (efrit-review-confidence-would-ask-p use)))))
 
 (defvar efrit-review--user-allowed (make-hash-table :test 'equal)
-  "Session id -> list of batch signatures the user allowed past the reviewer.
+  "Session id -> list of (SIGNATURE . FRESH) batches the user allowed past the reviewer.
 Set when the user answers a review escalation with \"allow\"; the
-batch then runs without review, once (see `efrit-review-user-allow').")
+batch then runs without review, once (see `efrit-review-user-allow').
+FRESH is non-nil until the turn the answer starts begins: the
+allowance lives through that one turn start and is dropped at the
+next (`efrit-review--age-allowances'), so an allowance the model
+never used does not run a later turn's batch unreviewed.")
 
 (defun efrit-review-user-allow (session-id signature)
   "Let SIGNATURE's batch run unreviewed the next time SESSION-ID proposes it."
-  (push signature (gethash session-id efrit-review--user-allowed)))
+  (push (cons signature t) (gethash session-id efrit-review--user-allowed)))
+
+(defun efrit-review--age-allowances (session-id)
+  "At a turn start of SESSION-ID: a fresh allowance stays for this turn, an older one goes."
+  (let ((kept (delq nil (mapcar (lambda (a) (and (cdr a) (cons (car a) nil)))
+                                (gethash session-id efrit-review--user-allowed)))))
+    (if kept
+        (puthash session-id kept efrit-review--user-allowed)
+      (remhash session-id efrit-review--user-allowed))))
+
+(defvar efrit-review--user-allowed-mark (make-hash-table :test 'equal)
+  "Session id -> t right after an allowance was consumed, until the skip reason reads it.")
 
 (defun efrit-review--user-allowed-p (session-id content)
   "Non-nil (and consumed) when the user allowed CONTENT's batch for SESSION-ID."
-  (let* ((sig (efrit-review-batch-signature content))
-         (allowed (gethash session-id efrit-review--user-allowed)))
-    (when (member sig allowed)
-      (puthash session-id (cl-remove sig allowed :test #'equal :count 1) efrit-review--user-allowed)
+  (let* ((sig (efrit-review-batch-allowance-key content))
+         (allowed (gethash session-id efrit-review--user-allowed))
+         (hit (cl-find sig allowed :key #'car :test #'equal)))
+    (when hit
+      (puthash session-id (delq hit allowed) efrit-review--user-allowed)
+      (puthash session-id t efrit-review--user-allowed-mark)
       t)))
+
+(defun efrit-review--take-user-allowed-mark (session-id)
+  "Non-nil once, when SESSION-ID's last `efrit-review-applies-p' consumed an allowance."
+  (when (gethash session-id efrit-review--user-allowed-mark)
+    (remhash session-id efrit-review--user-allowed-mark)
+    t))
+
+(defconst efrit-review-escalation-options
+  '("Allow it this once" "Drop it and continue the task" "Stop here")
+  "The answers offered at a review escalation, in order: allow, drop, stop.")
+
+(defun efrit-review-escalation-answer-kind (answer)
+  "What the user's ANSWER to a review escalation means: `allow', `drop', `stop' or nil.
+The three options, or one plain word (allow, yes; drop, no; stop,
+abort), nothing looser: a steer typed into the waiting session that
+happens to start with \"allow\" (\"allow only the test file, not
+init.el\") must not grant.  Nil is the user's own text."
+  (let ((a (downcase (string-trim (or answer "")))))
+    (cond
+     ((or (equal a (downcase (nth 0 efrit-review-escalation-options)))
+          (member a '("allow" "yes" "y" "ok")))
+      'allow)
+     ((or (equal a (downcase (nth 1 efrit-review-escalation-options)))
+          (member a '("drop" "no" "n")))
+      'drop)
+     ((or (equal a (downcase (nth 2 efrit-review-escalation-options)))
+          (member a '("stop" "abort" "cancel")))
+      'stop)
+     (t nil))))
 
 (defun efrit-review-answer-escalation (session-id meta answer)
   "Turn the user's ANSWER to a review escalation into the model's next input.
@@ -272,17 +324,17 @@ META is the plist the loop stored with the question (:signature
 :count :reason).  \"Allow\" lets the same batch run unreviewed once
 and tells the model to go ahead; \"drop\" tells it to continue the
 task without that action; \"stop\" tells it to stop and report; any
-other text is the user's own steer, passed through."
-  (let ((a (downcase (string-trim answer))))
-    (cond
-     ((string-prefix-p "allow" a)
-      (efrit-review-user-allow session-id (plist-get meta :signature))
-      "The user allows the action the reviewer rejected. Do it now, once, then continue the task.")
-     ((string-prefix-p "drop" a)
-      "The user says: drop that action and continue the task without it. Do not propose it again this turn.")
-     ((string-prefix-p "stop" a)
-      "The user says: stop here. Summarise what was done and what was not, then end the turn.")
-     (t answer))))
+other text is the user's own steer, passed through
+\(`efrit-review-escalation-answer-kind')."
+  (pcase (efrit-review-escalation-answer-kind answer)
+    ('allow
+     (efrit-review-user-allow session-id (plist-get meta :signature))
+     "The user allows the action the reviewer rejected. Do it now, once, then continue the task.")
+    ('drop
+     "The user says: drop that action and continue the task without it. Do not propose it again this turn.")
+    ('stop
+     "The user says: stop here. Summarise what was done and what was not, then end the turn.")
+    (_ answer)))
 
 (defun efrit-review-applies-p (content &optional session-id)
   "Non-nil if CONTENT (a response content vector) has a reviewable tool call.
@@ -302,7 +354,7 @@ already approved this turn is covered (`efrit-review-covered-p')."
 ;; question (is an edit to this file what the user asked for) did not
 ;; change between them.
 
-(defconst efrit-review--file-edit-tools '("edit_file" "edit_buffer" "create_file" "write_file")
+(defconst efrit-review--file-edit-tools '("edit_file" "edit_buffer" "create_file")
   "Tools whose approval covers later calls on the same target this turn.
 Exec tools are never covered: two evals are never the same question.")
 
@@ -319,21 +371,32 @@ Cleared with the rejection record at the start and end of a turn.")
         (when-let* ((buffer (funcall get "buffer")))
           (and (stringp buffer) (cons 'buffer buffer))))))
 
+(defun efrit-review--use-coverable-p (use)
+  "Non-nil when USE is a file edit an earlier approval of the same tool and target may cover.
+A `create_file' that overwrites is not: replacing a file whole is not
+the edit the reviewer approved."
+  (and (member (nth 1 use) efrit-review--file-edit-tools)
+       (not (and (equal (nth 1 use) "create_file")
+                 (hash-table-p (nth 2 use))
+                 (efrit-json-bool (gethash "overwrite" (nth 2 use)))))))
+
 (defun efrit-review-remember-approved (session-id content)
   "Record the file edits in CONTENT as approved for SESSION-ID's turn."
   (dolist (use (efrit-review--tool-uses content))
-    (when (member (nth 1 use) efrit-review--file-edit-tools)
+    (when (efrit-review--use-coverable-p use)
       (when-let* ((target (efrit-review--use-target use)))
-        (cl-pushnew target (gethash session-id efrit-review--covered) :test #'equal)))))
+        (cl-pushnew (cons (nth 1 use) target) (gethash session-id efrit-review--covered) :test #'equal)))))
 
 (defun efrit-review--use-covered-p (session-id use)
   "Non-nil when USE is a plain file edit to a target approved this turn.
 Plain: no FLAG line (`efrit-review-flags-for-use') and nothing the
 sandbox would stop to ask about (`efrit-review-confidence-describe').
-Either is a new question for the reviewer."
-  (and (member (nth 1 use) efrit-review--file-edit-tools)
+Either is a new question for the reviewer.  The cover is per tool
+and target: an approved `edit_file' does not cover a `create_file'
+of the same path."
+  (and (efrit-review--use-coverable-p use)
        (let ((target (efrit-review--use-target use)))
-         (and target (member target (gethash session-id efrit-review--covered))))
+         (and target (member (cons (nth 1 use) target) (gethash session-id efrit-review--covered))))
        (not (and (require 'efrit-review-flags nil t)
                  (ignore-errors (efrit-review-flags-for-use use))))
        (not (and (require 'efrit-review-confidence nil t)
@@ -884,12 +947,36 @@ around the object by taking the first {...} span."
 
 (defun efrit-review--failure-verdict (why &optional classes)
   "The verdict used when the review call fails, per `efrit-review-on-failure'.
-CLASSES are the permission classes of the batch under review."
+CLASSES are the permission classes of the batch under review.  An
+approval by policy is `(approve unreviewed . WHY)': the loop runs the
+batch but records no cover and reads no vouch, since nobody judged
+it (`efrit-review-verdict-unreviewed-p')."
   (let ((policy (efrit-review-failure-policy classes)))
     (efrit-log 'warn "review: call failed (%s); policy %s for %s" why policy classes)
     (if (eq policy 'reject)
         (cons 'reject (format "the review could not be completed (%s); nothing was run" why))
-      (cons 'approve nil))))
+      (cons 'approve (cons 'unreviewed why)))))
+
+(defun efrit-review-verdict-unreviewed-p (verdict)
+  "Non-nil when VERDICT is an approval by the failure policy, not by a reviewer."
+  (eq (car-safe (cdr verdict)) 'unreviewed))
+
+(defun efrit-review-verdict-reason (verdict)
+  "VERDICT's reason as text, or nil: the reviewer's, or why no review happened."
+  (if (efrit-review-verdict-unreviewed-p verdict)
+      (format "not reviewed: the review could not be completed (%s); allowed by policy"
+              (cddr verdict))
+    (cdr verdict)))
+
+(defvar efrit-review--pending (make-hash-table :test 'equal)
+  "Session id -> t while that session's review request is out.
+The request goes through `efrit-api-request-async', which the stream
+check does not see; the loop asks here before it treats a turn as
+having nothing in flight (`efrit-repl-loop-idle-between-requests-p').")
+
+(defun efrit-review-pending-p (session-id)
+  "Non-nil while SESSION-ID has a review out whose verdict will call back."
+  (gethash session-id efrit-review--pending))
 
 (defun efrit-review--batch-classes (content)
   "The distinct reviewable permission classes of the tool calls in CONTENT."
@@ -913,6 +1000,7 @@ the calls in the reviewer's view and never decide anything."
   (let* ((intent (efrit-review-user-intent messages))
          (conversation (efrit-review-conversation-recap messages))
          (texts (efrit-review-call-texts content)))
+    (puthash session-id t efrit-review--pending)
     (if (and texts (require 'efrit-review-advisor nil t))
         (efrit-review-advisor-ask
          ;; the advisor has no other memory: a follow-up like "go on"
@@ -942,12 +1030,13 @@ the calls in the reviewer's view and never decide anything."
          (finish (lambda (verdict)
                    (unless done
                      (setq done t)
+                     (remhash session-id efrit-review--pending)
                      (efrit-log 'info "review %s: %s%s" session-id (car verdict)
-                                (if (cdr verdict) (format " (%s)" (cdr verdict)) ""))
+                                (if (cdr verdict) (format " (%s)" (efrit-review-verdict-reason verdict)) ""))
                      (efrit-publish 'review-verdict
                                     `((:session-id . ,session-id)
                                       (:verdict . ,(car verdict))
-                                      (:reason . ,(cdr verdict))
+                                      (:reason . ,(efrit-review-verdict-reason verdict))
                                       (:prompt . ,prompt)))
                      (funcall callback verdict)))))
     (efrit-publish 'review-start `((:session-id . ,session-id)
@@ -1050,18 +1139,39 @@ tiny requests.  Shows the result in a popup."
 (defvar efrit-review--rejections (make-hash-table :test 'equal)
   "Session ID -> number of consecutive rejected turns.")
 
-(defun efrit-review-batch-signature (content)
+(defun efrit-review--input-digest (input)
+  "A short digest of tool INPUT with its keys in a fixed order, whatever the parser gave."
+  (cl-labels ((plain (x)
+                (cond
+                 ((hash-table-p x)
+                  (let (pairs)
+                    (maphash (lambda (k v) (push (cons (format "%s" k) (plain v)) pairs)) x)
+                    (sort pairs (lambda (a b) (string< (car a) (car b))))))
+                 ((vectorp x) (mapcar #'plain (append x nil)))
+                 (t x))))
+    (substring (secure-hash 'sha1 (format "%S" (plain input))) 0 12)))
+
+(defun efrit-review-batch-signature (content &optional exact)
   "What a batch in CONTENT proposes, as a comparable key: tool names with their files.
 Two batches with the same signature are the model re-proposing the
-same thing after a rejection."
+same thing after a rejection.  With EXACT, each call's whole input is
+digested in too (`efrit-review-batch-allowance-key')."
   (sort (mapcar (lambda (use)
                   (let* ((input (nth 2 use))
                          (path (and (hash-table-p input)
                                     (or (gethash "path" input) (gethash "file" input)
                                         (gethash "command" input) (gethash "expr" input)))))
-                    (format "%s %s" (nth 1 use) (or path ""))))
+                    (if exact
+                        (format "%s %s %s" (nth 1 use) (or path "") (efrit-review--input-digest input))
+                      (format "%s %s" (nth 1 use) (or path "")))))
                 (efrit-review--tool-uses content))
         #'string<))
+
+(defun efrit-review-batch-allowance-key (content)
+  "The key an \"allow it this once\" at an escalation is recorded under for CONTENT.
+Tool names, files and a digest of each input: the allowance is for
+the edit the user saw, not for any later edit to the same file."
+  (efrit-review-batch-signature content t))
 
 (defun efrit-review-note-verdict (session-id verdict &optional signature)
   "Record VERDICT for SESSION-ID's turn; return how many times SIGNATURE was rejected.
@@ -1078,12 +1188,24 @@ An approval of anything clears the turn's record.  Without SIGNATURE
       0)))
 
 (defun efrit-review-forget-session (session-id)
-  "Drop SESSION-ID's rejection record and its approved-file cover.
-Called when a turn begins or ends, and when the session is gone."
+  "Drop SESSION-ID's rejection record and its approved-file cover; age its escalation allowance.
+Called when a turn begins or ends, and when the session is gone.  An
+allowance the user gave at an escalation starts the next turn (the
+answer is that turn's input), so it survives one turn start and is
+dropped at the one after: never used, it must not run a later turn's
+batch unreviewed."
   (remhash session-id efrit-review--rejections)
-  (remhash session-id efrit-review--covered))
+  (remhash session-id efrit-review--covered)
+  (remhash session-id efrit-review--user-allowed-mark)
+  (remhash session-id efrit-review--pending)
+  (efrit-review--age-allowances session-id))
 
-(add-hook 'efrit-session-forget-functions #'efrit-review-forget-session)
+(defun efrit-review--forget-session-for-good (session-id)
+  "Drop everything kept for SESSION-ID, allowances included: the session is gone."
+  (efrit-review-forget-session session-id)
+  (remhash session-id efrit-review--user-allowed))
+
+(add-hook 'efrit-session-forget-functions #'efrit-review--forget-session-for-good)
 
 ;;; What the proposer is told
 

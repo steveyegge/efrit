@@ -96,7 +96,8 @@ buffer of the event's session, not in the default agent buffer."
           (efrit-agent-cancel)))
       (should (efrit-api-stream-cancelled sa))
       (should-not (efrit-api-stream-cancelled sb))
-      (should (eq 'failed (buffer-local-value 'efrit-agent--status a)))
+      ;; a cancel is the user's choice, not a failure
+      (should (eq 'interrupted (buffer-local-value 'efrit-agent--status a)))
       (should (eq 'idle (buffer-local-value 'efrit-agent--status b))))))
 
 (ert-deftest test-ms-tools-run-with-the-sessions-root ()

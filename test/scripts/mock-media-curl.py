@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Stand-in for curl that answers efrit-media's generation requests.
 
-efrit-media runs `curl --config FILE --data-binary @BODY ... URL`.  The
-scenario is the URL's last path element; the body and the config file
-are echoed into the environment-named capture file (MOCK_MEDIA_CAPTURE)
+efrit-media runs `curl --config FILE --data-binary @BODY ...`; the URL
+is a `url = "..."` line of the config file (never argv).  The scenario
+is the URL's last path element; the body and the config file are
+echoed into the environment-named capture file (MOCK_MEDIA_CAPTURE)
 so a test can check what was sent.
 
   .../images      -> OpenAI images shape: {"data":[{"b64_json": PNG}]}
@@ -19,12 +20,18 @@ def arg_after(flag):
     a = sys.argv
     return a[a.index(flag) + 1] if flag in a else None
 
-url = sys.argv[-1]
-scenario = url.rstrip("/").rsplit("/", 1)[-1]
+def config_url(config_text):
+    for line in config_text.splitlines():
+        if line.startswith("url = "):
+            return json.loads(line[len("url = "):])
+    return None
+
 body_path = arg_after("--data-binary")
 config_path = arg_after("--config")
 body = open(body_path[1:]).read() if body_path else ""
 config = open(config_path).read() if config_path else ""
+url = config_url(config) or sys.argv[-1]
+scenario = url.rstrip("/").rsplit("/", 1)[-1]
 
 capture = os.environ.get("MOCK_MEDIA_CAPTURE")
 if capture:

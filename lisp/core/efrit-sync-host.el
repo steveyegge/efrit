@@ -114,11 +114,20 @@ a peer re-renders the whole message each time."
   (cl-remove-if-not #'efrit-sync-peer-record efrit-sync-host--peers))
 
 (defun efrit-sync-host--send (peer frame)
-  "Send FRAME (an alist) to PEER; a dead process is dropped quietly."
-  (let ((proc (efrit-sync-peer-process peer)))
-    (when (process-live-p proc)
+  "Send FRAME (an alist) to PEER; a dead process is dropped quietly.
+A frame that cannot be encoded is skipped, not sent: that is this
+side's fault, not the socket's, and the same frame would come back
+from the log at every resubscribe and drop the peer again."
+  (let ((proc (efrit-sync-peer-process peer))
+        (bytes (condition-case err
+                   (efrit-sync-wire-encode frame)
+                 (error (efrit-log 'warn "efrit-sync: cannot encode a %s frame for %s: %s"
+                                   (efrit-sync-wire-type frame) (efrit-sync-host--peer-name peer)
+                                   (error-message-string err))
+                        nil))))
+    (when (and bytes (process-live-p proc))
       (condition-case err
-          (process-send-string proc (efrit-sync-wire-encode frame))
+          (process-send-string proc bytes)
         (error (efrit-log 'warn "efrit-sync: send to %s failed: %s"
                           (efrit-sync-host--peer-name peer) (error-message-string err))
                (efrit-sync-host--drop peer "send-failed"))))))
@@ -128,17 +137,21 @@ a peer re-renders the whole message each time."
       "unpaired peer"))
 
 (defun efrit-sync-host--drop (peer reason)
-  "Close PEER's connection and forget it."
-  (efrit-log 'info "efrit-sync: peer %s dropped (%s)" (efrit-sync-host--peer-name peer) reason)
-  (setq efrit-sync-host--peers (delq peer efrit-sync-host--peers))
-  (when (buffer-live-p (efrit-sync-peer-inbox peer))
-    (kill-buffer (efrit-sync-peer-inbox peer)))
-  (let ((proc (efrit-sync-peer-process peer)))
-    (when (process-live-p proc)
-      (set-process-sentinel proc nil)
-      (delete-process proc)))
-  (run-hook-with-args 'efrit-sync-host-peer-dropped-functions peer)
-  (efrit-publish 'sync-peer-left `((:label . ,(efrit-sync-host--peer-name peer)) (:reason . ,reason))))
+  "Close PEER's connection and forget it; a peer already gone is left alone.
+Reached twice on an ordinary failure (`efrit-sync-host--bye' whose
+send fails drops, then drops again), and once is what the hooks and
+the `sync-peer-left' event want."
+  (when (memq peer efrit-sync-host--peers)
+    (efrit-log 'info "efrit-sync: peer %s dropped (%s)" (efrit-sync-host--peer-name peer) reason)
+    (setq efrit-sync-host--peers (delq peer efrit-sync-host--peers))
+    (when (buffer-live-p (efrit-sync-peer-inbox peer))
+      (kill-buffer (efrit-sync-peer-inbox peer)))
+    (let ((proc (efrit-sync-peer-process peer)))
+      (when (process-live-p proc)
+        (set-process-sentinel proc nil)
+        (delete-process proc)))
+    (run-hook-with-args 'efrit-sync-host-peer-dropped-functions peer)
+    (efrit-publish 'sync-peer-left `((:label . ,(efrit-sync-host--peer-name peer)) (:reason . ,reason)))))
 
 (defun efrit-sync-host--bye (peer reason)
   "Tell PEER why and close.
@@ -172,12 +185,21 @@ SIGPIPE is not ignored, and a write to such a socket ends the process."
     (efrit-log 'debug "efrit-sync: connection opened")))
 
 (defun efrit-sync-host--filter (peer _proc bytes)
-  "Bytes from PEER: frame them, then handshake or dispatch."
+  "Bytes from PEER: frame them, then handshake or dispatch.
+Before the handshake is done the frames are read on the small budget
+\(`efrit-sync-wire-feed' with HANDSHAKE); a frame that ends the peer
+ends the loop, so the frames behind it are not stepped on a dead
+peer."
   (condition-case err
-      (dolist (frame (efrit-sync-wire-feed (efrit-sync-peer-inbox peer) bytes))
-        (if (efrit-sync-peer-record peer)
-            (efrit-sync-host--dispatch peer frame)
-          (efrit-sync-host--handshake-step peer frame)))
+      (let ((frames (efrit-sync-wire-feed (efrit-sync-peer-inbox peer) bytes
+                                          (null (efrit-sync-peer-record peer)))))
+        (while (and frames (memq peer efrit-sync-host--peers))
+          (let ((frame (pop frames)))
+            (if (efrit-sync-peer-record peer)
+                ;; a frame read in the same feed as the `auth' that
+                ;; finished the handshake has the handshake shape
+                (efrit-sync-host--dispatch peer (efrit-sync-wire-as-alist frame))
+              (efrit-sync-host--handshake-step peer frame)))))
     (efrit-sync-protocol-error
      (efrit-sync-host--bye peer (format "protocol: %s" (cadr err))))
     (error
@@ -322,7 +344,9 @@ the pairing code was made)."
   "A line from PEER: start a turn, or while one runs steer or queue by `mode'.
 `mode' is \"send\" (the default: a turn when idle, else steer as RET
 does), \"steer\", or \"queue\".  A session waiting on a question
-takes the line as the answer, as the input line would."
+takes the line as the answer, as the input line would, so the peer
+needs `session:approve' then: answering the model is what that scope
+is, whichever command carries the answer."
   (efrit-sync-host--in-session peer frame
     (let* ((text (efrit-sync-wire-get frame "text"))
            (mode (or (efrit-sync-wire-get frame "mode") "send"))
@@ -332,6 +356,11 @@ takes the line as the answer, as the input line would."
         (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "empty")))
        ((not (member mode '("send" "steer" "queue")))
         (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "bad-mode")))
+       ((and (eq efrit-agent--status 'waiting)
+             (not (efrit-agent--session-busy-p))
+             (not (efrit-sync-auth-allowed-p (efrit-sync-peer-record peer) "session:approve")))
+        (efrit-log 'warn "efrit-sync: %s sent a line to a waiting session without session:approve" by)
+        (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "scope" "session:approve")))
        (t
         (efrit-sync-host--note (format "%s sends: %s" by (truncate-string-to-width text 80 nil nil "…")))
         (let ((done
@@ -377,8 +406,9 @@ the places the host already works in, it does not name new ones."
           ((not (stringp value))
            (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "bad-value")))
           ;; one of the endpoint's models (the cached list): a peer
-          ;; does not get to name an arbitrary model id
-          ((and (efrit-models-candidates) (not (member value (efrit-models-candidates))))
+          ;; does not get to name an arbitrary model id, and an empty
+          ;; list allows nothing
+          ((not (member value (efrit-models-candidates)))
            (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "unknown-model")))
           (t
            (efrit-session-set-model value)
@@ -699,10 +729,13 @@ nothing when the set of ids is what the peers already have."
             (when (efrit-sync-auth-allowed-p (efrit-sync-peer-record peer) "session:read")
               (efrit-sync-host--send peer frame))))))))
 
-(defun efrit-sync-host--on-session-forgotten (_session-id)
-  "`efrit-session-forget-functions': the list shrank; tell the peers once the buffer is gone.
+(defun efrit-sync-host--on-session-forgotten (session-id)
+  "`efrit-session-forget-functions': drop SESSION-ID's log and stream; tell the peers.
 The forget runs from `kill-buffer-hook', while the buffer still
-counts; a zero timer looks again after the kill."
+counts; a zero timer looks again after the kill.  A handoff renames
+the session before it forgets the old id, so the log, moved to the
+new id by then, stays."
+  (efrit-sync-host--forget-session session-id)
   (when efrit-sync-host--server
     (run-at-time 0 nil #'efrit-sync-host--announce-sessions)))
 
@@ -744,6 +777,19 @@ snapshot from the start)."
 
 (defvar efrit-sync-host--streams (make-hash-table :test 'equal)
   "Session id -> (TEXT TIMER MESSAGE-ID) of the message streaming right now.")
+
+(defun efrit-sync-host--forget-session (session-id)
+  "Forget what is kept in memory for SESSION-ID: its event log and its stream."
+  (remhash session-id efrit-sync-host--logs)
+  (when-let* ((st (gethash session-id efrit-sync-host--streams)))
+    (when (timerp (nth 1 st)) (cancel-timer (nth 1 st)))
+    (remhash session-id efrit-sync-host--streams)))
+
+(defun efrit-sync-host--forget-all-sessions ()
+  "The mode went off: no log or stream outlives it."
+  (maphash (lambda (_id st) (when (timerp (nth 1 st)) (cancel-timer (nth 1 st)))) efrit-sync-host--streams)
+  (clrhash efrit-sync-host--streams)
+  (clrhash efrit-sync-host--logs))
 
 (defun efrit-sync-host--rename (old-id new-id)
   "The session OLD-ID is now NEW-ID: its log, stream and the peers' subscriptions follow.
@@ -891,33 +937,42 @@ Listens on a Unix socket under `efrit-data-directory'/sync/ (mode
 `efrit-sync-pair'; see them with `efrit-sync-devices'."
   :global t
   :group 'efrit-sync
-  (if efrit-sync-host-mode
-      (condition-case err
-          (let ((path (efrit-sync-host-socket-path)))
-            (efrit-sync-auth-ensure-key)
-            (when (file-exists-p path) (delete-file path))
-            (setq efrit-sync-host--server
-                  (make-network-process :name "efrit-sync-host" :server t :family 'local
-                                        :service path :noquery t :coding 'binary
-                                        :log #'efrit-sync-host--accept))
-            (set-file-modes path #o600)
-            (efrit-subscribe t #'efrit-sync-host--on-event)
-            (add-hook 'efrit-session-forget-functions #'efrit-sync-host--on-session-forgotten)
-            ;; the TLS listener in front of the same socket, when a
-            ;; bind address is set (efrit-sync-tls); its failure does
-            ;; not stop the ssh side
-            (when (bound-and-true-p efrit-sync-tls-bind)
-              (require 'efrit-sync-tls)
-              (condition-case terr
-                  (efrit-sync-tls-start-listener path)
-                (error (message "efrit-sync: no TLS listener: %s" (error-message-string terr)))))
-            (message "efrit-sync: hosting on %s (device %s)%s" (abbreviate-file-name path) (efrit-sync-host-id)
-                     (if (and (bound-and-true-p efrit-sync-tls-bind) (bound-and-true-p efrit-sync-tls--listener))
-                         (format ", TLS on %s:%d" efrit-sync-tls-bind efrit-sync-tls-port)
-                       "")))
-        (error
-         (setq efrit-sync-host-mode nil)
-         (message "efrit-sync: cannot host: %s" (error-message-string err))))
+  (cond
+   ;; `(efrit-sync-host-mode 1)' while hosting: the listener stays;
+   ;; starting over would unlink the live socket under its peers
+   ((and efrit-sync-host-mode (process-live-p efrit-sync-host--server))
+    (message "efrit-sync: already hosting on %s" (abbreviate-file-name (efrit-sync-host-socket-path))))
+   (efrit-sync-host-mode
+    (condition-case err
+        (let ((path (efrit-sync-host-socket-path)))
+          (efrit-sync-auth-ensure-key)
+          (when (efrit-sync-host--socket-answers-p path)
+            (error "another process answers on %s (a second Emacs with this data directory?)"
+                   (abbreviate-file-name path)))
+          (when (file-exists-p path) (delete-file path))
+          (setq efrit-sync-host--server
+                (make-network-process :name "efrit-sync-host" :server t :family 'local
+                                      :service path :noquery t :coding 'binary
+                                      :log #'efrit-sync-host--accept))
+          (set-file-modes path #o600)
+          (efrit-subscribe t #'efrit-sync-host--on-event)
+          (add-hook 'efrit-session-forget-functions #'efrit-sync-host--on-session-forgotten)
+          ;; the TLS listener in front of the same socket, when a
+          ;; bind address is set (efrit-sync-tls); its failure does
+          ;; not stop the ssh side
+          (when (bound-and-true-p efrit-sync-tls-bind)
+            (require 'efrit-sync-tls)
+            (condition-case terr
+                (efrit-sync-tls-start-listener path)
+              (error (message "efrit-sync: no TLS listener: %s" (error-message-string terr)))))
+          (message "efrit-sync: hosting on %s (device %s)%s" (abbreviate-file-name path) (efrit-sync-host-id)
+                   (if (and (bound-and-true-p efrit-sync-tls-bind) (bound-and-true-p efrit-sync-tls--listener))
+                       (format ", TLS on %s:%d" efrit-sync-tls-bind efrit-sync-tls-port)
+                     "")))
+      (error
+       (setq efrit-sync-host-mode nil)
+       (message "efrit-sync: cannot host: %s" (error-message-string err)))))
+   (t
     (efrit-unsubscribe t #'efrit-sync-host--on-event)
     (remove-hook 'efrit-session-forget-functions #'efrit-sync-host--on-session-forgotten)
     (setq efrit-sync-host--announced nil)
@@ -927,8 +982,22 @@ Listens on a Unix socket under `efrit-data-directory'/sync/ (mode
     (when (process-live-p efrit-sync-host--server)
       (delete-process efrit-sync-host--server))
     (setq efrit-sync-host--server nil)
+    (efrit-sync-host--forget-all-sessions)
     (ignore-errors (delete-file (efrit-sync-host-socket-path)))
-    (message "efrit-sync: no longer hosting")))
+    (message "efrit-sync: no longer hosting"))))
+
+(defun efrit-sync-host--socket-answers-p (path)
+  "Non-nil when something accepts connections on the Unix socket PATH.
+A stale socket file (its Emacs gone) refuses the connection and is
+replaced; a live one belongs to another process, and deleting it
+would cut that process off from its peers."
+  (and (file-exists-p path)
+       (condition-case nil
+           (let ((probe (make-network-process :name "efrit-sync-probe" :family 'local
+                                              :service path :noquery t :coding 'binary)))
+             (delete-process probe)
+             t)
+         (file-error nil))))
 
 
 

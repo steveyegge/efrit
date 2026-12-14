@@ -24,6 +24,8 @@
 (require 'efrit-sandbox)   ; efrit-sandbox-denied-prefix
 (declare-function efrit-do-completion-message "efrit-do-dispatch")
 (require 'efrit-review)    ; efrit-review-rejected-prefix
+(require 'efrit-markdown)  ; efrit-markdown-fontify-string: fence language -> mode
+(declare-function efrit-markdown-fontify-string "efrit-markdown" (text lang))
 
 ;; Forward declarations
 
@@ -46,7 +48,8 @@
   importance          ; Symbol: normal, success, warning, error
   annotations         ; Plist or nil: structured metadata for smart summaries
   expanded-p          ; Bool: is this tool expanded?
-  merged)             ; List of (INPUT . RESULT) when the row stands for several calls
+  merged              ; List of (INPUT . RESULT) when the row stands for several calls
+  tool-use-id)        ; String: the API's tool_use id, or a list of them on a merged row
 
 ;;; Centralized Tool Rendering
 
@@ -275,6 +278,7 @@ marking the end of the turn."
           (add-text-properties rule-start (point)
                                (list 'efrit-type 'tool-call
                                      'efrit-id (efrit-agent-tool-view-id tv)
+                                     'efrit-tool-use-id (efrit-agent-tool-view-tool-use-id tv)
                                      'efrit-tool-name "session_complete"
                                      'efrit-tool-result (efrit-agent-tool-view-result tv)
                                      'efrit-tool-success t)))
@@ -392,6 +396,7 @@ marking the end of the turn."
     (add-text-properties start (point)
                          (list 'efrit-type 'tool-call
                                'efrit-id id
+                               'efrit-tool-use-id (efrit-agent-tool-view-tool-use-id tv)
                                'efrit-tool-name name
                                'efrit-tool-input input
                                'efrit-tool-result result
@@ -423,7 +428,8 @@ Returns an efrit-agent-tool-view struct."
    :importance (get-text-property start 'efrit-tool-importance)
    :annotations (get-text-property start 'efrit-tool-annotations)
    :expanded-p (get-text-property start 'efrit-tool-expanded)
-   :merged (get-text-property start 'efrit-tool-merged)))
+   :merged (get-text-property start 'efrit-tool-merged)
+   :tool-use-id (get-text-property start 'efrit-tool-use-id)))
 
 ;;; Tool Call Display
 
@@ -481,10 +487,13 @@ Returns a short string describing what the tool is operating on."
     ((pred (lambda (n) (string-match-p "glob\\|find" n))) "Finding...")
     (_ "...")))
 
-(defun efrit-agent--add-tool-call (tool-name &optional input)
+(defun efrit-agent--add-tool-call (tool-name &optional input tool-use-id)
   "Add a tool call indicator for TOOL-NAME with optional INPUT.
 Tool calls appear inline in the conversation.
-Returns the tool ID for later update with result."
+Returns the tool ID for later update with result.  TOOL-USE-ID is the
+API's id of the call; the row carries it so `display_hint', which
+names the call by that id, finds the row (the row's own id is a
+buffer counter)."
   ;; End any streaming Claude message first
   (efrit-agent--stream-end-message)
   ;; Hide thinking indicator when tool starts
@@ -512,15 +521,23 @@ Returns the tool ID for later update with result."
      formatted-text
      (list 'efrit-type 'tool-call
            'efrit-id tool-id
+           'efrit-tool-use-id tool-use-id
            'efrit-tool-name tool-name
            'efrit-tool-input input
            'efrit-tool-running t
            'efrit-tool-start-time (current-time)))
     tool-id))
 
+(defun efrit-agent--tool-use-id-matches-p (pos tool-id)
+  "Non-nil when the row at POS carries TOOL-ID as its API tool_use id.
+A merged row carries the ids of every call folded into it."
+  (let ((use (get-text-property pos 'efrit-tool-use-id)))
+    (and use (member tool-id (ensure-list use)) t)))
+
 (defun efrit-agent--find-tool-region (tool-id)
   "Find the buffer region for tool call with TOOL-ID.
-Returns (START . END) or nil if not found."
+TOOL-ID is the row's own id, or the API's tool_use id of a call the
+row shows.  Returns (START . END) or nil if not found."
   (save-excursion
     (goto-char (point-min))
     (let ((start nil)
@@ -528,7 +545,8 @@ Returns (START . END) or nil if not found."
       ;; Search for the tool-id in text properties
       (while (and (not start) (< (point) (point-max)))
         (let ((id (get-text-property (point) 'efrit-id)))
-          (if (equal id tool-id)
+          (if (or (equal id tool-id)
+                  (and id (efrit-agent--tool-use-id-matches-p (point) tool-id)))
               (setq start (point))
             (goto-char (or (next-single-property-change (point) 'efrit-id)
                            (point-max))))))
@@ -605,7 +623,8 @@ Uses the centralized tool-view renderer for consistent display."
                   :summary nil      ; Use default summary
                   :importance importance
                   :annotations nil
-                  :expanded-p auto-expand)))
+                  :expanded-p auto-expand
+                  :tool-use-id (get-text-property start 'efrit-tool-use-id))))
         ;; Replace the tool call region using centralized renderer
         (save-excursion
           (goto-char start)
@@ -671,12 +690,16 @@ text; nil when there is none or something other than a row lies between."
              (elapsed (+ (or (efrit-agent-tool-view-elapsed prev-tv) 0)
                          (or (get-text-property start 'efrit-tool-elapsed) 0)))
              (expanded (and efrit-agent--expansion-state
-                            (eq t (gethash prev-id efrit-agent--expansion-state 'not-found)))))
+                            (eq t (gethash prev-id efrit-agent--expansion-state 'not-found))))
+             ;; the merged row answers to every call's API id
+             (use-ids (delq nil (append (ensure-list (efrit-agent-tool-view-tool-use-id prev-tv))
+                                        (ensure-list (get-text-property start 'efrit-tool-use-id))))))
         (setf (efrit-agent-tool-view-merged prev-tv) calls
               (efrit-agent-tool-view-elapsed prev-tv) elapsed
               (efrit-agent-tool-view-expanded-p prev-tv) expanded
               (efrit-agent-tool-view-summary prev-tv) nil
-              (efrit-agent-tool-view-annotations prev-tv) nil)
+              (efrit-agent-tool-view-annotations prev-tv) nil
+              (efrit-agent-tool-view-tool-use-id prev-tv) use-ids)
         (efrit-agent--with-render
           ;; the new row goes, then the old one is redrawn with both
           (delete-region start end)
@@ -760,10 +783,15 @@ Diffs are syntax-highlighted if `efrit-agent-show-diff' is non-nil."
               (efrit-agent--format-by-render-type (format "%s" result) render-type indent max-lines)
             (efrit-agent--format-tool-result-with-diff result success-p indent max-lines))))
         (t
-         ;; Failure: the message itself, wrapped, in the error face.
-         (efrit-agent--format-wrapped-paragraph
-          (replace-regexp-in-string "\\`Error:? *" "" (format "%s" result))
-          (concat indent "  ") 'efrit-agent-error))))
+         ;; Failure: a one-line message is filled to the row width;
+         ;; anything with line structure (a compiler's file:line:
+         ;; errors, a shell_exec report) keeps its lines, capped like a
+         ;; success, in the error face.  `fill-region' joined those
+         ;; lines into run-on paragraphs with no cap.
+         (let ((text (replace-regexp-in-string "\\`Error:? *" "" (format "%s" result))))
+           (if (string-match-p "\n" (string-trim text))
+               (efrit-agent--format-indented-lines text indent max-lines 'efrit-agent-error)
+             (efrit-agent--format-wrapped-paragraph text (concat indent "  ") 'efrit-agent-error))))))
      ;; Annotations section (line-level notes from display_hint)
      (when (and annotations (listp annotations) (> (length annotations) 0))
        (efrit-agent--format-annotations annotations indent))
@@ -861,8 +889,11 @@ edge\")."
 (add-hook 'window-buffer-change-functions #'efrit-agent--rechop-on-resize)
 
 (defun efrit-agent--format-wrapped-paragraph (text indent face)
-  "TEXT filled to the window width, every line prefixed with INDENT, in FACE."
-  (let ((width (max 40 (- (or (and (get-buffer-window) (window-width)) fill-column) (length indent) 2))))
+  "TEXT filled to the row width, every line prefixed with INDENT, in FACE.
+The width is the agent buffer's own (`efrit-agent--row-width'): this
+runs from a process callback, where the selected window is often
+another buffer's."
+  (let ((width (max 40 (- (efrit-agent--row-width) (length indent) 2))))
     (with-temp-buffer
       (insert (string-trim text))
       (let ((fill-column width)
@@ -930,17 +961,19 @@ shown bare since that IS the call."
                    pairs "\n"))))
    (t (pp-to-string input))))
 
-(defun efrit-agent--format-indented-lines (text indent max-lines)
+(defun efrit-agent--format-indented-lines (text indent max-lines &optional face)
   "Format TEXT with INDENT prefix, limiting to MAX-LINES.
-Each line is cut at `efrit-agent-max-line-length'."
+Each line is cut at `efrit-agent-max-line-length' and shown in FACE
+\(default `efrit-agent-session-id')."
   (let* ((lines (split-string text "\n" t))
          (truncated (> (length lines) max-lines))
          (display-lines (seq-take lines max-lines))
+         (face (or face 'efrit-agent-session-id))
          (result ""))
     (dolist (line display-lines)
       (setq result (concat result indent "  "
                            (efrit-agent--clip-line
-                            (propertize line 'face 'efrit-agent-session-id))
+                            (propertize line 'face face))
                            "\n")))
     (when truncated
       (setq result (concat result indent "  "
@@ -953,20 +986,14 @@ Each line is cut at `efrit-agent-max-line-length'."
   "Format TEXT as a code block with LANGUAGE syntax highlighting.
 TEXT is the code content, LANGUAGE is the mode name (elisp, python, bash, etc).
 INDENT is the prefix for each line, MAX-LINES limits output.
-Returns formatted string with syntax highlighting applied via font-lock."
-  (let* ((mode (intern-soft (concat language "-mode")))
-         (highlighted
-          (if (and mode (fboundp mode))
-              (with-temp-buffer
-                (insert text)
-                ;; Load the mode and ensure font-lock highlighting
-                (funcall mode)
-                (font-lock-ensure)
-                ;; Return the buffer contents with faces preserved
-                (buffer-string))
-            ;; Fallback if mode not available
-            text)))
-    (efrit-agent--format-indented-lines highlighted indent max-lines)))
+Returns formatted string with syntax highlighting applied via font-lock.
+The language-to-mode lookup is efrit-markdown's one
+\(`efrit-markdown-fontify-string'): a major mode only, hooks delayed,
+errors caught, plain text otherwise.  This file's own lookup called
+any `fboundp' NAME-mode, so a fence in a tool result (a file the
+model read, a web page) could enable `cua-mode' or `server-mode'."
+  (efrit-agent--format-indented-lines (efrit-markdown-fontify-string text language)
+                                      indent max-lines))
 
 (defun efrit-agent--format-by-render-type (text render-type indent max-lines)
   "Format TEXT with highlighting based on RENDER-TYPE.
@@ -1064,6 +1091,26 @@ Returns the absolute or relative path, or nil if not a file header."
     (match-string 1 line))
    (t nil)))
 
+(defun efrit-agent--diff-button-path (filepath)
+  "The local file a diff-header button for FILEPATH may open, or nil.
+FILEPATH comes from a tool result (a file the model read, a web
+page), so a remote or sudo TRAMP name is refused (one click would
+open the connection or ask for a password, with no sandbox decision)
+and so is a name that resolves outside the session's project root
+\(`..' segments, symlinks).  Any error refuses too."
+  (condition-case nil
+      (let* ((root (efrit-tool--get-project-root))
+             (full (if (file-name-absolute-p filepath)
+                       filepath
+                     (expand-file-name filepath default-directory))))
+        (and (stringp filepath)
+             (not (file-remote-p filepath))
+             (not (file-remote-p full))
+             (not (file-remote-p root))
+             (efrit-tool--path-in-directory-p full root)
+             full))
+    (error nil)))
+
 (defun efrit-agent--format-diff-line (line indent)
   "Format a single diff LINE with appropriate face and INDENT prefix.
 Returns the formatted line string with text properties.
@@ -1093,12 +1140,13 @@ File header lines are clickable to open the file."
       (let ((map (make-sparse-keymap))
             (action (lambda ()
                       (interactive)
-                      (let ((full-path (if (file-name-absolute-p filepath)
-                                           filepath
-                                         (expand-file-name filepath default-directory))))
-                        (if (file-exists-p full-path)
-                            (find-file-other-window full-path)
-                          (message "File not found: %s" full-path))))))
+                      (let ((full-path (efrit-agent--diff-button-path filepath)))
+                        (cond
+                         ((null full-path)
+                          (message "efrit: %s is outside the project; not opened from a tool result" filepath))
+                         ((file-exists-p full-path)
+                          (find-file-other-window full-path))
+                         (t (message "File not found: %s" full-path)))))))
         (define-key map [mouse-1] action)
         (define-key map (kbd "RET") action)
         (setq result (propertize result
@@ -1106,16 +1154,6 @@ File header lines are clickable to open the file."
                                  'mouse-face 'highlight
                                  'help-echo (format "Click to open %s" filepath)))))
     result))
-
-(defun efrit-agent--extract-code-block (text)
-  "Extract a code block from TEXT if present.
-Returns (language . content) or nil if no code block found.
-Looks for markdown-style ```language...``` blocks."
-  (when (string-match "^```\\([a-z-]*\\)\n\\(.*\\)\n```$" text)
-    (let ((language (match-string 1 text))
-          (content (match-string 2 text)))
-      ;; Use language if specified, default to text
-      (cons (or (and (> (length language) 0) language) "text") content))))
 
 (defun efrit-agent--format-diff-content (diff-text indent max-lines)
   "Format DIFF-TEXT with syntax highlighting and INDENT prefix.
@@ -1134,28 +1172,24 @@ Limits output to MAX-LINES. Returns formatted string with faces."
     result))
 
 (defun efrit-agent--format-tool-result-with-diff (result _success-p indent max-lines)
-  "Format tool RESULT, detecting and highlighting diff/code block content.
+  "Format tool RESULT, detecting and highlighting diff content.
 _SUCCESS-P is reserved for future use (error styling).
 INDENT is the prefix for each line.
 MAX-LINES limits the output.
-Returns formatted string with appropriate faces."
+Returns formatted string with appropriate faces.  The whole result is
+rendered: an earlier special case showed only the body of a one-line
+fenced block found anywhere in it and dropped the rest."
   (let ((result-str (format "%s" result)))
-    ;; Try to detect and format code blocks first
-    (let ((code-block (efrit-agent--extract-code-block result-str)))
-      (if code-block
-          ;; Found code block - format with syntax highlighting
-          (efrit-agent--format-code-block (cdr code-block) (car code-block) indent max-lines)
-        ;; No code block - check for diff
-        (if (not efrit-agent-show-diff)
-            ;; Diff display disabled, use regular formatting
-            (efrit-agent--format-indented-lines result-str indent max-lines)
-          ;; Try to extract and format diff content
-          (let ((diff-content (efrit-agent--extract-diff-from-result result)))
-            (if diff-content
-                ;; Found diff content - format with syntax highlighting
-                (efrit-agent--format-diff-content diff-content indent max-lines)
-              ;; No diff content - use regular formatting
-              (efrit-agent--format-indented-lines result-str indent max-lines))))))))
+    (if (not efrit-agent-show-diff)
+        ;; Diff display disabled, use regular formatting
+        (efrit-agent--format-indented-lines result-str indent max-lines)
+      ;; Try to extract and format diff content
+      (let ((diff-content (efrit-agent--extract-diff-from-result result)))
+        (if diff-content
+            ;; Found diff content - format with syntax highlighting
+            (efrit-agent--format-diff-content diff-content indent max-lines)
+          ;; No diff content - use regular formatting
+          (efrit-agent--format-indented-lines result-str indent max-lines))))))
 
 ;;; Tool Expansion Toggle
 
@@ -1175,7 +1209,15 @@ re-rendered.  Returns non-nil when the row exists."
         (put-text-property start end 'efrit-tool-expanded expanded)
         (when body
           (if expanded
-              (remove-list-of-text-properties (car body) (cdr body) '(invisible))
+              ;; Lift only this row's own hiding: a body under a closed
+              ;; turn fold carries `efrit-turn-work', which stays.
+              (let ((pos (car body)))
+                (while (< pos (cdr body))
+                  (let ((next (or (next-single-property-change pos 'invisible nil (cdr body))
+                                  (cdr body))))
+                    (when (eq (get-text-property pos 'invisible) 'efrit-tool-body)
+                      (remove-list-of-text-properties pos next '(invisible)))
+                    (setq pos next))))
             (put-text-property (car body) (cdr body) 'invisible 'efrit-tool-body)))
         ;; The glyph: first non-blank of the row
         (goto-char start)
@@ -1257,7 +1299,8 @@ Returns t if toggled, nil if no tool at point."
 
 (defun efrit-agent--apply-display-hint (tool-use-id summary &optional render-type auto-expand importance annotations)
   "Apply display hint to control how a tool result is rendered.
-TOOL-USE-ID is the ID of the tool call to modify.
+TOOL-USE-ID is the ID of the tool call to modify: the API's tool_use
+id the model knows, or the row's own id.
 SUMMARY is the text to show when collapsed.
 RENDER-TYPE (optional) is one of: text, diff, elisp, json, shell, grep, markdown.
 AUTO-EXPAND (optional) controls default expansion state.
@@ -1276,9 +1319,10 @@ Uses the centralized tool-view renderer for consistent display."
            (inhibit-read-only t) (buffer-undo-list t)
            ;; Build tool-view from existing properties
            (tv (efrit-agent--tool-view-from-properties start))
-           ;; Check for user override first
+           ;; Check for user override first (the state is keyed by
+           ;; the row's own id, not the API id)
            (user-override (and efrit-agent--expansion-state
-                               (gethash tool-use-id efrit-agent--expansion-state 'not-found)))
+                               (gethash (efrit-agent-tool-view-id tv) efrit-agent--expansion-state 'not-found)))
            ;; Determine hint-expand from args or default
            (hint-expand (if (not (null auto-expand))
                             auto-expand

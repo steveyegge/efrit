@@ -25,6 +25,7 @@
 (require 'efrit-result-struct)
 (require 'efrit-tool-registry)
 (require 'efrit-do-schema)
+(require 'efrit-tool-utils)   ; efrit-json-bool
 
 (defvar efrit-repl-loop--tool-session)
 (declare-function efrit-repl-session-id "efrit-repl-session")
@@ -49,19 +50,84 @@
 ;;   :both - handler takes (tool-input, input-str)
 ;;   :none - handler takes no arguments
 
-(defun efrit-do--sanitize-elisp-string (str)
-  "Sanitize potentially over-escaped elisp string from JSON.
-This handles cases where JSON escaping has been applied multiple times."
-  (when str
-    ;; Try to detect and fix over-escaped strings
-    (let ((cleaned str))
-      ;; If we see patterns like \\\\b, it's likely over-escaped
-      (when (string-match-p "\\\\\\\\\\\\b\\|\\\\\\\\\\\\(" cleaned)
-        (setq cleaned (replace-regexp-in-string "\\\\\\\\\\\\b" "\\\\b" cleaned))
-        (setq cleaned (replace-regexp-in-string "\\\\\\\\\\\\(" "\\\\(" cleaned))
-        (setq cleaned (replace-regexp-in-string "\\\\\\\\\\\\)" "\\\\)" cleaned))
-        (setq cleaned (replace-regexp-in-string "\\\\\\\\\\\\|" "\\\\|" cleaned)))
-      cleaned)))
+(defconst efrit-do--input-string-keys '("expr" "expression" "code" "command")
+  "The fields an `:input-str' handler's string is taken from, in order.")
+
+(defun efrit-do--input-string (tool-input)
+  "The string an `:input-str' handler takes from TOOL-INPUT, or nil.
+A bare string is the input itself; from a hash table the first of
+`efrit-do--input-string-keys' that is present."
+  (cond ((stringp tool-input) tool-input)
+        ((hash-table-p tool-input)
+         (seq-some (lambda (key) (gethash key tool-input)) efrit-do--input-string-keys))))
+
+;;; Input normalisation
+;;
+;; The two transports parse JSON differently (`:false'/`:null' from
+;; json-parse-string, `:json-false'/nil from json.el), the model
+;; sometimes sends a boolean as the word "false", and a field of the
+;; wrong type used to signal out of a handler, which the loop then
+;; reported as an error inside efrit.  Every built-in tool's input
+;; passes through here before the breaker, the prompt and the handler
+;; see it, checked against the parameters its `efrit-deftool' declares.
+
+(defun efrit-do--check-param (name type value)
+  "VALUE of parameter NAME against its declared TYPE.
+Returns (VALUE . nil) with VALUE as the handler takes it, or
+\(nil . PROBLEM) naming the field.  A boolean becomes t or nil; an
+integer sent as a whole float becomes an integer; an array's elements
+are checked against the item type; nested object members are not
+checked."
+  (pcase type
+    ('boolean (cons (efrit-json-bool value) nil))
+    ('string (if (stringp value) (cons value nil) (cons nil (format "%s must be a string" name))))
+    ('integer (cond ((integerp value) (cons value nil))
+                    ((and (floatp value) (= value (ftruncate value))) (cons (truncate value) nil))
+                    (t (cons nil (format "%s must be an integer" name)))))
+    ('number (if (numberp value) (cons value nil) (cons nil (format "%s must be a number" name))))
+    ('object (if (hash-table-p value) (cons value nil) (cons nil (format "%s must be an object" name))))
+    (`(enum . ,_) (if (stringp value) (cons value nil) (cons nil (format "%s must be a string" name))))
+    (`(object . ,_) (if (hash-table-p value) (cons value nil) (cons nil (format "%s must be an object" name))))
+    (`(array ,item)
+     (if (not (or (vectorp value) (proper-list-p value)))
+         (cons nil (format "%s must be an array" name))
+       (or (cl-some (lambda (element)
+                      (let ((checked (efrit-do--check-param (format "%s[]" name) item element)))
+                        (and (cdr checked) checked)))
+                    (append value nil))
+           (cons value nil))))
+    (_ (cons value nil))))
+
+(defun efrit-do--normalize-tool-input (tool-name tool-input)
+  "TOOL-INPUT checked against the parameters TOOL-NAME declares.
+Returns (INPUT . nil), INPUT a copy of the hash table in which a
+boolean parameter holds t or nil and a parameter the model sent as
+JSON null is absent; or (nil . TEXT) when a value has the wrong Lisp
+type for its declared type (a number for a string, a string for an
+array), TEXT the tool error naming the field.  The model's own table
+is left as it was: it is part of the conversation history.  An input
+that is not a hash table, or a tool with no `efrit-deftool' (one
+another package registered), is returned as it is."
+  (let ((spec (efrit-tool-spec-get tool-name)))
+    (if (not (and spec (hash-table-p tool-input)))
+        (cons tool-input nil)
+      (let ((copy (copy-hash-table tool-input))
+            (problem nil))
+        (dolist (param (efrit-tool-spec-params spec))
+          (pcase-let* ((`(,name ,type . ,_) param)
+                       (key (if (symbolp name) (symbol-name name) name))
+                       (value (gethash key copy 'absent)))
+            (cond
+             (problem)
+             ((eq value 'absent))
+             ((memq value '(nil :null)) (remhash key copy))
+             (t (let ((checked (efrit-do--check-param key type value)))
+                  (if (cdr checked)
+                      (setq problem (cdr checked))
+                    (puthash key (car checked) copy)))))))
+        (if problem
+            (cons nil (format "\n[Error: %s: %s]" tool-name problem))
+          (cons copy nil))))))
 
 (defun efrit-do--dispatch-tool (tool-name tool-input input-str)
   "Dispatch TOOL-NAME to its handler with appropriate arguments.
@@ -156,19 +222,30 @@ appended: the LAST bracket, so a bracket inside the message survives
            (end (if (string-suffix-p "]" body) (1- (length body)) (length body))))
       (string-trim (substring body start (max start end))))))
 
-(defun efrit-do--classify-result (tool-name text)
+(defvar efrit-do--denied-by-dispatch nil
+  "Non-nil once `efrit-do--execute-tool-string' refused the call itself.
+Bound per call by `efrit-do--execute-tool'.  The sandbox's and the
+permission layer's refusals are recorded here, so a denial's status
+does not rest on how the text begins: a tool another package
+registered may return text that starts like one.")
+
+(defun efrit-do--classify-result (tool-name text &optional denied)
   "Turn handler TEXT for TOOL-NAME into an `efrit-tool-result'.
 The one place the handler strings are interpreted.  Control signals
 are keyed on the tool, not on the text: only session_complete
 completes and only request_user_input waits, so a file whose content
-contains the marker cannot end the turn.  A denial is recognised by
-the prefixes the sandbox and the permission layer stamp."
+contains the marker cannot end the turn.  DENIED non-nil says the
+dispatcher refused the call (`efrit-do--denied-by-dispatch'); for a
+built-in tool a denial is also recognised by the prefixes the sandbox
+and the permission layer stamp, which a registered tool's raw text is
+never read as."
   (cond
-   ((string-prefix-p efrit-sandbox-denied-prefix text)
+   (denied
     (efrit-tool-result-create :status 'denied :text text))
-   ((string-prefix-p efrit-deferred-prefix text)
-    (efrit-tool-result-create :status 'denied :text text))
-   ((string-prefix-p efrit-permission-denied-result text)
+   ((and (efrit-tool-spec-get tool-name)
+         (or (string-prefix-p efrit-sandbox-denied-prefix text)
+             (string-prefix-p efrit-deferred-prefix text)
+             (string-prefix-p efrit-permission-denied-result text)))
     (efrit-tool-result-create :status 'denied :text text))
    ((and (equal tool-name "session_complete")
          (efrit-do--marked-p text efrit-do--session-complete-marker))
@@ -194,26 +271,22 @@ the prefixes the sandbox and the permission layer stamp."
 TOOL-ITEM should contain \\='name\\=' and \\='input\\=' keys.
 Returns an `efrit-tool-result' (see efrit-result-struct.el).
 Applies circuit breaker limits to prevent infinite loops."
-  (efrit-do--classify-result
-   (and tool-item (gethash "name" tool-item))
-   (efrit-do--execute-tool-string tool-item)))
+  (let ((efrit-do--denied-by-dispatch nil))
+    (let ((text (efrit-do--execute-tool-string tool-item)))
+      (efrit-do--classify-result
+       (and tool-item (gethash "name" tool-item))
+       text efrit-do--denied-by-dispatch))))
 
 (defun efrit-do--execute-tool-string (tool-item)
   "The handler string for TOOL-ITEM; see `efrit-do--execute-tool'."
   (if (null tool-item)
       "\n[Error: Tool input cannot be nil]"
     (let* ((tool-name (gethash "name" tool-item))
-           (tool-input (gethash "input" tool-item))
-           (input-str (cond
-                       ((stringp tool-input) tool-input)
-                       ((hash-table-p tool-input)
-                        (seq-some (lambda (key) (gethash key tool-input))
-                                  '("expr" "expression" "code" "command")))
-                       (t (format "%S" tool-input)))))
-      ;; Sanitize potentially over-escaped strings
-      (when input-str
-        (setq input-str (efrit-do--sanitize-elisp-string input-str)))
-
+           ;; booleans and nulls normalised, types checked, before the
+           ;; breaker, the prompt or the handler see the input
+           (checked (efrit-do--normalize-tool-input tool-name (gethash "input" tool-item)))
+           (tool-input (car checked))
+           (input-str (efrit-do--input-string tool-input)))
       (efrit-log 'debug "Tool use: %s with input: %S (extracted: %S)"
                  tool-name tool-input input-str)
 
@@ -222,8 +295,13 @@ Applies circuit breaker limits to prevent infinite loops."
         (message "Efrit: Executing tool '%s'..." tool-name))
 
       ;; CIRCUIT BREAKER: Check limits before executing
-      (let ((breaker-check (efrit-do--circuit-breaker-check-limits tool-name tool-input)))
+      (let ((breaker-check (and (not (cdr checked))
+                                (efrit-do--circuit-breaker-check-limits tool-name tool-input))))
         (cond
+         ;; a field of the wrong type: the model is told which, and no
+         ;; one is asked about a call that cannot run
+         ((cdr checked))
+
          ((not (car breaker-check))
           ;; Circuit breaker blocked execution
           (efrit-log 'error "Circuit breaker blocked tool: %s" tool-name)
@@ -239,82 +317,97 @@ Applies circuit breaker limits to prevent infinite loops."
                                       (efrit-do--dispatch-session-id))
               'deny)
           (efrit-log 'info "Permission denied for tool: %s" tool-name)
+          (setq efrit-do--denied-by-dispatch t)
           efrit-permission-denied-result)
 
          (t
-          ;; The user may have edited the input at the prompt
-          (unless (eq efrit-permission-last-input tool-input)
-            (setq tool-input efrit-permission-last-input
-                  input-str (cond
-                             ((stringp tool-input) tool-input)
-                             ((hash-table-p tool-input)
-                              (seq-some (lambda (key) (gethash key tool-input))
-                                        '("expr" "expression" "code" "command")))
-                             (t input-str)))
-            (when input-str
-              (setq input-str (efrit-do--sanitize-elisp-string input-str)))
-            (efrit-log 'info "Tool %s input edited by user before running" tool-name))
+          ;; The user may have edited the input at the prompt; the
+          ;; edited text is checked as the model's was
+          (let ((edit-problem nil))
+            (unless (eq efrit-permission-last-input tool-input)
+              (let ((rechecked (efrit-do--normalize-tool-input tool-name efrit-permission-last-input)))
+                (if (cdr rechecked)
+                    (setq edit-problem (cdr rechecked))
+                  (setq tool-input (car rechecked)
+                        input-str (efrit-do--input-string tool-input))))
+              (efrit-log 'info "Tool %s input edited by user before running" tool-name))
+            (or edit-problem
+                (efrit-do--run-checked-tool tool-name tool-input input-str (cdr breaker-check))))))))))
 
-          ;; Circuit breaker allows execution - record the call
-          (efrit-do--circuit-breaker-record-call tool-name tool-input)
-          ;; A write: remember the file's diagnostics before it, so the
-          ;; result can say what the edit broke (efrit-diagnostics-baseline)
-          (efrit-diagnostics-baseline-before-tool tool-name tool-input)
-          ;; and where the file starts from, for the session's one diff
-          (efrit-session-diff-before-tool tool-name tool-input)
+(defun efrit-do--run-checked-tool (tool-name tool-input input-str warning)
+  "Run TOOL-NAME on TOOL-INPUT (INPUT-STR for `:input-str' handlers); the handler string.
+The breaker allowed the call and the user consented: record the call,
+take the baselines, dispatch, then append the notices.  WARNING is the
+breaker's warning line, prepended when non-nil."
+  ;; Circuit breaker allows execution - record the call
+  (efrit-do--circuit-breaker-record-call tool-name tool-input)
+  ;; A write: remember the file's diagnostics before it, so the
+  ;; result can say what the edit broke (efrit-diagnostics-baseline)
+  (efrit-diagnostics-baseline-before-tool tool-name tool-input)
+  ;; and where the file starts from, for the session's one diff
+  (efrit-session-diff-before-tool tool-name tool-input)
 
-          ;; If there's a warning message, prepend it to the result
-          (let* ((warning (cdr breaker-check))
-                 (result (efrit-diagnostics-baseline-after-tool
-                          tool-name tool-input
-                          ;; the tool's own text is cut to the room
-                          ;; first, so the notices appended below it
-                          ;; (diagnostics, the loop warning, the
-                          ;; routine note) survive the cap
-                          (efrit-do--fit-tool-result
-                           (condition-case err
-                               (efrit-do--dispatch-tool tool-name tool-input input-str)
-                             ;; The scope sandbox refused and the user
-                             ;; declined to widen it: a distinguished
-                             ;; result the loop engine recognises to end
-                             ;; the turn (like a permission denial)
-                             (efrit-sandbox-denied
-                              (efrit-log 'info "Sandbox denied %s" tool-name)
-                              ;; a request kept for the user (efrit-deferred)
-                              ;; has its own prefix: the row says it waits,
-                              ;; not that the user declined
-                              (concat (if (efrit-sandbox-request-deferred (cadr err))
-                                          efrit-deferred-prefix
-                                        efrit-sandbox-denied-prefix)
-                                      (efrit-sandbox-denied-tool-result (cadr err))))))))
-                 ;; Check result for error loops and inject warnings if needed
-                 (loop-check (efrit-do--error-loop-check-result result))
-                 ;; the same short call sequence for the third time: say
-                 ;; so once, define_tool can make it one call
-                 (repeat-note (and (stringp (cdr loop-check))
-                                   (efrit-tool-defs-watch tool-name tool-input)))
-                 ;; the result of the call that ends the turn is read by
-                 ;; nobody: a notice around it only breaks the message
-                 ;; parse (a repetition note after the completion
-                 ;; message hid its Sources line, 2026-12-11 live)
-                 (ending (equal tool-name "session_complete"))
-                 (final-result (if (and repeat-note (not ending))
-                                   (concat (cdr loop-check) repeat-note)
-                                 (cdr loop-check)))
-                 (return-value (if (and warning (not ending))
-                                   (concat "\n" warning "\n" final-result)
-                                 final-result)))
-            ;; Log tool call to active session's work_log (if session
-            ;; exists). Prefer the extracted input string over the raw
-            ;; hash table, which prints as unreadable #s(hash-table ...)
-            (when-let* ((session (efrit-session-active)))
-              (efrit-session-add-work session
-                                      return-value
-                                      (format "(%s %S)" tool-name
-                                              (or input-str tool-input))
-                                      nil  ; no todo-snapshot
-                                      tool-name))
-            return-value)))))))
+  ;; If there's a warning message, prepend it to the result
+  (let* ((result (efrit-diagnostics-baseline-after-tool
+                  tool-name tool-input
+                  ;; the tool's own text is cut to the room
+                  ;; first, so the notices appended below it
+                  ;; (diagnostics, the loop warning, the
+                  ;; routine note) survive the cap
+                  (efrit-do--fit-tool-result
+                   (condition-case err
+                       (efrit-do--dispatch-tool tool-name tool-input input-str)
+                     ;; The scope sandbox refused and the user
+                     ;; declined to widen it: a distinguished
+                     ;; result the loop engine recognises to end
+                     ;; the turn (like a permission denial)
+                     (efrit-sandbox-denied
+                      (efrit-log 'info "Sandbox denied %s" tool-name)
+                      (setq efrit-do--denied-by-dispatch t)
+                      ;; a request kept for the user (efrit-deferred)
+                      ;; has its own prefix: the row says it waits,
+                      ;; not that the user declined
+                      (concat (if (efrit-sandbox-request-deferred (cadr err))
+                                  efrit-deferred-prefix
+                                efrit-sandbox-denied-prefix)
+                              (efrit-sandbox-denied-tool-result (cadr err))))))))
+         ;; The error-loop counter reads the status the classifier
+         ;; gives the result, not the text: a file the model read whose
+         ;; content starts like an error is content, and five such
+         ;; reads must not trip the breaker for the turn.  A result
+         ;; that is not an error ends a run of the same error.
+         (status (efrit-tool-result-status
+                  (efrit-do--classify-result tool-name result efrit-do--denied-by-dispatch)))
+         (loop-check (if (memq status '(error denied))
+                         (efrit-do--error-loop-check-result result)
+                       (setq efrit-do--same-error-count 0)
+                       (cons nil result)))
+         ;; the same short call sequence for the third time: say
+         ;; so once, define_tool can make it one call
+         (repeat-note (and (stringp (cdr loop-check))
+                           (efrit-tool-defs-watch tool-name tool-input)))
+         ;; the result of the call that ends the turn is read by
+         ;; nobody: a notice around it only breaks the message
+         ;; parse (a repetition note after the completion
+         ;; message hid its Sources line)
+         (ending (equal tool-name "session_complete"))
+         (final-result (if (and repeat-note (not ending))
+                           (concat (cdr loop-check) repeat-note)
+                         (cdr loop-check)))
+         (return-value (if (and warning (not ending))
+                           (concat "\n" warning "\n" final-result)
+                         final-result)))
+    ;; Log tool call to active session's work_log (if session
+    ;; exists). Prefer the extracted input string over the raw
+    ;; hash table, which prints as unreadable #s(hash-table ...)
+    (when-let* ((session (efrit-session-active)))
+      (efrit-session-add-work session
+                              return-value
+                              (format "(%s %S)" tool-name
+                                      (or input-str tool-input))
+                              nil  ; no todo-snapshot
+                              tool-name))
+    return-value))
 
 (defun efrit-do--dispatch-session-id ()
   "Best-effort ID of the session whose tool is being dispatched, or nil.

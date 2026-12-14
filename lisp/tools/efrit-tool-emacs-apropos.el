@@ -18,9 +18,12 @@
 ;; feature the symbol comes from.  Package-provided symbols (magit,
 ;; consult, ...) show up when they are loaded or autoloaded.
 ;;
-;; It also reports the live value of matching variables when they are
-;; small (recentf-list, dired-listing-switches, vc-handled-backends),
-;; because the value is usually what the model needs next.
+;; With include_values it also reports the live value of matching
+;; variables when they are small (recentf-list, dired-listing-switches,
+;; vc-handled-backends), because the value is usually what the model
+;; needs next.  Off by default, and a secret-bearing name (api-key,
+;; token, password, ...) is redacted either way: the value goes into
+;; the API request and the transcript.
 ;;
 ;; No buffers are shown and nothing is evaluated: this is `apropos'
 ;; internals plus `symbol-value', so it is a read-only tool that needs
@@ -32,6 +35,7 @@
 (require 'apropos)
 (require 'help-fns)
 (require 'efrit-tool-utils)
+(require 'efrit-tool-introspect)   ; efrit-tool-introspect-secret-variable-p
 
 (defcustom efrit-tool-emacs-apropos-max-results 25
   "Most symbols returned per call."
@@ -71,9 +75,15 @@ as a regexp."
   (string-match-p "--" (symbol-name symbol)))
 
 (defun efrit-tool-emacs-apropos--matches (query kind include-internal)
-  "Symbols matching QUERY of KIND, scored, best first."
-  (apropos-parse-pattern (efrit-tool-emacs-apropos--pattern query))
-  (let ((scored nil))
+  "Symbols matching QUERY of KIND, scored, best first.
+`apropos-parse-pattern' writes apropos.el's globals; they are bound
+here so a tool call leaves the user's last `M-x apropos' (and its
+*Apropos* buffer's revert) as it was."
+  (let ((apropos-pattern nil) (apropos-pattern-quoted nil) (apropos-regexp nil)
+        (apropos-words nil) (apropos-all-words nil) (apropos-all-words-regexp nil)
+        (apropos-accumulator nil)
+        (scored nil))
+    (apropos-parse-pattern (efrit-tool-emacs-apropos--pattern query))
     (mapatoms
      (lambda (sym)
        (when (and (string-match-p apropos-regexp (symbol-name sym))
@@ -132,13 +142,17 @@ as a regexp."
           (file-name-sans-extension (file-name-nondirectory file)))))))
 
 (defun efrit-tool-emacs-apropos--value (symbol)
-  "SYMBOL's current value as a short string, or nil if unbound or huge."
+  "SYMBOL's current value as a short string, or nil if unbound or huge.
+A secret-bearing name (`efrit-tool-introspect-secret-variable-p') gets
+the redaction note, never the value."
   (when (boundp symbol)
-    (let ((s (condition-case nil (prin1-to-string (symbol-value symbol)) (error nil))))
-      (when s
-        (if (> (length s) efrit-tool-emacs-apropos-max-value-length)
-            (concat (substring s 0 efrit-tool-emacs-apropos-max-value-length) "…")
-          s)))))
+    (if (efrit-tool-introspect-secret-variable-p symbol)
+        efrit-tool-introspect-redacted
+      (let ((s (condition-case nil (prin1-to-string (symbol-value symbol)) (error nil))))
+        (when s
+          (if (> (length s) efrit-tool-emacs-apropos-max-value-length)
+              (concat (substring s 0 efrit-tool-emacs-apropos-max-value-length) "…")
+            s))))))
 
 (defun efrit-tool-emacs-apropos--describe (symbol kind include-values)
   "The alist for one SYMBOL found under the requested KIND.
@@ -173,16 +187,17 @@ entry describes the facet that was asked for."
 ARGS is an alist with:
   query            - words describing the job, or a regexp (required)
   kind             - command | function | variable | all (default command)
-  include_values   - report current values of matching variables (default t)
+  include_values   - report current values of matching variables
+                     (default nil: a query like \"api key\" would print
+                     the key; secret-bearing names are redacted even
+                     when asked for)
   include_internal - include symbols with -- in the name (default nil)
   max              - cap on results (default `efrit-tool-emacs-apropos-max-results')"
   (efrit-tool-execute emacs_apropos args
     (let* ((query (alist-get 'query args))
            (kind (or (alist-get 'kind args) "command"))
-           (include-values (let ((v (alist-get 'include_values args 'unset)))
-                             (if (eq v 'unset) t (and v (not (eq v :json-false))))))
-           (include-internal (let ((v (alist-get 'include_internal args)))
-                               (and v (not (eq v :json-false)))))
+           (include-values (efrit-json-bool (alist-get 'include_values args)))
+           (include-internal (efrit-json-bool (alist-get 'include_internal args)))
            (max (or (alist-get 'max args) efrit-tool-emacs-apropos-max-results))
            (warnings nil))
       (unless (and (stringp query) (not (string-empty-p (string-trim query))))

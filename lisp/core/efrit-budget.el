@@ -527,7 +527,9 @@ Returns a compressed string summary (~500 chars max)."
                       ((string= tool "vcs_diff") #'efrit-budget-compress-vcs-diff)
                       ((string= tool "vcs_log") #'efrit-budget-compress-vcs-log)
                       (t nil))))
-    (if compressor
+    ;; The compressors read an alist with a `data' key; the dispatcher
+    ;; hands over the tool's result string, which takes the slice below.
+    (if (and compressor (consp result))
         (condition-case err
             (let ((summary (funcall compressor result)))
               ;; Ensure we stay within max chars

@@ -592,18 +592,24 @@ Returns nil when the article cannot be fetched."
                    (concat "\n\n" related)))))
           (when handles (mm-destroy-parts handles)))))))
 
-(defun efrit-gnus--header-line (group number)
-  "One line describing article NUMBER of GROUP for listings, from its head."
+(defun efrit-gnus--header-fields (group number)
+  "The (DATE FROM SUBJECT) of article NUMBER of GROUP from its head, or nil.
+The structured form, so a Subject with \" | \" in it never has to be
+split out of the listing line again."
   (let ((head (with-temp-buffer
                 (when (ignore-errors (gnus-request-head number group))
                   (with-current-buffer nntp-server-buffer
                     (goto-char (point-min))
                     (nnheader-parse-head t))))))
-    (if head
-        (format "- %s | %s | %s | %s"
-                (efrit-gnus--ref group number)
-                (mail-header-date head) (mail-header-from head) (mail-header-subject head))
-      (format "- %s | (header unavailable)" (efrit-gnus--ref group number)))))
+    (and head
+         (list (mail-header-date head) (mail-header-from head) (mail-header-subject head)))))
+
+(defun efrit-gnus--header-line (group number)
+  "One line describing article NUMBER of GROUP for listings, from its head."
+  (pcase (efrit-gnus--header-fields group number)
+    (`(,date ,from ,subject)
+     (format "- %s | %s | %s | %s" (efrit-gnus--ref group number) date from subject))
+    (_ (format "- %s | (header unavailable)" (efrit-gnus--ref group number)))))
 
 (defun efrit-gnus--progress (done total)
   "Show rendering progress DONE of TOTAL in the echo area, throttled."
@@ -1026,10 +1032,9 @@ urgency.  Needs a backend in `efrit-decisions-backends'."
       (setq tabulated-list-entries
             (mapcar (lambda (row)
                       (pcase-let* ((`(,ref ,answers ,err) row)
-                                   (line (efrit-gnus--header-line (car ref) (cdr ref)))
-                                   (parts (split-string line " | "))
-                                   (subject (or (nth 3 parts) ""))
-                                   (from (or (nth 2 parts) "")))
+                                   (`(,_date ,from ,subject)
+                                    (or (efrit-gnus--header-fields (car ref) (cdr ref))
+                                        (list "" "" "(header unavailable)"))))
                         (list ref (vconcat
                                    (list subject from)
                                    (if err
@@ -1125,28 +1130,30 @@ decoded here."
                      docs "\n")
           "\n"))
 
-(defun gnus-article-show-related-documents ()
+(defun gnus-article-show-related-documents (&optional by-hand)
   "Append a footnote listing documents related to this article.
 A Gnus washing function (`gnus-treat-related-documents'); also
 \\<gnus-summary-mode-map>\\[gnus-article-show-related-documents] in the
 summary.  Related means: found in an efrit document source by the
 subject's words within a few days of the Date.  Idempotent: an article
 with the footnote is left alone.  Nothing is shown when nothing is
-found; a failing source is a one-line note."
-  (interactive nil gnus-article-mode gnus-summary-mode)
+found; a failing source is a one-line note.  BY-HAND is non-nil when
+called as a command: only then does the echo area say what happened.
+Gnus runs a treatment once per MIME part, each under a narrowing, so
+the check for an existing footnote and the insertion point look at
+the whole article: one footnote, one round of searches."
+  (interactive (list t) gnus-article-mode gnus-summary-mode)
   (efrit-documents-ensure-tools)
   (gnus-with-article-buffer
     (save-restriction
-      (unless (bound-and-true-p gnus-treat-condition)
-        (article-goto-body)
-        (narrow-to-region (point) (point-max)))
+      (widen)
       (unless (text-property-any (point-min) (point-max) 'efrit-gnus-related t)
         (let* ((title (efrit-gnus--article-header "Subject"))
                (docs (and (efrit-documents-sources)
                           (progn (setq efrit-documents-related-problems nil)
                                  (efrit-gnus--with-original-article
                                   #'efrit-gnus--related-documents-in-buffer))))
-               (interactive-p (not (bound-and-true-p gnus-treat-condition))))
+               (interactive-p by-hand))
           (efrit-log 'debug "efrit-gnus: related footnote for %S (%s): %d document(s)%s"
                      title (if interactive-p "by hand" "treatment") (length docs)
                      (if efrit-documents-related-problems
@@ -1299,21 +1306,28 @@ passed raw.  At most `efrit-gnus-search-limit' results are used."
     (efrit-gnus--submit refs prompt (format "search %S on %s" query server) nil query)))
 
 (defun efrit-gnus--search (server query limit)
-  "Run QUERY on SERVER through `gnus-search'; return up to LIMIT (GROUP . NUMBER)."
+  "Run QUERY on SERVER through `gnus-search'; return up to LIMIT (GROUP . NUMBER).
+QUERY goes to the engine raw, so a control character is refused: a CR
+or LF in an IMAP SEARCH becomes a second command (STORE, EXPUNGE) on
+the user's mailbox, and the query may be the model's."
   (require 'gnus-search)
+  (unless (and (stringp query) (not (string-empty-p query)))
+    (user-error "efrit-gnus: the search query must be a non-empty string"))
+  (when (string-match-p "[[:cntrl:]]" query)
+    (user-error "efrit-gnus: the search query must not contain control characters"))
   (let* ((engine (or (gnus-search-server-to-engine server)
                      (user-error "efrit-gnus: no search engine for server %s" server)))
          (results (gnus-search-run-search engine server `((query . ,query) (raw . t)) nil))
          (refs nil))
-    (dotimes (i (length results))
-      (let ((r (aref results i)))
-        ;; A result vector is [GROUP NUMBER SCORE]; the group comes back
-        ;; as the backend's short name or a full one.
-        (let ((group (aref r 0)) (number (aref r 1)))
-          (push (cons (if (gnus-group-prefixed-p group) group
-                        (gnus-group-full-name group (gnus-server-to-method server)))
-                      number)
-                refs))))
+    ;; IMAP engines return a vector of results, indexed ones a list.
+    (seq-doseq (r results)
+      ;; A result vector is [GROUP NUMBER SCORE]; the group comes back
+      ;; as the backend's short name or a full one.
+      (let ((group (aref r 0)) (number (aref r 1)))
+        (push (cons (if (gnus-group-prefixed-p group) group
+                      (gnus-group-full-name group (gnus-server-to-method server)))
+                    number)
+              refs)))
     (seq-take (nreverse refs) limit)))
 
 ;;;; Tools for the model
@@ -1336,7 +1350,7 @@ passed raw.  At most `efrit-gnus-search-limit' results are used."
   (let* ((server (or (alist-get "server" input nil nil #'equal)
                      (car (car gnus-server-alist))))
          (query (alist-get "query" input nil nil #'equal))
-         (limit (min 100 (or (alist-get "limit" input nil nil #'equal) 20)))
+         (limit (efrit-documents-int-arg input "limit" 20 1 100))
          (refs (efrit-gnus--search server query limit)))
     (if (null refs)
         (format "No articles match %S on %s." query server)
@@ -1365,7 +1379,7 @@ passed raw.  At most `efrit-gnus-search-limit' results are used."
      (("type" . "object") ("properties" . ()))
      ,#'efrit-gnus--tool-groups)
     ("gnus_search"
-     "Search the user's mail or news through Gnus on a server (IMAP SEARCH, Gmail, notmuch... whatever the server's engine is; the query is passed raw). Returns a listing with article references (GROUP#NUMBER), dates, senders and subjects. Read-only. Follow up with gnus_articles for the text."
+     "Search the user's mail or news through Gnus on a server (IMAP SEARCH, Gmail, notmuch... whatever the server's engine is; the query is passed raw, one line, no control characters). Returns a listing with article references (GROUP#NUMBER), dates, senders and subjects. Read-only. Follow up with gnus_articles for the text."
      (("type" . "object")
       ("properties" . (("query" . (("type" . "string") ("description" . "Search query in the server's syntax")))
                        ("server" . (("type" . "string") ("description" . "Gnus server name; default the first configured")))

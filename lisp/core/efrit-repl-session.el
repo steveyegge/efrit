@@ -308,9 +308,9 @@ prepended (see `efrit-context-wrap-user-input')."
 What the sandbox reads for the paths and hosts the user named, when a
 turn is taken up again without a new message (efrit-deferred)."
   (cl-loop for m in (reverse (efrit-repl-session-api-messages session))
-           when (and (equal (efrit-repl-session--block-get m "role") "user")
+           when (and (equal (efrit-content-block-get m "role") "user")
                      (not (efrit-repl-session-tool-result-message-p m)))
-           return (let ((content (efrit-repl-session--block-get m "content")))
+           return (let ((content (efrit-content-block-get m "content")))
                     (if (stringp content) content (efrit-repl-session--content-text content)))))
 
 (defun efrit-repl-session-add-assistant-message (session content)
@@ -411,25 +411,25 @@ had effects; a `note' names the tools so the user knows what to check
                  (blocks (efrit-repl-session--content-blocks m))
                  (use-blocks (and (equal role "assistant")
                                   (cl-remove-if-not
-                                   (lambda (b) (equal (efrit-repl-session--block-get b "type") "tool_use"))
+                                   (lambda (b) (equal (efrit-content-block-get b "type") "tool_use"))
                                    blocks)))
-                 (uses (mapcar (lambda (b) (efrit-repl-session--block-get b "id")) use-blocks))
-                 (names (mapcar (lambda (b) (cons (efrit-repl-session--block-get b "id")
-                                                  (efrit-repl-session--block-get b "name")))
+                 (uses (mapcar (lambda (b) (efrit-content-block-get b "id")) use-blocks))
+                 (names (mapcar (lambda (b) (cons (efrit-content-block-get b "id")
+                                                  (efrit-content-block-get b "name")))
                                 use-blocks))
                  (results (and (equal role "user")
                                (cl-loop for b in blocks
-                                        when (equal (efrit-repl-session--block-get b "type") "tool_result")
+                                        when (equal (efrit-content-block-get b "type") "tool_result")
                                         collect b))))
             (cond
              ;; a user message of tool results: must answer prev-uses, all of them, nothing else
              (results
               (let* ((keep (cl-remove-if-not
-                            (lambda (b) (member (efrit-repl-session--block-get b "tool_use_id") prev-uses))
+                            (lambda (b) (member (efrit-content-block-get b "tool_use_id") prev-uses))
                             results))
-                     (have (mapcar (lambda (b) (efrit-repl-session--block-get b "tool_use_id")) keep))
+                     (have (mapcar (lambda (b) (efrit-content-block-get b "tool_use_id")) keep))
                      (missing (cl-remove-if (lambda (id) (member id have)) prev-uses))
-                     (others (cl-remove-if (lambda (b) (equal (efrit-repl-session--block-get b "type") "tool_result"))
+                     (others (cl-remove-if (lambda (b) (equal (efrit-content-block-get b "type") "tool_result"))
                                            blocks)))
                 (let ((content (append keep (orphan missing) others)))
                   (when (or missing (< (length keep) (length results)))
@@ -482,12 +482,12 @@ has none, so ids stay unique in the history."
            (lambda (m)
              (if (not (efrit-repl-session-tool-result-message-p m))
                  m
-               (let* ((content (efrit-repl-session--block-get m "content"))
+               (let* ((content (efrit-content-block-get m "content"))
                       (blocks (mapcar
                                (lambda (b)
-                                 (if (and (equal (efrit-repl-session--block-get b "type") "tool_result")
-                                          (equal (efrit-repl-session--block-get b "tool_use_id") tool-use-id))
-                                     (let* ((old (efrit-repl-session--block-get b "content"))
+                                 (if (and (equal (efrit-content-block-get b "type") "tool_result")
+                                          (equal (efrit-content-block-get b "tool_use_id") tool-use-id))
+                                     (let* ((old (efrit-content-block-get b "content"))
                                             (new (efrit-repl-session--keep-result-id old text)))
                                        (setq found t)
                                        (if (hash-table-p b)
@@ -531,7 +531,24 @@ then dangling tool_use blocks are answered
           (max-messages (* 2 efrit-repl-max-history)))
       (if (<= (length all-messages) max-messages)
           all-messages
-        (seq-drop all-messages (- (length all-messages) max-messages))))))
+        (seq-drop all-messages
+                  (efrit-repl-session--turn-start all-messages
+                                                  (- (length all-messages) max-messages)))))))
+
+(defun efrit-repl-session--turn-start (messages at)
+  "Index of the turn boundary in MESSAGES at or before index AT.
+That is the latest user message up to AT that is not a tool-results
+message; 0 when there is none.  A cut at a plain message count lands
+anywhere in a turn, and the API wants the first message from the
+user and every tool_result right after its tool_use."
+  (let ((index 0) (start 0))
+    (dolist (m messages)
+      (when (and (<= index at)
+                 (equal (efrit-content-block-get m "role") "user")
+                 (not (efrit-repl-session-tool-result-message-p m)))
+        (setq start index))
+      (cl-incf index))
+    start))
 
 ;;; History marks: a caller can run turns and then drop them again
 
@@ -555,20 +572,14 @@ Returns the number of messages dropped."
                  (efrit-repl-session-id session) dropped mark))
     dropped))
 
-(defun efrit-repl-session--block-get (block key)
-  "KEY (a string) of BLOCK, a hash table or an alist with string or symbol keys."
-  (cond ((hash-table-p block) (gethash key block))
-        ((listp block) (or (cdr (assoc key block))
-                           (cdr (assq (intern key) block))))))
-
 (defun efrit-repl-session-tool-result-message-p (message)
   "Non-nil when MESSAGE is a user message carrying tool_result blocks.
 The API represents tool results as `user' messages; a human's input
 is a string or text blocks."
-  (and (equal (efrit-repl-session--block-get message "role") "user")
-       (let ((content (efrit-repl-session--block-get message "content")))
+  (and (equal (efrit-content-block-get message "role") "user")
+       (let ((content (efrit-content-block-get message "content")))
          (and (or (vectorp content) (and (listp content) content (not (stringp content))))
-              (cl-some (lambda (b) (equal (efrit-repl-session--block-get b "type") "tool_result"))
+              (cl-some (lambda (b) (equal (efrit-content-block-get b "type") "tool_result"))
                        (append content nil))))))
 
 (defun efrit-repl-session--content-text (content)
@@ -576,8 +587,8 @@ is a string or text blocks."
   (cond ((stringp content) content)
         ((or (vectorp content) (listp content))
          (mapconcat (lambda (block)
-                      (if (equal (efrit-repl-session--block-get block "type") "text")
-                          (or (efrit-repl-session--block-get block "text") "")
+                      (if (equal (efrit-content-block-get block "type") "text")
+                          (or (efrit-content-block-get block "text") "")
                         ""))
                     (append content nil) ""))
         (t "")))
@@ -591,10 +602,10 @@ message, which lost a batch analysis when the model followed it with
 tool calls and a one-line sign-off (2026-10-26)."
   (let ((texts nil))
     (dolist (msg (nthcdr (or mark 0) (efrit-repl-session-api-messages session)))
-      (when (equal (efrit-repl-session--block-get msg "role") "assistant")
+      (when (equal (efrit-content-block-get msg "role") "assistant")
         (let ((text (string-trim
                      (efrit-repl-session--content-text
-                      (efrit-repl-session--block-get msg "content")))))
+                      (efrit-content-block-get msg "content")))))
           (unless (string-empty-p text)
             (push text texts)))))
     (and texts (mapconcat #'identity (nreverse texts) "\n\n"))))
@@ -606,9 +617,9 @@ gets the answer of the turns it started and never an older one."
   (let ((messages (nthcdr (or mark 0) (efrit-repl-session-api-messages session)))
         (answer nil))
     (dolist (msg messages)
-      (when (equal (efrit-repl-session--block-get msg "role") "assistant")
+      (when (equal (efrit-content-block-get msg "role") "assistant")
         (let ((text (efrit-repl-session--content-text
-                     (efrit-repl-session--block-get msg "content"))))
+                     (efrit-content-block-get msg "content"))))
           (unless (string-empty-p text)
             (setq answer text)))))
     answer))
@@ -617,7 +628,7 @@ gets the answer of the turns it started and never an older one."
 
 (defun efrit-repl-session--message-chars (msg)
   "Characters of MSG's content, tool inputs and results included."
-  (let ((content (efrit-repl-session--block-get msg "content")))
+  (let ((content (efrit-content-block-get msg "content")))
     (cond ((stringp content) (length content))
           ((or (vectorp content) (listp content))
            (let ((n 0))
@@ -628,13 +639,13 @@ gets the answer of the turns it started and never an older one."
 
 (defun efrit-repl-session--block-chars (block)
   "Characters of one content BLOCK."
-  (pcase (efrit-repl-session--block-get block "type")
-    ("text" (length (or (efrit-repl-session--block-get block "text") "")))
+  (pcase (efrit-content-block-get block "type")
+    ("text" (length (or (efrit-content-block-get block "text") "")))
     ("tool_result"
-     (let ((c (efrit-repl-session--block-get block "content")))
+     (let ((c (efrit-content-block-get block "content")))
        (if (stringp c) (length c)
          (length (format "%S" c)))))
-    ("tool_use" (length (format "%S" (efrit-repl-session--block-get block "input"))))
+    ("tool_use" (length (format "%S" (efrit-content-block-get block "input"))))
     (_ (length (format "%S" block)))))
 
 (defun efrit-repl-session-context-budget ()
@@ -658,13 +669,13 @@ gets the answer of the turns it started and never an older one."
   "BLOCK with its body replaced by `efrit-repl-elided-marker' naming WHAT.
 Returns nil when BLOCK has nothing worth eliding, or is elided already."
   (let ((chars (efrit-repl-session--block-chars block))
-        (body (pcase (efrit-repl-session--block-get block "type")
-                ("tool_result" (efrit-repl-session--block-get block "content"))
-                ("text" (efrit-repl-session--block-get block "text")))))
+        (body (pcase (efrit-content-block-get block "type")
+                ("tool_result" (efrit-content-block-get block "content"))
+                ("text" (efrit-content-block-get block "text")))))
     (when (and (> chars (length efrit-repl-elided-marker))
                (not (efrit-repl-session--elided-p body)))
       (let ((marker (format efrit-repl-elided-marker what chars)))
-        (pcase (efrit-repl-session--block-get block "type")
+        (pcase (efrit-content-block-get block "type")
           ("tool_result"
            (if (hash-table-p block)
                (let ((copy (copy-hash-table block)))
@@ -689,7 +700,7 @@ Returns nil when BLOCK has nothing worth eliding, or is elided already."
 (defun efrit-repl-session--elide-message (msg kind)
   "MSG with the bodies of KIND (`tool-result' or `user-text') elided.
 Returns (NEW-MSG . CHARS-SAVED); NEW-MSG is MSG itself when nothing changed."
-  (let* ((content (efrit-repl-session--block-get msg "content"))
+  (let* ((content (efrit-content-block-get msg "content"))
          (saved 0)
          (new-content
           (cond
@@ -703,7 +714,7 @@ Returns (NEW-MSG . CHARS-SAVED); NEW-MSG is MSG itself when nothing changed."
             (let* ((changed nil)
                    (blocks (mapcar
                            (lambda (block)
-                             (let* ((type (efrit-repl-session--block-get block "type"))
+                             (let* ((type (efrit-content-block-get block "type"))
                                     (new (cond
                                           ((and (eq kind 'tool-result) (equal type "tool_result"))
                                            (efrit-repl-session--elide-block block "a tool result"))
@@ -747,7 +758,7 @@ number of messages changed, 0 when nothing was needed."
               (while cell
                 (let ((msg (car cell)))
                   (when (and (not (eq msg protected))
-                             (equal (efrit-repl-session--block-get msg "role") "user"))
+                             (equal (efrit-content-block-get msg "role") "user"))
                     (pcase-let ((`(,new . ,saved) (efrit-repl-session--elide-message msg kind)))
                       (when (> saved 0)
                         (setcar cell new)
@@ -826,12 +837,12 @@ message (nothing ran yet), a new user message is added.  This is how
                              `((type . "text")
                                (text . ,(concat efrit-repl-steering-frame text))))
                            texts)))
-      (if (and last (equal (efrit-repl-session--block-get last "role") "user")
-               (vectorp (efrit-repl-session--block-get last "content")))
+      (if (and last (equal (efrit-content-block-get last "role") "user")
+               (vectorp (efrit-content-block-get last "content")))
           (setf (efrit-repl-session-api-messages session)
                 (append (butlast messages)
                         (list `((role . "user")
-                                (content . ,(vconcat (efrit-repl-session--block-get last "content")
+                                (content . ,(vconcat (efrit-content-block-get last "content")
                                                      blocks))))))
         (setf (efrit-repl-session-api-messages session)
               (append messages
@@ -951,6 +962,17 @@ Transitions back to idle state."
      (t (format "%.1fh" (/ elapsed 3600))))))
 
 ;;; Cleanup
+
+(defun efrit-repl-session-forget (session-id)
+  "Drop SESSION-ID from the registry: its buffer is gone, or a handoff renamed it.
+A resume reads the saved file; the struct, with the whole API history,
+has nothing left to do in memory.  On `efrit-session-forget-functions'."
+  (when-let* ((session (gethash session-id efrit-repl-session--registry)))
+    (remhash session-id efrit-repl-session--registry)
+    (when (eq efrit-repl-session--active session)
+      (setq efrit-repl-session--active nil))))
+
+(add-hook 'efrit-session-forget-functions #'efrit-repl-session-forget)
 
 (defun efrit-repl-session-cleanup-old (&optional max-age-hours)
   "Clean up REPL sessions older than MAX-AGE-HOURS (default 24).

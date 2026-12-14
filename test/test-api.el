@@ -108,6 +108,65 @@ response is marked.  A refusal without a system prompt is returned as is."
         (let ((r (efrit-api-request-sync '(("model" . "m") ("messages" . [(("role" . "user") ("content" . "hi"))])))))
           (should (equal (gethash "stop_reason" r) "refusal")))))))
 
+(ert-deftest test-api-custom-headers-replace-defaults-of-the-same-name ()
+  "A custom header replaces the default of the same name, whatever the
+case; two authorization headers in one request left the gateway to pick."
+  (let ((efrit-api-auth-scheme 'bearer)
+        (efrit-api-excluded-headers nil)
+        (efrit-api-custom-headers '(("Authorization" . "Bearer gateway-token")
+                                    ("x-gateway" . "yes"))))
+    (let* ((headers (efrit-api-build-headers "sk-ant-test-key-0123456789"))
+           (auth (cl-remove-if-not (lambda (h) (string-equal-ignore-case (car h) "authorization")) headers)))
+      (should (= 1 (length auth)))
+      (should (equal (cdar auth) "Bearer gateway-token"))
+      (should (equal (cdr (assoc "x-gateway" headers)) "yes"))
+      (should (assoc "anthropic-version" headers)))))
+
+(ert-deftest test-api-transform-failure-logs-the-name-not-the-closure ()
+  "A transform that signals is logged by name, or as \"a lambda\": a
+closure prints with its captured environment, and the documented use
+of the hook holds a token."
+  (let ((logged nil)
+        (efrit-api-request-transforms
+         (let ((token "sk-captured-secret-0123456789"))
+           (list (lambda (_req) (error "boom %s" (length token)))
+                 #'test-api--failing-transform))))
+    (cl-letf (((symbol-function 'efrit-log)
+               (lambda (_level fmt &rest args) (push (apply #'format fmt args) logged))))
+      (let ((req (efrit-api-apply-transforms "https://x/v1/messages" '(("a" . "b")) '(("model" . "m")))))
+        (should (equal (plist-get req :url) "https://x/v1/messages"))))
+    (should (= 2 (length logged)))
+    (should-not (cl-some (lambda (l) (string-match-p "sk-captured" l)) logged))
+    (should (cl-some (lambda (l) (string-match-p "a lambda signalled: boom" l)) logged))
+    (should (cl-some (lambda (l) (string-match-p "test-api--failing-transform signalled" l)) logged))))
+
+(defun test-api--failing-transform (_req)
+  (error "named boom"))
+
+(ert-deftest test-api-refusal-retry-keeps-the-callers-timeout ()
+  "The retry after a refusal runs from the first request's callback,
+outside the caller's `let'; it must see the same `efrit-api-async-timeout'
+the caller bound (a 90 s review held the turn 300 s)."
+  (let ((seen nil) (efrit-api-inline-system-on-refusal t) (got nil))
+    (cl-letf (((symbol-function 'efrit-api--request-async-1)
+               (lambda (req callback &optional _error-callback)
+                 (push efrit-api-async-timeout seen)
+                 (let ((r (make-hash-table :test 'equal)))
+                   (if (alist-get "system" req nil nil #'equal)
+                       (progn (puthash "stop_reason" "refusal" r) (puthash "content" (vector) r))
+                     (puthash "stop_reason" "end_turn" r))
+                   ;; the callback runs later, as the transport's would
+                   (run-at-time 0 nil callback r)))))
+      (let ((efrit-api-async-timeout 90)
+            (efrit-api-request-purpose "reviewing 1 proposed tool call(s)"))
+        (efrit-api-request-async '(("model" . "m") ("system" . "Be brief.")
+                                   ("messages" . [(("role" . "user") ("content" . "hi"))]))
+                                 (lambda (r) (setq got r))))
+      (with-timeout (5 (ert-fail "no response"))
+        (while (not got) (sleep-for 0.05)))
+      (should (gethash "efrit-inlined-system" got))
+      (should (equal seen '(90 90))))))
+
 (ert-deftest test-api-sync-wait-keeps-emacs-alive ()
   "The synchronous wait runs the event loop: the callback set from a
 timer lands, the status line is redrawn with the purpose and elapsed

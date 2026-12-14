@@ -46,8 +46,9 @@
   "Let the user edit TEXT in a buffer described by DESCRIPTION; return the result.
 MODE, if non-nil, is a major-mode function to enable (e.g.
 `emacs-lisp-mode').  Blocks in a recursive edit: \\`C-c C-c' returns
-the buffer contents, \\`C-c C-k' signals `quit'.  The buffer and its
-window are cleaned up either way."
+the buffer contents, \\`C-c C-k' signals `quit', and so does an edit
+buffer killed under the user (\\`C-x k', then \\`C-M-c').  The buffer
+and its window are cleaned up either way."
   (let ((buf (generate-new-buffer (format "*efrit edit: %s*" description))))
     (unwind-protect
         (progn
@@ -64,10 +65,13 @@ window are cleaned up either way."
                            description))))
           (pop-to-buffer buf)
           (recursive-edit)
+          (unless (buffer-live-p buf)
+            (signal 'quit nil))
           (with-current-buffer buf (buffer-string)))
-      (when-let* ((w (get-buffer-window buf t)))
-        (ignore-errors (quit-window nil w)))
-      (kill-buffer buf))))
+      (when (buffer-live-p buf)
+        (when-let* ((w (get-buffer-window buf t)))
+          (ignore-errors (quit-window nil w)))
+        (kill-buffer buf)))))
 
 (define-derived-mode efrit-preview-mode special-mode "Efrit-Preview"
   "Read-only popup for previews and details.

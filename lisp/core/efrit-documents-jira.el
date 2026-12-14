@@ -33,6 +33,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'url-util)
 (require 'efrit-documents)
 
 (declare-function jira-api-call "jira-api")
@@ -225,28 +226,47 @@ Keys mentioned in an article make the issue a related document."
 
 ;;;; The protocol
 
+(defconst efrit-documents-jira--key-shape "[A-Z][A-Z0-9_]+-[0-9]+"
+  "What an issue key looks like in a URL and in a SOURCE:ID reference.")
+
+(defun efrit-documents-jira--issue-path (id)
+  "The API path of issue ID, or signal `efrit-documents-error' when ID is not a key.
+A `jira:ID' reference is the model's text: a `?', `#' or `..' in it
+would rewrite the request, so only a key shape goes into the path."
+  (unless (and (stringp id)
+               (let ((case-fold-search nil))
+                 (string-match-p (concat "\\`" efrit-documents-jira--key-shape "\\'") id)))
+    (signal 'efrit-documents-error (list (format "Jira: %S is not an issue key" id))))
+  (concat "issue/" (url-hexify-string id)))
+
 (cl-defmethod efrit-documents-source-match ((_source efrit-document-source-jira) url)
-  "The issue key URL names on the Jira host, or a bare key."
+  "The issue key URL names on the Jira host, or a bare key.
+A bare key is `efrit-documents-jira-key-regexp' as the user wrote it,
+matched over the whole of URL."
   (when (stringp url)
     (cond
      ((let ((case-fold-search nil))
-        (string-match (concat "\\`" (substring efrit-documents-jira-key-regexp 2) "\\'") url))
+        (and (string-match efrit-documents-jira-key-regexp url)
+             (= (match-beginning 0) 0)
+             (= (match-end 0) (length url))
+             (match-beginning 1)))
       (match-string 1 url))
      ((and (efrit-documents-jira--ready-p)
            (string-match-p (concat "\\`https?://" (regexp-quote (efrit-documents-jira--host))) url)
-           (string-match "\\(?:/browse/\\|selectedIssue=\\|/issues/\\)\\([A-Z][A-Z0-9_]+-[0-9]+\\)" url))
+           (string-match (concat "\\(?:/browse/\\|selectedIssue=\\|/issues/\\)\\(" efrit-documents-jira--key-shape "\\)") url))
       (match-string 1 url)))))
 
 (cl-defmethod efrit-documents-source-metadata ((_source efrit-document-source-jira) id)
   (efrit-documents-jira--doc
    (efrit-documents-jira--data
-    (jira-api-call "GET" (concat "issue/" id) :params '(("fields" . "summary,updated,status,issuetype"))
+    (jira-api-call "GET" (efrit-documents-jira--issue-path id)
+                   :params '(("fields" . "summary,updated,status,issuetype"))
                    :sync t :error #'ignore)
     (concat "issue " id))))
 
 (cl-defmethod efrit-documents-source-fetch ((_source efrit-document-source-jira) id _format)
   (let ((issue (efrit-documents-jira--data
-                (jira-api-call "GET" (concat "issue/" id)
+                (jira-api-call "GET" (efrit-documents-jira--issue-path id)
                                :params `(("fields" . ,(string-join efrit-documents-jira-issue-fields ",")))
                                :sync t :error #'ignore)
                 (concat "issue " id))))
@@ -314,7 +334,7 @@ skipped."
 (defun efrit-documents-jira--tool-search (input)
   "jira_search: issues matching a JQL query."
   (let* ((jql (alist-get "jql" input nil nil #'equal))
-         (limit (min 50 (or (alist-get "limit" input nil nil #'equal) 20)))
+         (limit (efrit-documents-int-arg input "limit" 20 1 50))
          (docs (efrit-documents-source-search (efrit-documents-source "jira")
                                               (list :jql jql :limit limit))))
     (if (null docs)

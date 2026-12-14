@@ -59,6 +59,13 @@ is told either way."
   (or (get-file-buffer path)
       (find-buffer-visiting path)))
 
+(defvar efrit-file--coding-systems (make-hash-table :test 'equal)
+  "File name -> the coding system its last disk read decoded with.
+`last-coding-system-used' as `insert-file-contents' left it.  A disk
+write of the same file encodes with it, so CRLF line ends, Latin-1
+bytes and a byte order mark survive an edit; until 0.35.19 every disk
+write re-encoded the file as the default utf-8-unix.")
+
 (defun efrit-file-read-string (path)
   "Contents of PATH as seen by the user: the visiting buffer if any, else disk."
   (if-let* ((buf (efrit-file-visiting-buffer path)))
@@ -68,7 +75,52 @@ is told either way."
           (buffer-substring-no-properties (point-min) (point-max))))
     (with-temp-buffer
       (insert-file-contents path)
+      (puthash (expand-file-name path) last-coding-system-used efrit-file--coding-systems)
       (buffer-string))))
+
+(defun efrit-file-coding-system (path)
+  "The coding system a disk write of PATH must use, or nil for the default.
+The one its last read through `efrit-file-read-string' decoded with;
+a file never read here is read now to find out.  nil when PATH does
+not exist."
+  (or (gethash (expand-file-name path) efrit-file--coding-systems)
+      (and (file-exists-p path)
+           (with-temp-buffer (insert-file-contents path) last-coding-system-used))))
+
+(defun efrit-file--write-disk (path content)
+  "Write CONTENT to PATH on disk in the file's own coding system.
+The bytes go to a temporary file in PATH's directory, which is then
+renamed over PATH (its symlinks followed), so an interrupted write
+leaves the old file whole instead of truncated; the old file's modes
+carry over.  A character the file's coding system cannot encode
+switches the text to utf-8 with the same line ends rather than
+writing a replacement character.  Returns (:coding-changed BOOL)."
+  (let* ((target (if (file-exists-p path) (file-truename path) (expand-file-name path)))
+         (coding (let ((read-with (efrit-file-coding-system path)))
+                   ;; an ASCII-only file decodes as `undecided': it has
+                   ;; no encoding of its own, so non-ASCII text added
+                   ;; to it goes out as utf-8 with the same line ends
+                   (if (and read-with (eq (coding-system-type read-with) 'undecided))
+                       (coding-system-change-text-conversion read-with 'utf-8)
+                     read-with)))
+         (unencodable (and coding
+                           (unencodable-char-position 0 (length content) coding nil content)))
+         (coding-system-for-write
+          (if unencodable (coding-system-change-text-conversion coding 'utf-8) coding))
+         ;; a new file gets what `write-region' would give it
+         (modes (or (file-modes target) (logand #o666 (default-file-modes))))
+         (directory (file-name-directory target)))
+    (if (not (file-writable-p directory))
+        ;; no temporary file possible beside it: write in place
+        (with-temp-file target (insert content))
+      (let ((temp (make-temp-file (expand-file-name ".efrit-write-" directory))))
+        (unwind-protect
+            (progn
+              (with-temp-file temp (insert content))
+              (set-file-modes temp modes)
+              (rename-file temp target t))
+          (when (file-exists-p temp) (delete-file temp)))))
+    (list :coding-changed (and unencodable t))))
 
 (defun efrit-file--count-occurrences (needle haystack)
   (let ((n 0) (start 0))
@@ -80,9 +132,11 @@ is told either way."
 (defun efrit-file--apply-in-buffer (buf old new replace-all)
   "Replace OLD with NEW in BUF (all occurrences when REPLACE-ALL).
 Returns the number of replacements.  One undo group; point and
-narrowing restored."
+narrowing restored.  Exact case: the count the caller verified came
+from `string-search', and `search-forward' must not fold case under
+it."
   (with-current-buffer buf
-    (let ((count 0) (inhibit-read-only nil))
+    (let ((count 0) (inhibit-read-only nil) (case-fold-search nil))
       (barf-if-buffer-read-only)
       (save-excursion
         (save-restriction
@@ -153,6 +207,11 @@ so the question never arises, and the editing-time check
           (set-visited-file-modtime)
           (basic-save-buffer))))))
 
+(defalias 'efrit-file-save-buffer #'efrit-file--save-buffer-quietly
+  "Save BUF the way the file tools do: its content wins, no question is asked.
+For a tool that hands the file to a program (format_file) and must
+have the buffer's text on disk first.")
+
 (defun efrit-file-replace (path old new &optional replace-all expected-content)
   "Replace OLD with NEW in PATH; return a plist describing what happened.
 
@@ -198,13 +257,14 @@ Returns (:count N :via buffer|disk :saved BOOL :buffer-modified BOOL
                 (with-temp-buffer
                   (insert current)
                   (goto-char (point-min))
-                  (let ((c 0))
+                  (let ((c 0) (case-fold-search nil))
                     (while (and (search-forward old nil t) (or replace-all (= c 0)))
                       (replace-match new t t) (cl-incf c)))
-                  (buffer-string))))
-          (with-temp-file path (insert new-content))
+                  (buffer-string)))
+               (written (efrit-file--write-disk path new-content)))
           (list :count (if replace-all occurrences 1) :via 'disk :saved t
-                :buffer-modified nil :content new-content :reconciled nil))))))
+                :buffer-modified nil :content new-content :reconciled nil
+                :coding-changed (plist-get written :coding-changed)))))))
 
 (defun efrit-file-write-string (path content)
   "Write CONTENT to PATH, through the visiting buffer if there is one.
@@ -228,8 +288,8 @@ Returns (:via buffer|disk :saved BOOL)."
     (let ((dir (file-name-directory path)))
       (when (and dir (not (file-directory-p dir)))
         (make-directory dir t)))
-    (with-temp-file path (insert content))
-    (list :via 'disk :saved t)))
+    (let ((written (efrit-file--write-disk path content)))
+      (list :via 'disk :saved t :coding-changed (plist-get written :coding-changed)))))
 
 (provide 'efrit-file-io)
 

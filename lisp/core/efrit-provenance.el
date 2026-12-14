@@ -32,6 +32,7 @@
 (require 'subr-x)
 (require 'efrit-log)
 (require 'efrit-events)
+(require 'efrit-chat-response)   ; efrit-content-block-get
 
 (defgroup efrit-provenance nil
   "Ids on tool results and the Sources line of an answer."
@@ -65,21 +66,17 @@ A model may set the word in bold, drop the colon, or make it a list item.")
 
 ;;;; Ids
 
-(defun efrit-provenance--block-get (block key)
-  (cond ((hash-table-p block) (gethash key block))
-        ((listp block) (or (cdr (assoc key block)) (cdr (assq (intern key) block))))))
-
 (defun efrit-provenance-highest-id (messages)
   "The highest result id stamped in MESSAGES (API shape, a list or vector), or 0.
 Read at the start of a turn, so ids continue across turns and after a
 resume instead of starting again at 1."
   (let ((top 0))
     (dolist (m (append messages nil))
-      (let ((content (efrit-provenance--block-get m "content")))
+      (let ((content (efrit-content-block-get m "content")))
         (when (or (vectorp content) (and (listp content) content (not (stringp content))))
           (dolist (b (append content nil))
-            (when (equal (efrit-provenance--block-get b "type") "tool_result")
-              (let ((c (efrit-provenance--block-get b "content")))
+            (when (equal (efrit-content-block-get b "type") "tool_result")
+              (let ((c (efrit-content-block-get b "content")))
                 (when (and (stringp c) (string-match "\\`#\\([0-9]+\\) " c))
                   (setq top (max top (string-to-number (match-string 1 c)))))))))))
     top))
@@ -99,7 +96,7 @@ resume instead of starting again at 1."
 (defun efrit-provenance--target (input)
   "What a call with INPUT acts on, as short text, or nil."
   (cl-some (lambda (k)
-             (let ((v (efrit-provenance--block-get input k)))
+             (let ((v (efrit-content-block-get input k)))
                (and v (truncate-string-to-width
                        (car (split-string (format "%s" v) "\n")) 60 nil nil "…"))))
            efrit-provenance--target-keys))

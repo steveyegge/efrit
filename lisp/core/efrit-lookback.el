@@ -109,10 +109,13 @@ continues."
         ((listp block) (or (cdr (assoc key block)) (cdr (assq (intern key) block))))))
 
 (defun efrit-lookback-task-text (messages)
-  "The user's first real request in MESSAGES (API shape), for the judge; nil when none.
+  "The user's last real request in MESSAGES (API shape), for the judge; nil when none.
+The turn being judged is the one the last request started: in a
+session's fifth turn the first request is history, not the task
+\(`efrit-review-user-intent' walks the same way).
 Tool results and efrit's own resume frames are not requests; the
 editor-context block the REPL prepends is cut."
-  (cl-loop for m across (vconcat messages)
+  (cl-loop for m across (reverse (vconcat messages))
            for role = (efrit-lookback--block-get m "role")
            for content = (efrit-lookback--block-get m "content")
            when (equal role "user")

@@ -191,19 +191,27 @@ request the user saw, not a string the sandbox cannot match."
    (t (format "%S" target))))
 
 (defun efrit-deferred-target-from-json (value)
-  "The sandbox target VALUE (from `efrit-deferred-target-json', or the session file) names."
+  "The sandbox target VALUE (from `efrit-deferred-target-json', or the session file) names.
+Nil for a shape this does not know: an older format or a hand edit
+must not come back as t, which the sandbox reads as \"any target\" and
+the one-time grant on the way back would cover everything of that
+capability.  The caller denies on nil."
   (cond
    ((or (eq value t) (stringp value)) value)
    ((hash-table-p value)
     (efrit-deferred-target-from-json
      (let (out) (maphash (lambda (k v) (push (cons (format "%s" k) v) out)) value) out)))
    ((and (listp value) value (consp (car value)))
-    (let ((kind (cdr (assoc "kind" value))))
+    (let ((kind (cdr (assoc "kind" value)))
+          (name (cdr (assoc "name" value))))
       (pcase kind
-        ("shell" (cons 'shell (append (cdr (assoc "names" value)) nil)))
-        ((or "command" "host" "buffer") (cons (intern kind) (cdr (assoc "name" value))))
-        (_ t))))
-   (t t)))
+        ("shell" (let ((names (cdr (assoc "names" value))))
+                   (and (or (vectorp names) (listp names))
+                        (cl-every #'stringp (append names nil))
+                        (cons 'shell (append names nil)))))
+        ((or "command" "host" "buffer") (and (stringp name) (cons (intern kind) name)))
+        (_ nil))))
+   (t nil)))
 
 (defun efrit-deferred-meta (deferred)
   "The pending-question meta plist for DEFERRED, JSON-safe for the session file."

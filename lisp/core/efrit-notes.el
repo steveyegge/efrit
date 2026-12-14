@@ -92,6 +92,16 @@ The prompt section would otherwise be one note long."
 (defvar efrit-notes--removed nil
   "Alist ROOT -> ids this Emacs forgot since the last save; a merge must not bring them back.")
 (defvar efrit-notes--daily nil "The daily consolidation timer, or nil.")
+(defvar efrit-notes--read-failures 0
+  "How many reads of the file in a row failed to parse.")
+(defvar efrit-notes--dirty nil
+  "Non-nil when a save was held back because the file did not parse; the next load tries again.")
+
+(defconst efrit-notes-read-failures-max 3
+  "Failed reads in a row after which the file is moved aside (`notes.json.broken').
+One failure is not enough: a file a sync tool is still writing parses
+again a moment later, and moving it aside would lose the other
+Emacs's notes.")
 
 ;;;; Storage
 
@@ -124,8 +134,11 @@ The prompt section would otherwise be one note long."
 
 (defun efrit-notes--read-file ()
   "The store in the file, or nil; the file's mtime is remembered.
-A file that does not parse is moved aside (`notes.json.broken'), so
-the next save does not overwrite the user's notes with an empty set."
+A file that does not parse is left in place, so the next read tries
+again (`efrit-notes--file-unreadable-p' is non-nil meanwhile and no
+merge or save touches it); after `efrit-notes-read-failures-max'
+failures in a row it is moved aside (`notes.json.broken'), so the
+next save does not overwrite the user's notes with an empty set."
   (let ((file (efrit-notes-file)))
     (when (file-readable-p file)
       (condition-case err
@@ -137,12 +150,30 @@ the next save does not overwrite the user's notes with an empty set."
             (maphash (lambda (root notes)
                        (push (cons root (mapcar #'efrit-notes--from-json notes)) out))
                      (gethash "projects" obj (make-hash-table)))
-            (setq efrit-notes--file-mtime (file-attribute-modification-time (file-attributes file)))
+            (setq efrit-notes--file-mtime (file-attribute-modification-time (file-attributes file))
+                  efrit-notes--read-failures 0)
             out)
         (error
-         (efrit-log 'warn "notes: %s unreadable (%s); moved to %s.broken" file (error-message-string err) file)
-         (ignore-errors (rename-file file (concat file ".broken") t))
+         (cl-incf efrit-notes--read-failures)
+         ;; no remembered mtime: the file counts as changed, so the
+         ;; next load reads it again.  Comparing against the last good
+         ;; mtime is not enough: a broken write in the same clock tick
+         ;; as our save has the same mtime and looked unchanged.
+         (setq efrit-notes--file-mtime nil)
+         (if (< efrit-notes--read-failures efrit-notes-read-failures-max)
+             (efrit-log 'warn "notes: %s unreadable (%s); read again next time (%d of %d)"
+                        file (error-message-string err) efrit-notes--read-failures efrit-notes-read-failures-max)
+           (efrit-log 'warn "notes: %s unreadable (%s) %d times in a row; moved to %s.broken"
+                      file (error-message-string err) efrit-notes--read-failures file)
+           (ignore-errors (rename-file file (concat file ".broken") t))
+           (setq efrit-notes--read-failures 0))
          nil)))))
+
+(defun efrit-notes--file-unreadable-p ()
+  "Non-nil when the last read of the file failed and the file is still there.
+Nothing is remembered about a file that failed to parse, so it counts
+as changed until it parses again, is written here, or is gone."
+  (and (> efrit-notes--read-failures 0) (efrit-notes--file-changed-p)))
 
 (defun efrit-notes--file-changed-p ()
   "Whether another process wrote the file since this Emacs read or wrote it."
@@ -175,35 +206,54 @@ first by id."
 
 (defun efrit-notes-load (&optional force)
   "Read the notes file once (again with FORCE, or when the file changed).  Never signals.
-A file another Emacs changed is merged with what this one holds."
+A file another Emacs changed is merged with what this one holds.  A
+file that does not parse changes nothing here until it parses again
+or is moved aside; a save held back by it is tried again then."
   (cond
    ((or force (not efrit-notes--loaded))
     (setq efrit-notes--loaded t
           efrit-notes--store (efrit-notes--read-file)))
    ((efrit-notes--file-changed-p)
-    (setq efrit-notes--store (efrit-notes--merge efrit-notes--store (efrit-notes--read-file)
-                                                 efrit-notes--removed))))
+    (let ((theirs (efrit-notes--read-file)))
+      (unless (efrit-notes--file-unreadable-p)
+        (setq efrit-notes--store (efrit-notes--merge efrit-notes--store theirs
+                                                     efrit-notes--removed))))))
+  (when (and efrit-notes--dirty (not (efrit-notes--file-unreadable-p)))
+    (efrit-notes-save))
   efrit-notes--store)
 
 (defun efrit-notes-save ()
-  "Write the store to the file, merged with what another Emacs wrote meanwhile."
+  "Write the store to the file, merged with what another Emacs wrote meanwhile.
+The write is one rename (`efrit-settings-write-json'), so the other
+Emacs never reads half a file.  A file that does not parse is not
+written over: the save waits (`efrit-notes--dirty') for the next load,
+when the file parses again or has been moved aside."
   (condition-case err
       (progn
         (when (efrit-notes--file-changed-p)
-          (setq efrit-notes--store (efrit-notes--merge efrit-notes--store (efrit-notes--read-file)
-                                                       efrit-notes--removed)))
-        (setq efrit-notes--removed nil)
-        (efrit-settings-write-json
-         (efrit-notes-file)
-         (list (cons 'version 1)
-               (cons 'projects
-                     (or (mapcar (lambda (cell)
-                                   (cons (intern (car cell))
-                                         (vconcat (mapcar #'efrit-notes--to-json (cdr cell)))))
-                                 efrit-notes--store)
-                         (make-hash-table)))))
-        (setq efrit-notes--file-mtime
-              (file-attribute-modification-time (file-attributes (efrit-notes-file)))))
+          (let ((theirs (efrit-notes--read-file)))
+            (unless (efrit-notes--file-unreadable-p)
+              (setq efrit-notes--store (efrit-notes--merge efrit-notes--store theirs
+                                                           efrit-notes--removed)))))
+        (if (efrit-notes--file-unreadable-p)
+            (progn
+              (setq efrit-notes--dirty t)
+              (efrit-log 'warn "notes: %s does not parse; not written over, the next load tries again"
+                         (efrit-notes-file)))
+          (setq efrit-notes--removed nil
+                efrit-notes--dirty nil)
+          (efrit-settings-write-json
+           (efrit-notes-file)
+           (list (cons 'version 1)
+                 (cons 'projects
+                       (or (mapcar (lambda (cell)
+                                     (cons (intern (car cell))
+                                           (vconcat (mapcar #'efrit-notes--to-json (cdr cell)))))
+                                   efrit-notes--store)
+                           (make-hash-table)))))
+          (setq efrit-notes--file-mtime
+                (file-attribute-modification-time (file-attributes (efrit-notes-file)))
+                efrit-notes--read-failures 0)))
     (error (efrit-log 'warn "notes: cannot write %s: %s" (efrit-notes-file) (error-message-string err)))))
 
 ;;;; Queries
@@ -362,7 +412,7 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
 
 (defun efrit-notes-handle-notes (input)
   "The notes tool: all (also replaced ones), kind, query."
-  (let* ((all (and (cdr (assoc "all" input)) (not (eq (cdr (assoc "all" input)) :json-false))))
+  (let* ((all (efrit-json-bool (cdr (assoc "all" input))))
          (kind (cdr (assoc "kind" input)))
          (query (cdr (assoc "query" input)))
          (notes (if all (efrit-notes-all) (efrit-notes-live)))

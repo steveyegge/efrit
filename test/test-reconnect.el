@@ -20,8 +20,17 @@
   (should (efrit-reconnect-transient-p "… failed.\nNo response within 300s (the connection stalled; the transfer was dropped)"))
   (should (efrit-reconnect-transient-p "curl: (28) Operation timed out"))
   (should (efrit-reconnect-transient-p "HTTP error: (error http 502)"))
+  ;; both transports reformat the API's error object before it gets
+  ;; here; the raw JSON shape survives only when the body did not parse
+  (should (efrit-reconnect-transient-p "API Error (overloaded_error): Overloaded"))
+  (should (efrit-reconnect-transient-p "API Error (api_error): Internal server error"))
   (should (efrit-reconnect-transient-p "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"))
+  (should-not (efrit-reconnect-transient-p "API Error (invalid_request_error): the server timed out reading the overloaded_error field"))
   (should (efrit-reconnect-transient-p "Could not resolve host"))
+  ;; the streaming transport's own wording of a stall and a reset
+  (should (efrit-reconnect-transient-p "curl exit 28 (no data for 300s)"))
+  (should (efrit-reconnect-transient-p "curl exit 56 (connection reset)"))
+  (should (efrit-reconnect-transient-p "stream ended before a complete answer arrived (no message_stop)"))
   ;; 2026-11-11: a gateway closed the stream mid-answer; the turn ended
   ;; as a hard failure and the user had to resend by hand
   (should (efrit-reconnect-transient-p "API Error (provider_connection_failed): provider closed the stream before sending a completion marker (upstream connection ended mid-stream)"))
@@ -30,6 +39,30 @@
   (should-not (efrit-reconnect-transient-p "interrupted"))
   (should (= 5 (efrit-reconnect-backoff 1)))
   (should (= 90 (efrit-reconnect-backoff 9))))
+
+(ert-deftest test-reconnect-classifies-the-error-not-the-request-line ()
+  "The failure text starts with `efrit-api-describe-failure's request
+line: purpose (with the message count), URL, model.  Only the error
+after it is classified: 400 messages are not an HTTP 400, and a 429 in
+the path does not make a permanent error transient."
+  (let ((efrit-default-model "m"))
+    (should (efrit-reconnect-transient-p
+             (efrit-api-describe-failure "connection stalled"
+                                         "https://gw.example.com/v1/messages" "m-1" "curl (streaming)"
+                                         "the model's next turn (session repl-20261212, 400 messages)")))
+    (should (efrit-reconnect-transient-p
+             (efrit-api-describe-failure "curl exit 28 (no data for 300s)"
+                                         "https://gw.example.com/v1/messages" "claude-401" "curl (streaming)"
+                                         "the model's next turn (session s, 403 messages)")))
+    (should-not (efrit-reconnect-transient-p
+                 (efrit-api-describe-failure "API Error (invalid_request_error): bad field"
+                                             "https://gw.example.com/429/messages" "m-529" "curl (streaming)"
+                                             "the model's next turn (session s, 529 messages)")))
+    ;; the url path's wording for a 529 with a JSON body
+    (should (efrit-reconnect-transient-p
+             (efrit-api-describe-failure "API Error (overloaded_error): Overloaded"
+                                         "https://api.example.com/v1/messages" "m" "url-retrieve"
+                                         "the model's next turn (session s, 401 messages)")))))
 
 (ert-deftest test-reconnect-dead-probes-spend-the-budget-and-ask ()
   "With the endpoint down from the start, each retry pause ends in a dead

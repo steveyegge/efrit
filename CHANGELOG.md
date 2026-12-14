@@ -28,6 +28,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.36.0] - 2026-12-13
+
+An adversarial review of every file under `lisp/` (eighteen reviewers,
+one per area, about 330 findings) and the fixes for the ones that were
+plainly wrong.  Twelve new test files (`test/test-adversarial-*.el`,
+about 280 tests) each fail on the code before the fix.  The findings,
+what was fixed and what stays open are in the private review notes.
+
+### Security
+
+- The eval sandbox refuses a `cl-letf` or any run-time redefinition of the primitives its own path and grant checks call (`file-truename`, `file-exists-p`, `expand-file-name` …); a timer the form schedules runs under the guards when it fires and may not prompt; `.efrit/tools.json`-style helpers (`efrit-tool-defs`, `efrit-approval`, `efrit-grant-history`, `efrit-unattended`, the prompt policy variables) are refused from `eval_sexp`; a denied name under `load-path` is not an exempt read.
+- A plain host in `efrit-sandbox-remote-hosts` matches that host and its subdomains only; naming a file in a request no longer makes its directory an expected target; the reviewer's vouch grants the file it judged, not the repository around it; the always-deny list ignores letter case; writing `.dir-locals.el` is denied whatever the grants say (`efrit-sandbox-always-deny-write`).
+- A review verdict that arrives after the turn was cancelled runs nothing; a batch run because the review call failed records no cover and says so; the review reads no remote file and no file the sandbox would refuse; a review escalation is answered by the exact option or one word and the allowance names the inputs the user saw; a vouch without a grant scope is good for one request.
+- A project's `.efrit/settings.json`, `.efrit/sandbox.json` and `.efrit/tools.json` are honoured only after efrit registered the project on this machine (a grant or setting saved there, or `M-x efrit-settings-trust-project`); a project tool definition runs as `exec` whatever class it declares; a project settings file cannot set a limit below 1.
+- A tool call whose streamed input did not parse is answered with an error, never run with empty arguments; a stream cut inside a tool call delivers the text and drops the half call.
+- The curl transports write the request URL into the private config file, delete the key-bearing temp files when curl cannot start, and log a failing request transform by name, never as a closure.
+- Tool inputs are checked against the tool's declared parameters before anything runs: booleans arrive as t or nil whatever the transport wrote, null fields are absent, a field of the wrong type is a tool error.
+- `buffer_create`, `create_buffer` and `probe_command` enter real major modes only (`efrit-major-mode-p`), never a minor mode or a command such as `eval-buffer`; a code fence's language can select a major mode derived from `prog-mode` or `text-mode` only, and a tree-sitter mode without its grammar is skipped instead of offering to install it.
+- `display_in_buffer` is a write and refuses buffers efrit did not create; `glob_files` and `file_info` resolve their paths through the sandbox; `search_content` passes the pattern after `-e` and the path after `--`; `vcs_diff` and the VCS wrappers refuse a revision that starts with `-`; `reproduce_command`, `load_project_file` and `run_ert` run under the eval sandbox; `symbol_info`, `live_state` and `emacs_apropos` redact secret-bearing variables; read tools visit files with safe local variables only.
+- `fetch_url` and `web_search` stop at a refused permission, parse the host from the URL, check every redirect hop, and send no cookies; `format_file`, the beads tools and external formatters run under the sandbox's shell check with an argument vector.
+- Remote images in model text are no longer fetched as the text renders (`efrit-markdown-images` defaults to `local`); image sources must be local regular files under the project or the data directory; the image cache moved out of the shared temporary directory.
+- Instruction files: a symlinked `CLAUDE.md` out of the project is ignored, `@imports` stay under the project and never name a protected file; the Gnus search tool refuses control characters; document ids are validated before they enter a request path; the media endpoint's file extension is allowlisted; a prompt template's placeholder default can no longer name a function.
+- efrit-sync: a device remembers the host behind each link and refuses a challenge naming another; the host checks a peer's key line, caps and does not intern pre-authentication frames, requires `session:approve` to answer a waiting session's question, denies every model when its list is empty, and refuses a queue request id that could name a file outside `responses/`; a queue request never borrows a live turn's session; shared buffers check delete lengths, id shapes and site words on the wire and run the replica's mode on an empty buffer (`org-mode` left the default allowlist).
+- Package review: the reviewer's `read_package_file` and the report's buttons accept only files of the package itself; the mode re-asserts its hook before every unpack.
+- Private files: transcripts, undo copies, progress logs, dropped files, screenshots, session logs and the queue directories are created owner-only; the undo store keeps no copy of sensitive files.
+
+### Fixed
+
+- Reconnect classifies API errors by type (`overloaded_error` is retried), reads only the transport error, and retries the streaming transport's own stall and reset failures; cancel without a session id cancels nothing; custom headers replace defaults of the same name; the refusal retry keeps the caller's timeout.
+- Saved sessions keep empty tool inputs as objects and arrays as arrays, hold UTC timestamps (a resumed session no longer dates from 1970), resume idle, and cut their history on a turn boundary.
+- Timers: the chain bound applies to `schedule` too; `in`/`every` are bounded; timers.json and notes.json are written atomically and a broken file is read again before it is moved aside.
+- Per-session, not process-global: target call counts, unattended raises, "continue once" raises, the question-turn mark, the diagnostics baseline, buffer staleness, the diff preview's state.
+- The question menu shows again (its item parser dropped nil keys), answers the session that asked, cancels on C-g, lists digits 1-9, and shows its detail text in the minibuffer fallback; queued and steered inputs reach the model with mentions expanded; a timer's text is never merged with queued input.
+- Disk edits keep the file's coding system and line ends and write through a temporary file; `edit_file` counts and replaces case-exactly; backups are copies; `undo_edit` restores through the visiting buffer and refuses when the file changed; `create_file … overwrite` registers the overwritten content.
+- `read_file` caps line-range reads, validates coding names and reads a large file once; `buffer_scan`, `treesit_info`, pagination, the outline cache and compressed-file mode lookups no longer error at their edges.
+- The agent buffer: streaming no longer drags the cursor out of the input; expand-all leaves closed folds alone; the SVG header survives quotes in the status; cancel ends a turn as interrupted; every edit goes through the render wrapper; `display_hint` finds its row; a one-line code fence no longer swallows the rest of a tool result.
+- The circuit breaker and the dispatcher read a tool result's status, never its text, for errors and denials; the legacy executor reads control signals from the result struct.
+- The test drive never touches the user's own agent buffer, grants, notes, timers, limits, clipboard or `*compilation*`; one C-g stops it; the live harness unsubscribes its watcher, records stray step values as FAIL and cleans up its scratch project (`1.x-cleanup`).
+- `M-x efrit-version` prints the real version; `efrit-reload` restores keymaps after a failed load and reloads the running copy; the doctor's probe has a deadline; `efrit-run-tests` loads ERT suites only.
+
+### Open
+
+Design items the review raised and this release does not close are
+listed in the private notes: per-file confirmation of `.efrit/*.json`
+after a pull, per-root tool registries, a non-blocking wait when two
+sessions prompt at once, the `bin/efrit eval` channel outside the
+sandbox, and the dead `efrit-ui*` stack.
+
 ## [0.35.19] - 2026-12-11
 
 Phase 1 on the mini, fifth run: 13 PASS, 1 FAIL, 1 SKIP.  The whole

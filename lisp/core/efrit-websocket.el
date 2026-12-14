@@ -66,7 +66,8 @@
   key                        ; the Sec-WebSocket-Key we sent
   inbox                      ; unibyte buffer of unread bytes
   on-open on-message on-close on-error
-  ;; a message under reassembly: (OPCODE . PARTS) with PARTS newest first
+  ;; a message under reassembly: (OPCODE BYTES . PARTS), BYTES the
+  ;; length so far, PARTS newest first
   fragment
   close-code close-reason
   ;; the handshake deadline timer
@@ -77,14 +78,27 @@
   (and (eq (efrit-websocket-state ws) 'open)
        (process-live-p (efrit-websocket-process ws))))
 
+(defun efrit-websocket--display-url (ws)
+  "WS's URL for a log line: without the query, which carries the ticket."
+  (car (split-string (efrit-websocket-url ws) "?")))
+
 ;;;; Opening
 
 (defun efrit-websocket--random-bytes (n)
-  "N bytes from the system's random source, unibyte."
+  "N bytes from the system's random source, unibyte; signals when they do not come.
+For the handshake key only: the masks come from `random'."
   (with-temp-buffer
     (set-buffer-multibyte nil)
-    (call-process "head" "/dev/urandom" t nil "-c" (number-to-string n))
+    (unless (and (zerop (call-process "head" "/dev/urandom" t nil "-c" (number-to-string n)))
+                 (= (buffer-size) n))
+      (signal 'efrit-websocket-error (list (format "cannot read %d random bytes" n))))
     (buffer-string)))
+
+(defun efrit-websocket--mask ()
+  "Four mask bytes for one frame.
+RFC 6455 wants a mask the server cannot predict, not a secret: `random'
+is enough, and a process per frame (one per pong) is not."
+  (unibyte-string (random 256) (random 256) (random 256) (random 256)))
 
 (defun efrit-websocket-accept-for (key)
   "The Sec-WebSocket-Accept value a server must return for client KEY."
@@ -142,7 +156,7 @@ Network Security Manager as `open-network-stream' arranges."
 
 (defun efrit-websocket--fail (ws why)
   "Report WHY through ON-ERROR and close WS without a close frame."
-  (efrit-log 'warn "websocket %s: %s" (efrit-websocket-url ws) why)
+  (efrit-log 'warn "websocket %s: %s" (efrit-websocket--display-url ws) why)
   (when-let* ((fn (efrit-websocket-on-error ws)))
     (condition-case err (funcall fn ws why)
       (error (efrit-log 'warn "websocket on-error failed: %s" (error-message-string err)))))
@@ -207,7 +221,7 @@ Network Security Manager as `open-network-stream' arranges."
          (t
           (when (timerp (efrit-websocket-timer ws)) (cancel-timer (efrit-websocket-timer ws)))
           (setf (efrit-websocket-state ws) 'open)
-          (efrit-log 'info "websocket open: %s" (efrit-websocket-url ws))
+          (efrit-log 'info "websocket open: %s" (efrit-websocket--display-url ws))
           (when-let* ((fn (efrit-websocket-on-open ws)))
             (condition-case err (funcall fn ws)
               (error (efrit-log 'warn "websocket on-open failed: %s" (error-message-string err)))))
@@ -257,22 +271,30 @@ Network Security Manager as `open-network-stream' arranges."
   (pcase opcode
     ((or 1 2 0)
      (cond
+      ;; nothing is delivered once the close started: a server that
+      ;; ignores our close must not go on feeding the caller
+      ((not (eq (efrit-websocket-state ws) 'open)) nil)
       ;; a fragment of a data message
       ((and (/= opcode 0) (not fin))
        (if (efrit-websocket-fragment ws)
            (efrit-websocket--protocol-error ws 1002 "new message inside a fragmented one")
-         (setf (efrit-websocket-fragment ws) (cons opcode (list payload)))))
+         (setf (efrit-websocket-fragment ws) (cons opcode (cons (length payload) (list payload))))))
       ((= opcode 0)
-       (if (not (efrit-websocket-fragment ws))
-           (efrit-websocket--protocol-error ws 1002 "continuation without a start")
-         (push payload (cdr (efrit-websocket-fragment ws)))
-         (when (> (apply #'+ (mapcar #'length (cdr (efrit-websocket-fragment ws))))
-                  efrit-websocket-max-message-bytes)
+       (let ((frag (efrit-websocket-fragment ws)))
+         (cond
+          ((not frag)
+           (efrit-websocket--protocol-error ws 1002 "continuation without a start"))
+          ;; a running count: summing the parts again per continuation
+          ;; made a hundred thousand one-byte frames quadratic
+          ((> (+ (cadr frag) (length payload)) efrit-websocket-max-message-bytes)
+           ;; the protocol error clears the fragment: nothing of it is delivered
            (efrit-websocket--protocol-error ws 1009 "message too large"))
-         (when (and fin (efrit-websocket-fragment ws))
-           (let ((frag (efrit-websocket-fragment ws)))
+          (t
+           (push payload (cddr frag))
+           (setcar (cdr frag) (+ (cadr frag) (length payload)))
+           (when fin
              (setf (efrit-websocket-fragment ws) nil)
-             (efrit-websocket--deliver ws (car frag) (apply #'concat (nreverse (cdr frag))))))))
+             (efrit-websocket--deliver ws (car frag) (apply #'concat (nreverse (cddr frag)))))))))
       (t (efrit-websocket--deliver ws opcode payload))))
     (8 (efrit-websocket--on-close-frame ws payload))
     (9 (if (or (not fin) (> (length payload) 125))
@@ -314,7 +336,8 @@ Whatever is left in the inbox is dropped: nothing after a bad frame
 is trusted, and the reader must not see the same bad bytes twice."
   (when (buffer-live-p (efrit-websocket-inbox ws))
     (with-current-buffer (efrit-websocket-inbox ws) (erase-buffer)))
-  (efrit-log 'warn "websocket %s: %s" (efrit-websocket-url ws) why)
+  (setf (efrit-websocket-fragment ws) nil)
+  (efrit-log 'warn "websocket %s: %s" (efrit-websocket--display-url ws) why)
   (when-let* ((fn (efrit-websocket-on-error ws)))
     (condition-case err (funcall fn ws why)
       (error (efrit-log 'warn "websocket on-error failed: %s" (error-message-string err)))))
@@ -326,7 +349,7 @@ is trusted, and the reader must not see the same bad bytes twice."
   "Send one masked frame of OPCODE with PAYLOAD (a unibyte string)."
   (let* ((proc (efrit-websocket-process ws))
          (len (length payload))
-         (mask (efrit-websocket--random-bytes 4))
+         (mask (efrit-websocket--mask))
          (masked (let ((out (make-string len 0)))
                    (dotimes (i len)
                      (aset out i (logxor (aref payload i) (aref mask (% i 4)))))

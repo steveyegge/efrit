@@ -160,8 +160,10 @@ logged and skipped, so one bad hook cannot take every request down."
                             :headers (or (plist-get new :headers) (plist-get req :headers))
                             :body (or (plist-get new :body) (plist-get req :body)))))
         (error
-         (efrit-log 'warn "efrit-api-request-transforms: %S signalled: %s"
-                    fn (error-message-string err)))))
+         ;; never the closure itself: a lambda prints with its
+         ;; captured environment, and the documented use holds a token
+         (efrit-log 'warn "efrit-api-request-transforms: %s signalled: %s"
+                    (if (symbolp fn) fn "a lambda") (error-message-string err)))))
     req))
 
 (defun efrit-api-build-headers (api-key)
@@ -177,8 +179,12 @@ Applies header customization from `efrit-api-custom-headers' and
             (cl-remove-if (lambda (header)
                             (member (car header) efrit-api-excluded-headers))
                           default-headers)))
-    ;; Add custom headers (custom headers override defaults)
-    (append efrit-api-custom-headers default-headers)))
+    ;; Custom headers replace defaults of the same name (header names
+    ;; are case-insensitive): two authorization headers in one request
+    ;; leave the gateway to pick, and the symptom is an opaque 401
+    (append efrit-api-custom-headers
+            (cl-remove-if (lambda (header) (assoc-string (car header) efrit-api-custom-headers t))
+                          default-headers))))
 
 ;;; JSON Encoding
 
@@ -361,20 +367,26 @@ Returns nil when there is no system prompt to move."
         (append (cl-remove-if (lambda (c) (member (car c) '("system" "messages"))) request-data)
                 `(("messages" . ,(vconcat (cons new-first (cdr messages))))))))))
 
+(defvar efrit-api-async-timeout)
+
 (defun efrit-api-request-async (request-data callback &optional error-callback)
   "Send REQUEST-DATA to Claude API asynchronously.
 Calls CALLBACK with (RESPONSE) on success.
 Calls ERROR-CALLBACK with (ERROR-MESSAGE) on failure, or signals error if nil.
 A refusal of a request carrying a system prompt is retried once with
 the prompt inlined, as `efrit-api-request-sync' does."
-  (let ((purpose efrit-api-request-purpose))
+  ;; the retry runs from the first request's callback, outside the
+  ;; caller's bindings: carry over what it bound around the request
+  (let ((purpose efrit-api-request-purpose)
+        (timeout efrit-api-async-timeout))
     (efrit-api--request-async-1
      request-data
      (lambda (response)
        (if (and efrit-api-inline-system-on-refusal
                 (efrit-api--refused-p response)
                 (alist-get "system" request-data nil nil #'equal))
-           (let ((efrit-api-request-purpose purpose))
+           (let ((efrit-api-request-purpose purpose)
+                 (efrit-api-async-timeout timeout))
              (efrit-log 'warn "api: refused with a system prompt; retrying with it inlined (%s)"
                         (or purpose "request"))
              (efrit-api--request-async-1

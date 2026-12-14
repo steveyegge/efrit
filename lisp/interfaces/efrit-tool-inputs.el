@@ -24,6 +24,7 @@
 ;;; Code:
 
 (require 'eieio)
+(require 'efrit-common)   ; efrit-major-mode-p
 (require 'efrit-tool-utils)
 
 ;;; Base class with common validation
@@ -89,9 +90,12 @@ Subclasses should override to export their fields."
    :content (or (and (hash-table-p tool-input)
                      (gethash "content" tool-input))
                 "")
+   ;; the name reaches `funcall': only a major mode of this Emacs
+   ;; passes, never a minor mode or a command (kill-emacs is fboundp)
    :mode (and (hash-table-p tool-input)
-              (let ((mode-str (gethash "mode" tool-input)))
-                (when mode-str (intern mode-str))))))
+              (let* ((mode-str (gethash "mode" tool-input))
+                     (symbol (and (stringp mode-str) (intern-soft mode-str))))
+                (and (efrit-major-mode-p symbol) symbol)))))
 
 (cl-defmethod efrit-buffer-create-input-get-name ((input efrit-buffer-create-input))
   "Return the buffer name from INPUT."

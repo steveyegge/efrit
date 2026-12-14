@@ -205,7 +205,7 @@ Returns a standard tool response with restore result."
   (efrit-tool-execute restore_checkpoint args
     (efrit-resolve-path nil 'write "restore_checkpoint")
     (let* ((checkpoint-id (alist-get 'checkpoint_id args))
-           (keep-checkpoint (alist-get 'keep_checkpoint args))
+           (keep-checkpoint (efrit-json-bool (alist-get 'keep_checkpoint args)))
            (root (efrit-checkpoint--root)))
       (unless checkpoint-id
         (signal 'user-error (list "checkpoint_id is required")))

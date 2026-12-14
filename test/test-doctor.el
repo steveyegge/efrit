@@ -67,10 +67,40 @@
 (defmacro test-doctor--with-probe (result &rest body)
   "Make the TCP probe succeed (RESULT non-nil) or fail."
   (declare (indent 1))
-  `(cl-letf (((symbol-function 'make-network-process)
-              (lambda (&rest _) (if ,result 'fake-proc (error "Connection refused"))))
-             ((symbol-function 'delete-process) #'ignore))
+  `(cl-letf (((symbol-function 'efrit-doctor--probe-connect)
+              (lambda (&rest _) (if ,result nil "Connection refused"))))
      ,@body))
+
+(ert-deftest test-doctor-probe-connect-does-not-block-past-the-deadline ()
+  "The endpoint probe is asynchronous: a connection that never answers is
+abandoned after `efrit-doctor--probe-seconds', a refused one is reported
+at once, and an open one is nil.  Loopback only."
+  (let* ((server (make-network-process :name "efrit-doctor-test-server" :server t
+                                       :host "127.0.0.1" :service t :noquery t
+                                       :family 'ipv4))
+         (port (process-contact server :service)))
+    (unwind-protect
+        (progn
+          ;; open: nil
+          (should-not (efrit-doctor--probe-connect "127.0.0.1" port nil))
+          ;; refused: a reason string, well inside the deadline
+          (delete-process server)
+          (let ((started (float-time))
+                (why (efrit-doctor--probe-connect "127.0.0.1" port nil)))
+            (should (stringp why))
+            (should (< (- (float-time) started) efrit-doctor--probe-seconds)))
+          ;; never answers: the deadline, not the OS connect timeout
+          (let ((efrit-doctor--probe-seconds 1)
+                (started (float-time)))
+            (cl-letf* ((real-status (symbol-function 'process-status))
+                       ((symbol-function 'process-status)
+                        (lambda (proc) (if (equal (process-name proc) "efrit-doctor-probe")
+                                           'connect
+                                         (funcall real-status proc)))))
+              (let ((why (efrit-doctor--probe-connect "127.0.0.1" port nil)))
+                (should (string-match-p "no answer within 1 seconds" why))
+                (should (< (- (float-time) started) 5))))))
+      (when (process-live-p server) (delete-process server)))))
 
 (ert-deftest test-doctor-endpoint-double-suffix ()
   (let ((efrit-api-base-url "https://gw.example.com/v1/messages")

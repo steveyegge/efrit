@@ -173,28 +173,15 @@ Returns the session ID."
         (efrit-log 'warn "REPL session %s already working, ignoring input" session-id)
         (user-error "Session is already processing a request"))
 
-      ;; Add user message to session, with the editor snapshot for the API
-      ;; The snapshot describes the user's buffer, but the project is
-      ;; the session's: an agent bound to a directory must not report
-      ;; the directory of whatever window was selected (tzz, 2026-10-15:
-      ;; "a new efrit agent with a bound directory should change the
-      ;; working directory to it")
-      (efrit-repl-session-add-user-message
-       session user-input
-       (condition-case err
-           (efrit-repl-loop--with-session
-            session (lambda () (efrit-context-wrap-user-input (or api-input user-input))))
-         (error
-          (efrit-log 'warn "REPL session %s: context snapshot failed: %s"
-                     session-id (error-message-string err))
-          api-input)))
-
       ;; Begin the turn.  The per-turn tool counters live in
       ;; efrit-tools and were never reset, so after ~100 tool calls in
       ;; an Emacs session every eval_sexp failed with "rate limit
       ;; exceeded" -- the "tool limit reached" the model then reported.
       ;; As this session's code: the counters and the sandbox's
-      ;; standing answer are per session
+      ;; standing answer are per session.  Before the user message is
+      ;; added: one of these signalling (a tool definition that does
+      ;; not parse) must not leave a user message in the history with
+      ;; no turn behind it
       (efrit-repl-loop--with-session
        session
        (lambda ()
@@ -214,6 +201,22 @@ Returns the session ID."
          ;; the user's and the model's own tools, re-read when their
          ;; JSON changed (efrit-tool-defs)
          (efrit-tool-defs-load)))
+
+      ;; Add user message to session, with the editor snapshot for the API
+      ;; The snapshot describes the user's buffer, but the project is
+      ;; the session's: an agent bound to a directory must not report
+      ;; the directory of whatever window was selected (tzz, 2026-10-15:
+      ;; "a new efrit agent with a bound directory should change the
+      ;; working directory to it")
+      (efrit-repl-session-add-user-message
+       session user-input
+       (condition-case err
+           (efrit-repl-loop--with-session
+            session (lambda () (efrit-context-wrap-user-input (or api-input user-input))))
+         (error
+          (efrit-log 'warn "REPL session %s: context snapshot failed: %s"
+                     session-id (error-message-string err))
+          api-input)))
       (efrit-repl-session-begin-turn session)
       (efrit-publish 'turn-start `((:session-id . ,session-id)
                                    (:input . ,user-input)))
@@ -245,6 +248,7 @@ Returns the session ID."
 ;; when the turn ends.
 
 (declare-function efrit-review-forget-session "efrit-review")
+(declare-function efrit-review-pending-p "efrit-review")
 
 (defun efrit-repl-loop--session-for-event (event)
   "The working REPL session EVENT's :session-id names, or nil."
@@ -253,9 +257,13 @@ Returns the session ID."
     (nth 0 state)))
 
 (defun efrit-repl-loop--on-steer (event)
-  "Subscriber: keep EVENT's :text for the running turn of its session."
-  (when-let* ((session (efrit-repl-loop--session-for-event event))
-              (text (alist-get :text event)))
+  "Subscriber: keep EVENT's text for the running turn of its session.
+The agent buffer publishes `:api-text' (mentions expanded) beside the
+shown `:text'; the model gets the former.  An event relayed from
+another Emacs (`:remote') is that host's steer, already applied there."
+  (when-let* ((session (and (not (alist-get :remote event))
+                            (efrit-repl-loop--session-for-event event)))
+              (text (or (alist-get :api-text event) (alist-get :text event))))
     (efrit-repl-session-steer session text)
     (efrit-log 'info "REPL session %s: steering text pending (%d chars)"
                (efrit-repl-session-id session) (length text))))
@@ -479,7 +487,8 @@ non-nil, is shown in the agent buffer."
 (defun efrit-repl-loop--end-turn (session stop-reason)
   "End the current turn for REPL SESSION with STOP-REASON.
 Unlike efrit-do-async--stop-loop, this transitions to idle, not complete."
-  (efrit-sandbox-end-turn)
+  ;; as the session's code: the question mark it drops is per session
+  (efrit-repl-loop--with-session session #'efrit-sandbox-end-turn)
   (let* ((session-id (efrit-repl-session-id session))
          (loop-state (gethash session-id efrit-repl-loop--active))
          (on-turn-complete (nth 1 loop-state))
@@ -576,11 +585,15 @@ where a cancel flag would otherwise wait forever.  How a turn gets
 there: a callback died between the model's response and the next
 request, for example a `C-g' inside the reviewer's synchronous
 preparation (2026-11-10, a remote-rooted review).  A held entry is
-never idle."
+never idle, nor is a turn whose review is still out: that request
+goes through `efrit-api-request-async', which the stream check does
+not see, and its verdict will call back."
   (when-let* ((entry (efrit-repl-loop-active-p session)))
     (and (not (eq (nth 3 entry) 'held))
          (not (efrit-api-stream-active-p (efrit-repl-session-id session)))
-         (not (eq efrit-repl-loop--tool-session session)))))
+         (not (eq efrit-repl-loop--tool-session session))
+         (not (and (fboundp 'efrit-review-pending-p)
+                   (efrit-review-pending-p (efrit-repl-session-id session)))))))
 
 (defun efrit-repl-loop-recover-stale (session)
   "End SESSION's turn when it says `working' but nothing is running it.

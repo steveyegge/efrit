@@ -79,20 +79,19 @@ explicit empty string to drop a default section."
 
 ;;;; A question turn is a read-only turn
 
-(declare-function efrit-sandbox--turn-set "efrit-sandbox")
 (defvar efrit-sandbox--question-turn nil
-  "Non-nil while the running turn was sent as a question: writes, shell
-and eval are denied without asking.  Set through `efrit-brief-question-turn'.")
+  "Non-nil when the turn about to start was sent as a question.
+Armed by `efrit-brief-question-turn' just before the send; the send
+runs `efrit-sandbox-begin-turn', which moves the mark into that
+session's turn state and clears this.  Read at tool time through
+`efrit-sandbox-question-turn-p', per session: writes, shell and eval
+are denied without asking for that turn only.")
 
 (defun efrit-brief-question-turn (&optional on)
   "Mark the next turn (ON non-nil) as a question: no writes, shell or eval.
-The sandbox reads `efrit-sandbox-question-turn-p'; the loop clears the
-mark when the turn ends."
+Call it right before the send; a send that did not happen must call
+it again with nil, or the next turn of any session is a question."
   (setq efrit-sandbox--question-turn (and on t)))
-
-(defun efrit-sandbox-question-turn-p (cap)
-  "Non-nil when CAP is refused because the running turn is a question."
-  (and efrit-sandbox--question-turn (memq cap '(write shell elisp))))
 
 ;;;; Prompt suffix providers
 

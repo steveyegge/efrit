@@ -118,25 +118,75 @@
     (setq efrit-testdrive--root nil)))
 
 (ert-deftest test-testdrive-collects-events-and-reads-them ()
+  "The drive records its own session's events and reads them back;
+another session's turn-complete (a gnus batch, a resumed session) is
+never recorded, whichever buffer the drive runs in."
   (test-td--fresh
+    (require 'efrit-repl-session)
     (efrit-subscribe t #'efrit-testdrive--on-event)
     (unwind-protect
-        (progn
-          (efrit-publish 'text-delta '((:session-id . "s") (:text . "PO")))
-          (efrit-publish 'text-delta '((:session-id . "s") (:text . "NG")))
-          (efrit-publish 'tool-result '((:session-id . "s") (:tool . "read_file") (:success . t)))
-          (efrit-publish 'tool-result '((:session-id . "s") (:tool . "shell_exec") (:success . t)))
-          (efrit-publish 'turn-complete '((:session-id . "s") (:stop-reason . "end_turn")))
-          (should (equal (efrit-testdrive--reply-text) "PONG"))
-          (should (equal (efrit-testdrive--tools-run) '("read_file" "shell_exec")))
-          (let ((ev (car (efrit-testdrive--events-of 'turn-complete))))
-            (should (equal (efrit-testdrive--stop-reason ev) "end_turn"))
-            (should (string-match-p "stop end_turn; tools (read_file shell_exec)"
-                                    (efrit-testdrive--turn-note ev))))
-          (efrit-testdrive--clear-events)
-          (should-not (efrit-testdrive--events-of 'turn-complete))
-          (should (equal (efrit-testdrive--reply-text) "")))
+        (with-temp-buffer
+          (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
+          (let ((buf (current-buffer))
+                (sid (efrit-repl-session-id efrit-agent--repl-session)))
+            (cl-letf (((symbol-function 'efrit-testdrive--agent-buffer) (lambda () buf)))
+              (efrit-publish 'text-delta `((:session-id . ,sid) (:text . "PO")))
+              (efrit-publish 'text-delta `((:session-id . ,sid) (:text . "NG")))
+              (efrit-publish 'tool-result `((:session-id . ,sid) (:tool . "read_file") (:success . t)))
+              (efrit-publish 'tool-result `((:session-id . ,sid) (:tool . "shell_exec") (:success . t)))
+              (efrit-publish 'turn-complete `((:session-id . ,sid) (:stop-reason . "end_turn")))
+              ;; another session ending must not satisfy the drive's waits
+              (efrit-publish 'turn-complete '((:session-id . "someone-else") (:stop-reason . "end_turn")))
+              (efrit-publish 'text-delta '((:session-id . "someone-else") (:text . "NOISE")))
+              (should (equal (efrit-testdrive--reply-text) "PONG"))
+              (should (equal (efrit-testdrive--tools-run) '("read_file" "shell_exec")))
+              (should (= 1 (length (efrit-testdrive--events-of 'turn-complete))))
+              (let ((ev (car (efrit-testdrive--events-of 'turn-complete))))
+                (should (equal (efrit-testdrive--stop-reason ev) "end_turn"))
+                (should (string-match-p "stop end_turn; tools (read_file shell_exec)"
+                                        (efrit-testdrive--turn-note ev))))
+              (efrit-testdrive--clear-events)
+              (should-not (efrit-testdrive--events-of 'turn-complete))
+              (should (equal (efrit-testdrive--reply-text) "")))))
       (efrit-unsubscribe t #'efrit-testdrive--on-event))))
+
+(ert-deftest test-testdrive-agent-buffer-is-never-the-users ()
+  "The drive's agent buffer is an instance of its own on the project,
+whatever `efrit-agent-instances-mode' says; `*efrit-agent*' is never
+returned, restarted or killed.  Cleanup kills the drive's buffer."
+  (require 'efrit-agent)
+  (require 'efrit-agent-instances)
+  (test-td--fresh
+    (setq efrit-testdrive--root (efrit-testdrive--make-project))
+    (let ((users (get-buffer-create efrit-agent-buffer-name))
+          (efrit-testdrive--buffer-name nil)
+          (efrit-agent-auto-show nil))
+      (unwind-protect
+          (progn
+            ;; nothing of the drive's yet: not the user's buffer
+            (should-not (efrit-testdrive--agent-buffer))
+            (dolist (mode '(nil t))
+              (let ((efrit-agent-instances-mode mode))
+                (let ((buf (save-window-excursion (efrit-testdrive--open-agent-buffer))))
+                  (should (eq buf (efrit-testdrive--agent-buffer)))
+                  (should-not (eq buf users))
+                  (should (string-match-p "testdrive" (buffer-name buf)))
+                  (with-current-buffer buf
+                    (should (equal default-directory efrit-testdrive--root))
+                    (should efrit-agent--repl-session))
+                  (should (efrit-testdrive--kill-agent-buffer))
+                  (should-not (buffer-live-p buf))
+                  (should-not efrit-testdrive--buffer-name))))
+            (should (buffer-live-p users))
+            ;; cleanup kills the drive's own buffer, not the user's
+            (save-window-excursion (efrit-testdrive--open-agent-buffer))
+            (let ((buf (efrit-testdrive--agent-buffer)))
+              (efrit-testdrive--cleanup)
+              (should-not (buffer-live-p buf))
+              (should (buffer-live-p users))))
+        (efrit-testdrive--kill-agent-buffer)
+        (kill-buffer users)
+        (setq efrit-testdrive--root nil)))))
 
 (ert-deftest test-testdrive-turn-drives-submit-and-waits ()
   "The turn driver sends through `efrit-submit' and returns the

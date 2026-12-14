@@ -10,7 +10,8 @@ them:
                probabilities put 0.8 on it and spread the rest
   score     -> the index of the first level label found in the input, else 1.5
 
-URL scenarios (last path element):
+URL scenarios (last path element; the URL is the `url = "..."` line of
+the curl config file, never argv):
   .../decisions  -> normal
   .../error400   -> exit 22 with a JSON error
   .../slow       -> sleep 0.3 s then normal (for ordering/parallel tests)
@@ -25,10 +26,16 @@ def arg_after(flag):
     a = sys.argv
     return a[a.index(flag) + 1] if flag in a else None
 
-url = sys.argv[-1]
-scenario = url.rstrip("/").rsplit("/", 1)[-1]
+def config_url(config_text):
+    for line in config_text.splitlines():
+        if line.startswith("url = "):
+            return json.loads(line[len("url = "):])
+    return None
+
 body = json.load(open(arg_after("--data-binary")[1:]))
 config = open(arg_after("--config")).read()
+url = config_url(config) or sys.argv[-1]
+scenario = url.rstrip("/").rsplit("/", 1)[-1]
 
 capture = os.environ.get("MOCK_DECISIONS_CAPTURE")
 if capture:

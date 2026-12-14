@@ -55,6 +55,7 @@
 (declare-function efrit-repl-session-buffer "efrit-repl-session")
 (declare-function efrit-repl-session-status "efrit-repl-session")
 (defvar efrit-agent--repl-session)
+(defvar efrit-agent--status)
 (defvar efrit-agent--input-start)
 (defvar efrit-agent--conversation-end)
 
@@ -265,14 +266,19 @@ does not clear it until you leave and look again."
 (declare-function efrit-agent-spinner-available-p "efrit-agent-spinner")
 
 (defun efrit-agent-attention-state (buffer)
-  "BUFFER's state: `waiting', `unread', `working', `failed' or `idle'."
+  "BUFFER's state: `waiting', `unread', `working', `failed' or `idle'.
+A REPL session's own status decides; a buffer without one (an
+`efrit-do' session) is read from `efrit-agent--status'."
   (with-current-buffer buffer
-    (cond
-     (efrit-agent--waiting 'waiting)
-     (efrit-agent--unread 'unread)
-     ((and efrit-agent--repl-session (eq (efrit-repl-session-status efrit-agent--repl-session) 'working)) 'working)
-     ((and efrit-agent--repl-session (eq (efrit-repl-session-status efrit-agent--repl-session) 'failed)) 'failed)
-     (t 'idle))))
+    (let ((status (if efrit-agent--repl-session
+                      (efrit-repl-session-status efrit-agent--repl-session)
+                    (bound-and-true-p efrit-agent--status))))
+      (cond
+       (efrit-agent--waiting 'waiting)
+       (efrit-agent--unread 'unread)
+       ((eq status 'working) 'working)
+       ((eq status 'failed) 'failed)
+       (t 'idle)))))
 
 (defun efrit-agent-attention-dot (buffer &optional text)
   "BUFFER's attention mark: a disc inside a pill, red when it needs you.

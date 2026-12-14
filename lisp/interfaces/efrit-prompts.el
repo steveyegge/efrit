@@ -173,6 +173,32 @@ Use `efrit-prompts-define' to add to it.")
   "The kinds of prompt: `single' is one task per batch of items;
 `summarizing' adds a closing part over all the per-batch answers.")
 
+(defconst efrit-prompts-placeholder-functions '(symbol-at-point word-at-point)
+  "The only functions a `{{{?name|Prompt|default}}}' default may name.
+A template reaches the filler from the prompt file or from the model's
+suggestion; any other function name in a default is refused by
+`efrit-prompts-put' and treated as text by the filler.")
+
+(defconst efrit-prompts-placeholder-regexp
+  "{{{\\([:?]\\)\\([a-z-]+\\)\\(?:|\\([^|}]*\\)\\)?\\(?:|\\([^}]*\\)\\)?}}}"
+  "One placeholder: KIND, NAME, and the optional PROMPT and DEFAULT groups.")
+
+(defun efrit-prompts-unsafe-placeholder-default (text)
+  "The first `{{{?name|Prompt|default}}}' DEFAULT in TEXT that names a function.
+Nil when every default is literal text, a value key, or one of
+`efrit-prompts-placeholder-functions'."
+  (let ((start 0) (found nil))
+    (while (and (not found) (stringp text)
+                (string-match efrit-prompts-placeholder-regexp text start))
+      (let ((default (match-string 4 text)))
+        (setq start (match-end 0))
+        (when (and (equal (match-string 1 text) "?")
+                   default (not (string-empty-p default))
+                   (fboundp (intern default))
+                   (not (memq (intern default) efrit-prompts-placeholder-functions)))
+          (setq found default))))
+    found))
+
 (defcustom efrit-prompts-uses
   '((mail . "Gnus articles, in batches")
     (code . "the region, the defun or the buffer at hand")
@@ -256,18 +282,33 @@ Files written before prompts had kinds carry none; the summary decides."
           :description (gethash "description" obj "")
           :uses (efrit-prompts--uses-of (gethash "uses" obj nil)))))
 
+(defun efrit-prompts--named-p (prompt)
+  "Non-nil when PROMPT (a plist) has a non-empty string name."
+  (let ((name (plist-get prompt :name)))
+    (and (stringp name) (not (string-empty-p (string-trim name))))))
+
 (defun efrit-prompts--load ()
-  "Read `efrit-prompts-file' once.  A missing or broken file is empty."
+  "Read `efrit-prompts-file' once.  A missing or broken file is empty.
+An entry without a name is dropped with one warning: the manager and
+the chooser need the name."
   (unless efrit-prompts--loaded
     (setq efrit-prompts--loaded t
           efrit-prompts--user
           (when (file-readable-p efrit-prompts-file)
             (condition-case err
-                (let ((obj (with-temp-buffer
-                             (insert-file-contents efrit-prompts-file)
-                             (json-parse-buffer :object-type 'hash-table :array-type 'list))))
-                  (mapcar #'efrit-prompts--plist-from-json
-                          (and (hash-table-p obj) (gethash "prompts" obj))))
+                (let* ((obj (with-temp-buffer
+                              (insert-file-contents efrit-prompts-file)
+                              (json-parse-buffer :object-type 'hash-table :array-type 'list)))
+                       (all (mapcar #'efrit-prompts--plist-from-json
+                                    (seq-filter #'hash-table-p
+                                                (and (hash-table-p obj) (gethash "prompts" obj)))))
+                       (named (seq-filter #'efrit-prompts--named-p all)))
+                  (when (< (length named) (length all))
+                    (efrit-log 'warn "prompts: dropped %d entr%s without a name in %s"
+                               (- (length all) (length named))
+                               (if (= 1 (- (length all) (length named))) "y" "ies")
+                               efrit-prompts-file))
+                  named)
               (error
                (efrit-log 'warn "prompts: cannot read %s: %s" efrit-prompts-file
                           (error-message-string err))
@@ -344,6 +385,10 @@ plist."
     (user-error "efrit-prompts: the prompt needs a name"))
   (when (string-empty-p (string-trim (or item "")))
     (user-error "efrit-prompts: the per-item part is empty"))
+  (when-let* ((default (or (efrit-prompts-unsafe-placeholder-default item)
+                           (efrit-prompts-unsafe-placeholder-default summary))))
+    (user-error "efrit-prompts: the placeholder default `%s' names a function; use literal text or a value key"
+                default))
   (let ((kind (efrit-prompts--kind-of summary kind)))
     (when (and (eq kind 'summarizing) (string-empty-p (string-trim (or summary ""))))
       (user-error "efrit-prompts: a summarizing prompt needs the over-everything part"))

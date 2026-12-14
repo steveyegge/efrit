@@ -101,10 +101,14 @@ walks a buffer is inspection.")
 ;;;; Parsing transcripts
 
 (defun efrit-transcript-stats--tokens (text)
-  "Symbol-like tokens in TEXT, as symbols."
+  "Symbol-like tokens in TEXT that name an existing symbol, as symbols.
+The classifier only tests membership in fixed tables, so a token that
+is not a symbol yet is dropped rather than interned: the forms are
+model output, and interning them would grow the obarray for good."
   (let ((tokens nil) (start 0))
     (while (string-match "[A-Za-z][A-Za-z0-9+*/<>=!?:_-]*" text start)
-      (push (intern (match-string 0 text)) tokens)
+      (when-let* ((sym (intern-soft (match-string 0 text))))
+        (push sym tokens))
       (setq start (match-end 0)))
     (nreverse tokens)))
 
@@ -153,22 +157,44 @@ header line efrit-transcript writes names the project."
         (string-prefix-p tmp root)))))
 
 (defun efrit-transcript-stats--parse-file (file)
-  "FILE's calls as a list of (TURN-INDEX TOOL INPUT-TEXT), in order.
-TURN-INDEX counts the \"You\" headings; calls before the first are turn 0."
+  "FILE's turns and calls: (TURNS . CALLS).
+CALLS is a list of (TURN-INDEX TOOL INPUT-TEXT), in order; TURN-INDEX
+counts the \"You\" headings and calls before the first are turn 0.
+Headings count only at the top level: a tool result, a pasted
+transcript or the model's prose can carry `## 10:00:00 You' and
+`### tool' lines inside a fence, and those are text, not structure.
+A fence is a line of three or more backticks (an info string may
+follow); it closes at the next line that is a run at least as long and
+nothing else."
   (with-temp-buffer
     (insert-file-contents file)
     (goto-char (point-min))
-    (let ((turn 0) (calls nil))
-      (while (re-search-forward "^\\(## [0-9:]+ You\\|### tool `\\([^`\n]+\\)`\\)$" nil t)
-        (if (match-beginning 2)
-            (let ((tool (match-string 2)))
-              ;; the fenced input follows: a run of backticks, the text, the same run
-              (when (re-search-forward "^\\(`+\\)\n" nil t)
-                (let ((fence (match-string 1)) (start (point)))
-                  (when (re-search-forward (concat "^" (regexp-quote fence) "\n") nil t)
-                    (push (list turn tool (buffer-substring-no-properties start (match-beginning 0))) calls)))))
-          (cl-incf turn)))
-      (nreverse calls))))
+    (let ((turn 0) (calls nil) (pending-tool nil))
+      (while (not (eobp))
+        (cond
+         ((looking-at "^\\(`\\{3,\\}\\)[^`\n]*$")
+          (let ((fence (match-string 1))
+                (start (progn (forward-line 1) (point))))
+            (if (re-search-forward (format "^%s`*[ \t]*$" fence) nil t)
+                (progn
+                  ;; the first fence after a tool heading is its input
+                  (when pending-tool
+                    (push (list turn pending-tool
+                                (buffer-substring-no-properties start (match-beginning 0)))
+                          calls)
+                    (setq pending-tool nil))
+                  (forward-line 1))
+              ;; an unclosed fence runs to the end of the file
+              (goto-char (point-max)))))
+         ((looking-at "^## [0-9:]+ You$")
+          (cl-incf turn)
+          (setq pending-tool nil)
+          (forward-line 1))
+         ((looking-at "^### tool `\\([^`\n]+\\)`$")
+          (setq pending-tool (match-string 1))
+          (forward-line 1))
+         (t (forward-line 1))))
+      (cons turn (nreverse calls)))))
 
 ;;;; Statistics
 
@@ -188,9 +214,12 @@ expression heads), :per-turn (alist calls-in-turn -> number of turns),
          (per-turn (make-hash-table :test 'eql))
          (turns 0) (clipped 0) (turns-with-tools 0))
     (dolist (file files)
-      (let ((rows (efrit-transcript-stats--parse-file file))
-            (counts (make-hash-table :test 'eql))
-            (last-turn 0))
+      (let* ((parsed (efrit-transcript-stats--parse-file file))
+             (rows (cdr parsed))
+             (counts (make-hash-table :test 'eql))
+             (last-turn 0))
+        ;; turns are counted from the headings, whether or not they called tools
+        (setq turns (+ turns (car parsed)))
         (dolist (row rows)
           (pcase-let ((`(,turn ,tool ,input) row))
             (setq last-turn (max last-turn turn))
@@ -204,10 +233,6 @@ expression heads), :per-turn (alist calls-in-turn -> number of turns),
                 (when (< (length (gethash class examples)) 5)
                   (push (truncate-string-to-width (replace-regexp-in-string "[ \t\n]+" " " (string-trim expr)) 110 nil nil "…")
                         (gethash class examples)))))))
-        ;; turns are counted from the headings, whether or not they called tools
-        (with-temp-buffer
-          (insert-file-contents file)
-          (setq turns (+ turns (count-matches "^## [0-9:]+ You$" (point-min) (point-max)))))
         (maphash (lambda (_turn n)
                    (cl-incf turns-with-tools)
                    (puthash n (1+ (gethash n per-turn 0)) per-turn))

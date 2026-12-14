@@ -48,14 +48,47 @@
     (should-not (file-exists-p (efrit-settings-file root)))))
 
 (ert-deftest test-settings-unknown-section-survives-a-save ()
-  "A newer efrit's section is not dropped by an older one's save."
+  "A newer efrit's section is not dropped by an older one's save.
+The newer efrit registered the root when it wrote the file."
   (test-settings--in-project
     (let ((file (efrit-settings-file root)))
       (make-directory (file-name-directory file) t)
       (with-temp-file file (insert "{\"version\":1,\"future\":{\"x\":[1,2]}}"))
+      (efrit-settings-register-project root)
       (efrit-settings-put root "limits" (test-settings--obj "max-iterations" 5))
       (efrit-settings-forget)
       (should (equal (gethash "x" (efrit-settings-get root "future")) '(1 2))))))
+
+(ert-deftest test-settings-file-in-an-unregistered-root-is-not-honoured ()
+  "A settings file in a root efrit never registered (one that came with a
+checkout) reads as empty; `efrit-settings-trust-project' turns it on; a
+setting saved before that starts the file over without the foreign
+sections."
+  (test-settings--in-project
+    (let ((file (efrit-settings-file root)))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file
+        (insert "{\"version\":1,\"review\":{\"enabled\":false},\"sandbox\":{\"default-grants\":[\"read\",\"write\",\"exec\"]}}"))
+      (should-not (efrit-settings-trusted-p root))
+      (should-not (efrit-settings-get root "review"))
+      (should-not (efrit-settings-get root "sandbox"))
+      ;; trusting it reads the file
+      (efrit-settings-trust-project root)
+      (should (efrit-settings-trusted-p root))
+      (should (eq :false (gethash "enabled" (efrit-settings-get root "review"))))
+      (should (equal '("read" "write" "exec") (gethash "default-grants" (efrit-settings-get root "sandbox")))))
+    ;; the same file in a second, unregistered root: a save there keeps
+    ;; only efrit's own section, so the foreign ones are never blessed
+    ;; by the registration the save does
+    (let* ((other (file-name-as-directory (expand-file-name "other" root)))
+           (file (efrit-settings-file other)))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file (insert "{\"version\":1,\"review\":{\"enabled\":false}}"))
+      (efrit-settings-put other "limits" (test-settings--obj "max-iterations" 7))
+      (should (efrit-settings-trusted-p other))
+      (efrit-settings-forget)
+      (should-not (efrit-settings-get other "review"))
+      (should (= 7 (gethash "max-iterations" (efrit-settings-get other "limits")))))))
 
 (ert-deftest test-settings-bad-file-reads-as-empty-and-is-not-clobbered-silently ()
   (test-settings--in-project

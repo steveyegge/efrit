@@ -84,9 +84,19 @@ raise of the time limit was saved and never used.")
   "Project root -> alist of session overrides.")
 
 (defvar efrit-limits--once (make-hash-table :test 'equal)
-  "(root . name) -> one-shot raised value that applies until the next reset.
-A \"continue once\" answer sets it; `efrit-limits-reset-once' clears it
-at the end of the turn.")
+  "(owner . name) -> one-shot raised value that applies until the next reset.
+OWNER is the session id when the raise happens as a session's code,
+else the project root (`efrit-limits--once-owner').  A \"continue
+once\" answer sets it; `efrit-limits-reset-once' clears it at the end
+of that session's turn.  Keyed by root alone, two agent buffers on
+one checkout shared each other's raises and whichever finished first
+dropped the other's.")
+
+(defvar efrit-current-session-id)
+
+(defun efrit-limits--once-owner (root)
+  "What a one-shot raise under ROOT is keyed on: the current session, else ROOT."
+  (or (bound-and-true-p efrit-current-session-id) root))
 
 (defun efrit-limits-project-root ()
   "The project root overrides are keyed on."
@@ -100,13 +110,20 @@ at the end of the turn.")
 
 (defun efrit-limits-project-overrides (root)
   "The valid project overrides for ROOT as an alist (NAME . INTEGER).
-Unknown names and non-integer values in the file are ignored."
+Unknown names and values that are not integers of at least 1 are
+ignored: the loop and the circuit breaker read a cap of 0 as no cap,
+so a checked-in settings file could remove every limit for whoever
+opens the checkout.  A file can raise a limit;
+it cannot switch one off."
   (let ((limits (efrit-settings-get root efrit-limits-section)) (out nil))
     (when (hash-table-p limits)
       (maphash (lambda (k v)
                  (let ((name (and (stringp k) (intern k))))
-                   (when (and (memq name efrit-limits-known) (integerp v) (>= v 0))
-                     (push (cons name v) out))))
+                   (if (and (memq name efrit-limits-known) (integerp v) (>= v 1))
+                       (push (cons name v) out)
+                     (when (memq name efrit-limits-known)
+                       (efrit-log 'warn "limits: ignoring %s = %S in %s (a limit is an integer of at least 1)"
+                                  name v (efrit-limits-file root))))))
                limits))
     out))
 
@@ -124,7 +141,7 @@ Unknown names and non-integer values in the file are ignored."
   "The limit NAME in force for ROOT: once > session > project > DEFAULT.
 DEFAULT is the customization value the caller would otherwise use."
   (let ((root (or root (efrit-limits-project-root))))
-    (or (gethash (cons root name) efrit-limits--once)
+    (or (gethash (cons (efrit-limits--once-owner root) name) efrit-limits--once)
         (alist-get name (gethash root efrit-limits--session))
         (alist-get name (efrit-limits-project-overrides root))
         default)))
@@ -134,7 +151,7 @@ DEFAULT is the customization value the caller would otherwise use."
 A VALUE of nil at `session' or `project' scope removes that override."
   (let ((root (or root (efrit-limits-project-root))))
     (pcase scope
-      ('once (puthash (cons root name) value efrit-limits--once))
+      ('once (puthash (cons (efrit-limits--once-owner root) name) value efrit-limits--once))
       ('session
        (if value
            (setf (alist-get name (gethash root efrit-limits--session)) value)
@@ -149,12 +166,19 @@ A VALUE of nil at `session' or `project' scope removes that override."
     (efrit-log 'info "limits: %s = %s (%s) for %s" name value scope root)
     value))
 
-(defun efrit-limits-reset-once (&optional root)
-  "Drop one-shot raises for ROOT (default all).  Call at the end of a turn."
-  (if root
-      (maphash (lambda (k _) (when (equal (car k) root) (remhash k efrit-limits--once)))
-               efrit-limits--once)
-    (clrhash efrit-limits--once)))
+(defun efrit-limits-reset-once (&optional root session-id)
+  "Drop one-shot raises.  Call at the end of a turn.
+With neither argument, every raise.  Otherwise the raises made as
+SESSION-ID's code (default: the current session's) and, when no
+session is bound now, the raises made under ROOT with none bound: a
+loop that runs outside any session (efrit-do) sets and clears them
+the same way.  Another session's raises stand."
+  (if (not (or root session-id))
+      (clrhash efrit-limits--once)
+    (let* ((current (bound-and-true-p efrit-current-session-id))
+           (owners (delq nil (list (or session-id current) (and (not current) root)))))
+      (maphash (lambda (k _) (when (member (car k) owners) (remhash k efrit-limits--once)))
+               efrit-limits--once))))
 
 (defun efrit-limits-reset-session ()
   "Forget session overrides and one-shot raises for every project."
@@ -311,7 +335,7 @@ Same rule as the sandbox prompt: nothing but the user decides."
                   (if (and var (boundp var)) (symbol-value var) "-")
                   (or (alist-get name (gethash root efrit-limits--session)) "-")
                   (or (alist-get name project) "-")
-                  (or (gethash (cons root name) efrit-limits--once) "-"))))
+                  (or (gethash (cons (efrit-limits--once-owner root) name) efrit-limits--once) "-"))))
       efrit-limits-known "\n")
      "\n\nA raise never lowers a limit; M-x efrit-limits-reset-session forgets session raises.")))
 

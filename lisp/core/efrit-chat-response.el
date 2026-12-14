@@ -202,6 +202,22 @@ Returns: hash-table or nil."
   (when (hash-table-p tool-use-item)
     (gethash "input" tool-use-item)))
 
+(defconst efrit-tool-use-bad-input-key "efrit_bad_input"
+  "Key inside a tool_use input that says the input JSON did not parse.
+The streaming transport puts the parse error there when a call's
+input arrived broken (`efrit-api-stream--tool-input').  It sits
+inside `input', not beside it: the block goes back to the API in the
+history as it is, and a tool_use block takes no field of efrit's own,
+while `input' is free-form.")
+
+(defun efrit-tool-use-bad-input (tool-use-item)
+  "The parse error of a tool_use ITEM whose input JSON did not parse, or nil.
+A call marked this way must not run: answer its id with an error
+result that carries the text."
+  (when-let* ((input (efrit-tool-use-input tool-use-item)))
+    (and (hash-table-p input)
+         (gethash efrit-tool-use-bad-input-key input))))
+
 ;;; Helper for API Error Classification
 
 (defun efrit-classify-error (error-obj)

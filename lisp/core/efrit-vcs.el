@@ -197,10 +197,27 @@ One of `rebasing', `merging', `cherry-picking', `reverting', `bisecting'."
 
 ;;;; Diff, log, annotate
 
+(defconst efrit-vcs-revision-regexp "\\`[A-Za-z0-9_./~^@{}-]+\\'"
+  "What a revision argument may look like: a hash, a ref, HEAD~3, stash@{0}.")
+
+(defun efrit-vcs-check-revision (revision)
+  "Return REVISION when it is a revision name; signal `efrit-vcs-error' otherwise.
+VC hands the revision to the backend as one argv element before the
+`--', so one that starts with `-' is a git option: `--output=FILE'
+makes a read-only diff write FILE.  nil (no revision) passes."
+  (when revision
+    (unless (and (stringp revision)
+                 (not (string-prefix-p "-" revision))
+                 (string-match-p efrit-vcs-revision-regexp revision))
+      (signal 'efrit-vcs-error (list (format "not a revision: %S" revision)))))
+  revision)
+
 (defun efrit-vcs-diff (&optional files rev1 rev2 dir)
   "The unified diff of FILES (default the whole tree) in DIR's tree.
 With REV1 only: that revision against the work tree.  With both: REV1
 against REV2.  Neither: uncommitted changes.  Returns a string."
+  (efrit-vcs-check-revision rev1)
+  (efrit-vcs-check-revision rev2)
   (pcase-let ((`(,backend . ,root) (efrit-vcs-require dir)))
     (let ((default-directory root)
           (files (or (mapcar #'expand-file-name files) (list root))))
@@ -225,6 +242,7 @@ against REV2.  Neither: uncommitted changes.  Returns a string."
 (defun efrit-vcs-log (&optional files limit start-revision dir)
   "The log of FILES (default the tree) in DIR's tree, newest first, as a string.
 LIMIT caps the number of entries; START-REVISION is the newest shown."
+  (efrit-vcs-check-revision start-revision)
   (pcase-let ((`(,backend . ,root) (efrit-vcs-require dir)))
     (let ((default-directory root)
           (files (or (mapcar #'expand-file-name files) (list root)))
@@ -242,6 +260,7 @@ LIMIT caps the number of entries; START-REVISION is the newest shown."
   "The annotate (blame) output of FILE at REV, as a string.
 For Git the full commit id and the ISO date are requested (VC's
 default abbreviates both) so callers can report them."
+  (efrit-vcs-check-revision rev)
   (pcase-let ((`(,backend . ,root) (efrit-vcs-require (or dir (file-name-directory (expand-file-name file))))))
     (let ((default-directory root)
           (vc-git-annotate-switches (if (eq backend 'Git)
@@ -458,6 +477,25 @@ After a stash push or pop the disk changed under them."
   "Where checkpoint ID's snapshot of ROOT lives."
   (expand-file-name (concat ".efrit/checkpoints/" id "/") root))
 
+(defun efrit-vcs-snapshot-check-entry (rel root)
+  "The absolute path REL names under ROOT; signal `efrit-vcs-error' otherwise.
+A snapshot entry is a relative path from the VC state or the MANIFEST
+file; an absolute one, or one whose true name leaves ROOT (`..', a
+symlink), would make the restore write outside the tree."
+  (let* ((root (file-name-as-directory (file-truename root)))
+         (target (expand-file-name rel root))
+         ;; the file may not exist yet; resolve the nearest existing
+         ;; ancestor so a symlinked directory counts as its target
+         (existing target))
+    (while (not (file-exists-p existing))
+      (setq existing (directory-file-name (file-name-directory existing))))
+    (unless (and (not (file-name-absolute-p rel))
+                 (string-prefix-p root (file-name-as-directory (file-truename existing)))
+                 (string-prefix-p root target))
+      (signal 'efrit-vcs-error
+              (list (format "snapshot entry %S is outside the tree %s" rel (abbreviate-file-name root)))))
+    target))
+
 (defun efrit-vcs-snapshot-create (id root)
   "Copy ROOT's changed files (per VC state, else every file) under the snapshot dir.
 Returns the number of files copied."
@@ -468,6 +506,7 @@ Returns the number of files copied."
          (count 0))
     (make-directory dir t)
     (dolist (rel files)
+      (efrit-vcs-snapshot-check-entry rel root)
       (let ((src (expand-file-name rel root)))
         (when (file-regular-p src)
           (let ((dst (expand-file-name rel dir)))
@@ -487,6 +526,11 @@ Returns the number of files copied."
     (let ((files (with-temp-buffer (insert-file-contents manifest)
                                    (split-string (buffer-string) "\n" t)))
           (count 0))
+      ;; every entry is checked before the first copy: a MANIFEST a
+      ;; granted shell wrote must not restore half a tree and then
+      ;; write outside it
+      (dolist (rel files)
+        (efrit-vcs-snapshot-check-entry rel root))
       (dolist (rel files)
         (let ((src (expand-file-name rel dir)))
           (when (file-regular-p src)

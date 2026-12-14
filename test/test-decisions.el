@@ -65,7 +65,7 @@
                                   :url "https://gw.example.test/v1/decisions" :model "example/Decision-1"
                                   :options '(("temperature" . 0)))
      (unwind-protect (progn ,@body)
-       (efrit-http-cancel)
+       (efrit-http-cancel 'all)
        (delete-directory dir t))))
 
 (defun test-decisions--captured (dir)

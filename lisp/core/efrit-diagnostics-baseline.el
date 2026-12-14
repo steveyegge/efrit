@@ -95,13 +95,65 @@ gets its moment too.  Returns the seconds waited."
   "Tools whose result gets the new-diagnostics note.")
 
 (defvar efrit-diagnostics-baseline--per-turn (make-hash-table :test 'equal)
-  "File name -> list of diagnostic keys recorded before the first write this turn.")
+  "Session id -> (file name -> diagnostic keys recorded before the first write this turn).
+One table per session: a turn starting in another agent buffer must
+not wipe this one's baselines mid-turn.")
 
-(defun efrit-diagnostics-baseline-begin-turn ()
-  "Forget the baselines: the next write starts a new comparison."
-  (clrhash efrit-diagnostics-baseline--per-turn))
+(defvar efrit-diagnostics-baseline--visited nil
+  "(SESSION-ID . BUFFER) for each file this module visited itself.
+Killed when that session's next turn starts, unless the user took the
+buffer over (edited it or has it in a window).")
+
+(defvar efrit-current-session-id)
+(defvar efrit-sandbox-enabled)
+(declare-function efrit-sandbox-allowed-p "efrit-sandbox" (cap &optional target root))
+
+(defun efrit-diagnostics-baseline--session-key ()
+  "The key of the current session's tables; one shared key outside a session."
+  (or (bound-and-true-p efrit-current-session-id) 'no-session))
+
+(defun efrit-diagnostics-baseline--table ()
+  "This session's baseline table, made on first use."
+  (let ((key (efrit-diagnostics-baseline--session-key)))
+    (or (gethash key efrit-diagnostics-baseline--per-turn)
+        (puthash key (make-hash-table :test 'equal) efrit-diagnostics-baseline--per-turn))))
+
+(defun efrit-diagnostics-baseline-begin-turn (&optional session-id)
+  "Forget SESSION-ID's baselines (default: the current session's).
+The next write starts a new comparison.  The buffers this module
+visited for that session go too, unless the user has taken one over."
+  (let ((key (or session-id (efrit-diagnostics-baseline--session-key))))
+    (remhash key efrit-diagnostics-baseline--per-turn)
+    (dolist (entry (seq-filter (lambda (e) (equal (car e) key)) efrit-diagnostics-baseline--visited))
+      (let ((buffer (cdr entry)))
+        (when (and (buffer-live-p buffer)
+                   (not (buffer-modified-p buffer))
+                   (not (get-buffer-window buffer t)))
+          (kill-buffer buffer)))
+      (setq efrit-diagnostics-baseline--visited (delq entry efrit-diagnostics-baseline--visited)))))
+
+(defun efrit-diagnostics-baseline--buffer (file)
+  "The buffer visiting FILE, else a visit of it made here; nil when there is none to make.
+A file nobody visits is visited so its checker can run, under the
+sandbox's standing read permission only: this hook runs before the
+tool asks for its own write grant and must not ask anything itself,
+nor open a file the user never allowed.  The file holds what the
+model wrote, so its local variables apply only when safe and an
+`eval:' cookie is never run."
+  (or (find-buffer-visiting file)
+      (and (file-readable-p file)
+           (or (not (bound-and-true-p efrit-sandbox-enabled))
+               (and (fboundp 'efrit-sandbox-allowed-p)
+                    (efrit-sandbox-allowed-p 'read file)))
+           (let* ((enable-local-variables :safe)
+                  (enable-local-eval nil)
+                  (buffer (find-file-noselect file)))
+             (push (cons (efrit-diagnostics-baseline--session-key) buffer)
+                   efrit-diagnostics-baseline--visited)
+             buffer))))
 
 (declare-function efrit-resolve-path-simple "efrit-tool-utils")
+(defvar efrit-project-sandbox)
 
 (defun efrit-diagnostics-baseline--read (buffer)
   "The diagnostics of BUFFER as a list of (KEY . LINE-TEXT).
@@ -116,13 +168,19 @@ on a moved line is not new)."
                     (efrit-tool-get-diagnostics--from-flycheck buffer)))))
 
 (defun efrit-diagnostics-baseline--file-of (tool input)
-  "The file TOOL's INPUT touches, absolute, or nil."
+  "The file TOOL's INPUT touches, absolute, or nil.
+Resolved the way the tool resolves it, but with no sandbox check:
+the tool asks for its own write grant next, and a question from this
+bookkeeping would be asked twice (a once-grant is spent by the first
+check).  Whether the file may be opened is decided where it is
+opened, `efrit-diagnostics-baseline--buffer'."
   (let ((path (cond ((hash-table-p input)
                      (or (gethash "path" input) (gethash "file" input) (gethash "file_path" input)))
                     ((stringp input) nil))))
     (cond
      ((and (stringp path) (not (string-empty-p path)))
-      (ignore-errors (efrit-resolve-path-simple path)))
+      (let ((efrit-sandbox-enabled nil) (efrit-project-sandbox nil))
+        (efrit-resolve-path-simple path)))
      ((and (equal tool "edit_buffer") (hash-table-p input))
       (when-let* ((name (gethash "buffer" input))
                   (buf (get-buffer name)))
@@ -130,12 +188,12 @@ on a moved line is not new)."
 
 (defun efrit-diagnostics-baseline-record (file)
   "Record FILE's diagnostics as this turn's baseline, once, before its first write."
-  (when-let* ((buf (or (find-buffer-visiting file)
-                       (and (file-exists-p file) (find-file-noselect file)))))
-    (let ((key (file-truename file)))
-      (unless (gethash key efrit-diagnostics-baseline--per-turn)
+  (when-let* ((buf (efrit-diagnostics-baseline--buffer file)))
+    (let ((key (file-truename file))
+          (table (efrit-diagnostics-baseline--table)))
+      (unless (gethash key table)
         (puthash key (or (mapcar #'car (efrit-diagnostics-baseline--read buf)) '(none))
-                 efrit-diagnostics-baseline--per-turn)))))
+                 table)))))
 
 (defun efrit-diagnostics-baseline-before-tool (tool input)
   "Before TOOL runs on INPUT: take the baseline of the file it will write."
@@ -144,6 +202,8 @@ on a moved line is not new)."
     (condition-case err
         (when-let* ((file (efrit-diagnostics-baseline--file-of tool input)))
           (efrit-diagnostics-baseline-record file))
+      ;; a refusal is the user's answer, not a logging matter
+      (efrit-sandbox-denied (signal (car err) (cdr err)))
       (error (when (fboundp 'efrit-log)
                (efrit-log 'warn "diagnostics baseline: %s" (error-message-string err)))))))
 
@@ -179,11 +239,11 @@ Three live drives read \"no diagnostics\" before that was seen
 (defun efrit-diagnostics-baseline-note (file)
   "The diagnostics of FILE not in this turn's baseline, as a note string, or nil.
 A file with no baseline (created this turn) compares against nothing."
-  (when-let* ((buf (or (find-buffer-visiting file)
-                       (and (file-exists-p file) (find-file-noselect file)))))
-    (let ((key (file-truename file)))
-      (unless (gethash key efrit-diagnostics-baseline--per-turn)
-        (puthash key '(none) efrit-diagnostics-baseline--per-turn))
+  (when-let* ((buf (efrit-diagnostics-baseline--buffer file)))
+    (let ((key (file-truename file))
+          (table (efrit-diagnostics-baseline--table)))
+      (unless (gethash key table)
+        (puthash key '(none) table))
       (progn
         ;; edit_file wrote to disk: a visiting buffer that has no
         ;; unsaved changes of its own must show the new text, or the
@@ -198,7 +258,7 @@ A file with no baseline (created this turn) compares against nothing."
                            (with-current-buffer buf
                              (efrit-diagnostics-baseline--await-checker))
                          0))
-               (base (gethash key efrit-diagnostics-baseline--per-turn))
+               (base (gethash key table))
                (now (efrit-diagnostics-baseline--read buf))
                (new (cl-remove-if (lambda (d) (member (car d) base)) now))
                (facts (efrit-diagnostics-baseline--checker-facts buf)))
@@ -244,8 +304,7 @@ DEL, private use, or the replacement character.")
   "Lines of FILE (a path or buffer) with a character rarely meant, at most MAX (3).
 Each is (LINE . CODE).  nil when none or FILE is unreadable."
   (let ((buf (cond ((bufferp file) file)
-                   ((stringp file) (or (find-buffer-visiting file)
-                                       (and (file-readable-p file) (find-file-noselect file))))))
+                   ((stringp file) (efrit-diagnostics-baseline--buffer file))))
         (found nil) (max (or max 3)))
     (when (buffer-live-p buf)
       (with-current-buffer buf

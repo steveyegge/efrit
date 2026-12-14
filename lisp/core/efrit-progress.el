@@ -157,10 +157,13 @@ External processes write JSON files here to inject messages into the session."
 Also creates the inject queue subdirectory."
   (let ((dir (efrit-progress--session-dir session-id))
         (inject-dir (efrit-progress--inject-dir session-id)))
-    (unless (file-directory-p dir)
-      (make-directory dir t))
-    (unless (file-directory-p inject-dir)
-      (make-directory inject-dir t))
+    ;; 0700, like the transcript and the session files beside them:
+    ;; progress.jsonl carries tool inputs and results
+    (with-file-modes #o700
+      (unless (file-directory-p dir)
+        (make-directory dir t))
+      (unless (file-directory-p inject-dir)
+        (make-directory inject-dir t)))
     dir))
 
 ;;; JSONL Event Emission
@@ -182,7 +185,8 @@ DATA is an alist of event-specific data."
       (condition-case err
           (with-temp-buffer
             (insert json-string "\n")
-            (write-region (point-min) (point-max) efrit-progress--current-file t 'quiet))
+            (with-file-modes #o600
+              (write-region (point-min) (point-max) efrit-progress--current-file t 'quiet)))
         (error
          (efrit-log 'warn "Failed to emit progress event: %s"
                    (error-message-string err)))))))
@@ -457,14 +461,33 @@ DEPRECATED: Use `efrit-progress-check-inject-queue' instead."
                      (error-message-string err))
            nil))))))
 
+(defvar efrit-progress--inject-files-skipped nil
+  "Injection files that did not parse or could not be removed.
+They no longer count as pending: the queue always takes its first
+file, so one that stays put would be read again on every poll and the
+executor's drain loop would never end.")
+
 (defun efrit-progress--list-inject-files (session-id)
   "List pending injection files for SESSION-ID, sorted by timestamp."
   (let ((inject-dir (efrit-progress--inject-dir session-id)))
     (when (file-directory-p inject-dir)
-      (sort (directory-files inject-dir t "\\.json$") #'string<))))
+      (cl-remove-if (lambda (file) (member file efrit-progress--inject-files-skipped))
+                    (sort (directory-files inject-dir t "\\.json$") #'string<)))))
+
+(defun efrit-progress--skip-inject-file (file-path why)
+  "Move FILE-PATH aside as `.bad' (or remember it) and log WHY."
+  (efrit-log 'warn "Injection file %s set aside: %s" file-path why)
+  (push file-path efrit-progress--inject-files-skipped)
+  (condition-case err
+      (rename-file file-path (concat file-path ".bad") t)
+    (error
+     (efrit-log 'warn "Failed to set aside injection file %s: %s"
+                file-path (error-message-string err)))))
 
 (defun efrit-progress--parse-inject-file (file-path)
-  "Parse injection FILE-PATH and return alist, or nil on error."
+  "Parse injection FILE-PATH and return alist, or nil on error.
+A file that does not parse, or whose `type' or `message' is not a
+string, is set aside (see `efrit-progress--skip-inject-file')."
   (condition-case err
       (let* ((content (with-temp-buffer
                         (insert-file-contents file-path)
@@ -473,15 +496,14 @@ DEPRECATED: Use `efrit-progress-check-inject-queue' instead."
              (json-array-type 'vector)
              (json-key-type 'string)
              (data (json-read-from-string content)))
-        ;; Validate required fields
-        (if (and (assoc "type" data)
-                 (assoc "message" data))
+        (if (and (listp data)
+                 (stringp (cdr (assoc "type" data)))
+                 (stringp (cdr (assoc "message" data))))
             data
-          (efrit-log 'warn "Invalid injection file (missing type/message): %s" file-path)
+          (efrit-progress--skip-inject-file file-path "type or message missing or not a string")
           nil))
     (error
-     (efrit-log 'warn "Failed to parse injection file %s: %s"
-                file-path (error-message-string err))
+     (efrit-progress--skip-inject-file file-path (error-message-string err))
      nil)))
 
 (defun efrit-progress-check-inject-queue ()
@@ -500,8 +522,8 @@ Processed files are deleted after reading."
             (condition-case err
                 (delete-file next-file)
               (error
-               (efrit-log 'warn "Failed to delete injection file: %s"
-                          (error-message-string err))))
+               (efrit-progress--skip-inject-file
+                next-file (format "processed, but not deleted: %s" (error-message-string err)))))
             ;; Emit injection-received event
             (efrit-progress--emit-event 'injection-received
                                         `((content . ,data)
@@ -551,7 +573,7 @@ PRIORITY is optional (0-3, only used for priority type)."
                  ,@(when priority `(("priority" . ,priority))))))
     ;; Ensure directory exists
     (unless (file-directory-p inject-dir)
-      (make-directory inject-dir t))
+      (with-file-modes #o700 (make-directory inject-dir t)))
     ;; Write atomically: temp file then rename
     (with-temp-file temp-file
       (insert (json-encode data)))

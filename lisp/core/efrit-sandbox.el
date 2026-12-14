@@ -96,6 +96,14 @@ model-writable."
   :type '(repeat regexp)
   :group 'efrit-sandbox)
 
+(defcustom efrit-sandbox-always-deny-write
+  '("\\.dir-locals\\(?:-2\\)?\\.el\\'")
+  "Regexps matched against any path a write names; a match is denied regardless of grants.
+`.dir-locals.el' is code Emacs applies to every file under it: the
+model may read one, never plant or change one."
+  :type '(repeat regexp)
+  :group 'efrit-sandbox)
+
 (defconst efrit-sandbox-capabilities '(read write elisp shell net buffer)
   "Every capability the sandbox knows, in display order.")
 
@@ -118,15 +126,24 @@ prompt.")
 
 (defcustom efrit-sandbox-remote-hosts nil
   "Per-host sandbox policy for remote (TRAMP) paths.
-An alist of (HOST . (:read POLICY :write POLICY)).  HOST is matched
-against the remote identity of the path (\"/ssh:user@box:\") and
-against its host part (\"box\") with `string-match-p', first match
-wins; a plain host name matches itself and its subdomains.  POLICY
-is one of `efrit-sandbox-remote-policies'; a missing key falls back
-to `efrit-sandbox-remote-default'.
+An alist of (HOST . (:read POLICY :write POLICY)); the first entry
+that matches wins.  HOST is read one of three ways:
+
+  a plain host name (\"build-box\", \"box.example.com\"): matches that
+    host and its subdomains, case-insensitively, and nothing else
+    (\"build-box\" does not match \"build-box.other.example\"
+    or \"build-boxes\");
+  a string starting with \"/\" (\"/sudo:\", \"/ssh:me@box:\"): a prefix
+    of the path's remote identity, as written;
+  a regexp, recognised by any of the characters \\ [ ] ^ $ * + ?
+    (\"prod-.*\", \"\\\\`db[0-9]+\"): matched whole, anchored at both
+    ends, against the host part and against the remote identity.
+
+POLICY is one of `efrit-sandbox-remote-policies'; a missing key falls
+back to `efrit-sandbox-remote-default'.
 
   ((\"build-box\" . (:read allow :write ask))
-   (\"prod-\" . (:read once :write deny))
+   (\"prod-.*\" . (:read once :write deny))
    (\"/sudo:\" . (:read deny :write deny)))"
   :type '(alist :key-type (string :tag "Host or regexp")
                 :value-type (plist :key-type (choice (const :read) (const :write))
@@ -157,6 +174,24 @@ written."
   (when (stringp path)
     (or (file-remote-p path 'host) nil)))
 
+(defun efrit-sandbox-remote-host-entry-matches-p (pattern identity host)
+  "Non-nil when PATTERN, a key of `efrit-sandbox-remote-hosts', names HOST.
+IDENTITY is the path's remote prefix (\"/ssh:me@box:\").  The three
+readings of PATTERN are those the option documents: an identity
+prefix, a whole-string regexp, or a plain host name that covers
+itself and its subdomains.  An unanchored `string-match-p' let
+\"build-box\" cover \"build-box.attacker.example\" and inherit its
+`allow'."
+  (cond
+   ((not (stringp pattern)) nil)
+   ((string-prefix-p "/" pattern) (string-prefix-p pattern identity))
+   ((string-match-p "[][\\^$*+?]" pattern)
+    (let ((anchored (concat "\\`\\(?:" pattern "\\)\\'")))
+      (condition-case nil
+          (or (string-match-p anchored host) (string-match-p anchored identity))
+        (invalid-regexp nil))))
+   (t (and (not (string-empty-p host)) (efrit-sandbox-host-under-p host pattern)))))
+
 (defun efrit-sandbox-remote-policy (path cap)
   "The policy symbol for CAP (`read' or `write') on remote PATH.
 nil when PATH is not remote or CAP is not a file capability."
@@ -165,11 +200,7 @@ nil when PATH is not remote or CAP is not a file capability."
            (host (or (efrit-sandbox-remote-host path) ""))
            (key (if (eq cap 'read) :read :write))
            (entry (cl-find-if
-                   (lambda (e)
-                     (let ((pat (car e)))
-                       (or (string-match-p pat identity)
-                           (string-match-p pat host)
-                           (efrit-sandbox-host-under-p host pat))))
+                   (lambda (e) (efrit-sandbox-remote-host-entry-matches-p (car e) identity host))
                    efrit-sandbox-remote-hosts)))
       (or (and entry (plist-get (cdr entry) key))
           (plist-get efrit-sandbox-remote-default key)
@@ -679,8 +710,13 @@ An always-ask LINE is covered only by an exact (command . LINE) grant."
         (string-suffix-p (concat "." domain) host))))
 
 (defun efrit-sandbox--always-denied-p (target)
+  "Non-nil when TARGET matches `efrit-sandbox-always-deny'.
+Case is ignored whatever the caller bound `case-fold-search' to: the
+list is a boundary, and on a case-insensitive file system ~/.SSH/ is
+~/.ssh/.  Over-matching on a case-sensitive one only denies more."
   (and (stringp target)
-       (cl-some (lambda (re) (string-match-p re target)) efrit-sandbox-always-deny)))
+       (let ((case-fold-search t))
+         (cl-some (lambda (re) (string-match-p re target)) efrit-sandbox-always-deny))))
 
 (defun efrit-sandbox--always-denied-name-p (target)
   "Non-nil when TARGET matches `efrit-sandbox-always-deny' as named or as resolved.
@@ -693,6 +729,23 @@ used still says what it is after, so both spellings are tested
        (or (efrit-sandbox--always-denied-p (expand-file-name target))
            (efrit-sandbox--always-denied-p (efrit-sandbox-canonical target)))))
 
+(defun efrit-sandbox--write-denied-name-p (cap target)
+  "Non-nil when CAP is `write' and TARGET matches `efrit-sandbox-always-deny-write'.
+Both the name as given and its truename are tested, as
+`efrit-sandbox--always-denied-name-p' does."
+  (and (eq cap 'write) (stringp target)
+       (let ((case-fold-search t))
+         (cl-some (lambda (re)
+                    (or (string-match-p re (expand-file-name target))
+                        (string-match-p re (efrit-sandbox-canonical target))))
+                  efrit-sandbox-always-deny-write))))
+
+(defun efrit-sandbox--denied-name-p (cap target)
+  "Non-nil when CAP on TARGET can never be granted, whatever the grants say."
+  (and (not (eq cap 'shell))
+       (or (efrit-sandbox--always-denied-name-p target)
+           (efrit-sandbox--write-denied-name-p cap target))))
+
 (defun efrit-sandbox--canonical-target (cap target)
   "TARGET in the form grants are matched against: paths canonical, shell lines trimmed."
   (cond
@@ -704,7 +757,7 @@ used still says what it is after, so both spellings are tested
   "Non-nil if CAP on TARGET is covered by the scope for ROOT, without asking.
 For `shell', TARGET is the command line (or t for \"any command\")."
   (let* ((root (or root (efrit-sandbox-project-root)))
-         (denied (and (not (eq cap 'shell)) (efrit-sandbox--always-denied-name-p target)))
+         (denied (efrit-sandbox--denied-name-p cap target))
          (target (efrit-sandbox--canonical-target cap target)))
     (cond
      (denied nil)
@@ -963,17 +1016,23 @@ Set by the prompt's N (deny every further request this turn) and q
 \(abort the turn); cleared by `efrit-sandbox-begin-turn'."
   (efrit-sandbox--turn-get :answer))
 
+(defvar efrit-sandbox--question-turn)
+
 (defun efrit-sandbox-begin-turn (&optional user-text)
   "Forget the previous turn's standing answer, once grant and edited input.
 Loops call this per turn, as the session's code.  The question mark
-\(`efrit-brief-question-turn') is per turn too: it is armed by the
-send and cleared at the next turn's start.
+\(`efrit-brief-question-turn') is armed by the send for the turn that
+starts next; it moves into this session's turn state here, so another
+session's turns neither see it nor clear it.
 
 USER-TEXT is what the user sent (the API text, with any article or
 snapshot efrit prepended): the hosts and local paths it names are the
 work itself, and requests for them are expected this turn (tzz,
 2026-10-01: an article's own URL should not need a grant)."
   (puthash (bound-and-true-p efrit-current-session-id) nil efrit-sandbox--turn-state)
+  (when (bound-and-true-p efrit-sandbox--question-turn)
+    (setq efrit-sandbox--question-turn nil)
+    (efrit-sandbox--turn-set :question t))
   (when (stringp user-text)
     ;; what the user typed, without the editor-context snapshot the
     ;; REPL prepends: command names in the snapshot are not a request
@@ -1000,7 +1059,10 @@ path.  Trailing punctuation is dropped."
     (list :hosts (nreverse hosts) :paths (nreverse paths))))
 
 (defun efrit-sandbox--mentioned-p (cap target)
-  "Non-nil when TARGET of CAP was named in this turn's user text."
+  "Non-nil when TARGET of CAP was named in this turn's user text.
+A path is named when the user wrote it or a directory above it; a
+request for a directory *above* a mentioned file is not (naming
+~/Downloads/report.pdf does not make ~/Downloads/ expected)."
   (let ((m (efrit-sandbox--turn-get :mentioned)))
     (and m
          (pcase cap
@@ -1009,16 +1071,21 @@ path.  Trailing punctuation is dropped."
                                (plist-get m :hosts))))
            ((or 'read 'write 'buffer)
             (and (stringp target)
-                 (cl-some (lambda (p) (or (string= target p) (efrit-sandbox--under-p target p)
-                                          (efrit-sandbox--under-p p target)))
+                 (cl-some (lambda (p) (or (string= target p) (efrit-sandbox--under-p target p)))
                           (plist-get m :paths))))
            (_ nil)))))
 
-(defvar efrit-sandbox--question-turn)
 (defun efrit-sandbox-end-turn ()
-  "Drop the per-turn question mark.  Loops call this when a turn ends."
-  (when (boundp 'efrit-sandbox--question-turn)
-    (setq efrit-sandbox--question-turn nil)))
+  "Drop this session's question mark.  Loops call this when a turn ends, as the session's code."
+  (efrit-sandbox--turn-set :question nil))
+
+(defun efrit-sandbox-question-turn-p (cap)
+  "Non-nil when CAP is refused because this session's running turn is a question.
+The mark is per session (`efrit-sandbox-begin-turn' sets it from the
+send's `efrit-brief-question-turn'); writes, shell and eval are the
+capabilities a question turn refuses."
+  (and (memq cap '(write shell elisp))
+       (efrit-sandbox--turn-get :question)))
 
 (defun efrit-sandbox-deny-rest-of-turn ()
   "Answer no to this request and to every further request this turn.
@@ -1393,8 +1460,7 @@ and the Emacs-does-it refusal does not apply."
 (defun efrit-sandbox-expected-p (cap target root)
   "Why CAP on TARGET is an expected request for ROOT, or nil when it is unusual.
 The reason is a short string for the transcript note."
-  (let ((denied (and (stringp target) (not (eq cap 'shell))
-                     (efrit-sandbox--always-denied-name-p target)))
+  (let ((denied (efrit-sandbox--denied-name-p cap target))
         (target (efrit-sandbox--canonical-target cap target)))
     (cond
      (denied nil)
@@ -1577,7 +1643,7 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
       (cond
        ;; the user sent this turn as a question: no writes, shell or
        ;; eval, without a prompt (efrit-brief)
-       ((and (fboundp 'efrit-sandbox-question-turn-p) (efrit-sandbox-question-turn-p cap))
+       ((efrit-sandbox-question-turn-p cap)
         (efrit-log 'info "sandbox: %s refused, this turn is a question" cap)
         (when (fboundp 'efrit-publish)
           (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
@@ -1606,7 +1672,7 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
                        :detail (efrit-sandbox-shell-emacs-refusal ctarget)))))
        ((and (not (eq cap 'shell))
              (or (efrit-sandbox--always-denied-p ctarget)
-                 (efrit-sandbox--always-denied-name-p target)))
+                 (efrit-sandbox--denied-name-p cap target)))
         (efrit-log 'warn "sandbox: %s on %s is always denied" cap ctarget)
         (signal 'efrit-sandbox-denied
                 (list (efrit-sandbox-request-create
@@ -1649,7 +1715,13 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
        ((when-let* ((vouch (and (fboundp 'efrit-review-confidence-take-grant)
                                 (efrit-review-confidence-take-grant cap ctarget))))
           (let ((scope (plist-get vouch :scope)))
-            (efrit-sandbox-grant cap (efrit-sandbox--suggest-target cap ctarget root) scope root)
+            ;; the reviewer judged this path, not the repository or
+            ;; directory a user's prompt would have widened it to: the
+            ;; grant covers what was vouched for and no more
+            (efrit-sandbox-grant cap (if (memq cap '(read write))
+                                         ctarget
+                                       (efrit-sandbox--suggest-target cap ctarget root))
+                                 scope root)
             (efrit-log 'info "sandbox: %s %s granted by the reviewer (%.2f: %s) for the %s (%s)"
                        cap (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget)
                        (plist-get vouch :confidence) (plist-get vouch :why) scope tool)
@@ -1713,9 +1785,13 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
           ;; what the user answered feeds the reviewer's confidence next
           ;; time, with the paired device that answered when it was not
           ;; this keyboard (efrit-sync)
+          ;; `a' in the menu widens the request to t: a blanket answer
+          ;; must not count as an answer about the narrow pattern (the
+          ;; history keeps no key for t).
           (when (and (fboundp 'efrit-grant-history-record)
                      (not (eq (efrit-sandbox-turn-answer) 'abort)))
-            (ignore-errors (efrit-grant-history-record cap ctarget scope nil
+            (ignore-errors (efrit-grant-history-record cap (if (eq (efrit-sandbox-request-target req) t) t ctarget)
+                                                       scope nil
                                                        (and (fboundp 'efrit-prompt-answered-by)
                                                             (efrit-prompt-answered-by)))))
           ;; q in the prompt: this tool is interrupted, the loop ends
@@ -1736,20 +1812,28 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
             (setq scope 'once))
           ;; An edited input applies to this run only, whatever scope
           ;; was chosen: the grant would cover the original line
-          (when (efrit-sandbox-request-edited req)
-            (efrit-sandbox--turn-set :edited (cons tool (efrit-sandbox-request-edited req)))
-            (when (memq scope '(session project)) (setq scope 'once)))
+          (when (and (efrit-sandbox-request-edited req) (memq scope '(session project)))
+            (setq scope 'once))
           (if (memq scope '(once session project))
               (progn
                 (efrit-sandbox-grant cap (efrit-sandbox-request-target req) scope root)
                 ;; The grant carries the suggested (possibly wider)
                 ;; target, so the re-check passes; a once grant is
                 ;; consumed by this re-check.
-                (or (efrit-sandbox-allowed-p cap ctarget root)
+                (or (and (efrit-sandbox-allowed-p cap ctarget root)
+                         ;; the edited input is kept for the tool only
+                         ;; now that the run is allowed: left on a
+                         ;; failed re-check it would replace the
+                         ;; model's next, unrelated input to the tool
+                         (progn
+                           (when (efrit-sandbox-request-edited req)
+                             (efrit-sandbox--turn-set :edited (cons tool (efrit-sandbox-request-edited req))))
+                           t))
                     ;; the user said yes and the grant still does not
                     ;; cover the target: an efrit bug (a canonical
                     ;; form mismatch), not the user's no; say so
                     (progn
+                      (efrit-sandbox--turn-set :edited nil)
                       (efrit-log 'warn "sandbox: %s granted for %s (%s) but %s is still not covered; the canonical forms differ"
                                  cap (efrit-sandbox-request-target req) scope ctarget)
                       (signal 'efrit-sandbox-denied
@@ -1778,7 +1862,7 @@ a refusal.  With `efrit-sandbox-enabled' nil, t."
   (if (not efrit-sandbox-enabled)
       t
     (let ((req (efrit-sandbox-request-create :cap cap :target target :tool tool :detail detail)))
-      (when (and (fboundp 'efrit-sandbox-question-turn-p) (efrit-sandbox-question-turn-p cap))
+      (when (efrit-sandbox-question-turn-p cap)
         (setf (efrit-sandbox-request-detail req)
               "the user asked a question this turn: answer it; do not change, run or evaluate anything")
         (signal 'efrit-sandbox-denied (list req)))

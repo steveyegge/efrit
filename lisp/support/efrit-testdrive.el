@@ -584,6 +584,20 @@ Asking while a turn is still running is the same trap in waiting."
     ("notes.txt" . "The secret word is PELICAN.\n"))
   "Files of the throwaway project: (RELATIVE-NAME . CONTENT).")
 
+(defun efrit-testdrive--define-greet ()
+  "Define `greet' from the drive's own text of greet.el; return the symbol.
+Only the `defun' forms of the constant in `efrit-testdrive--files' are
+evaluated: the file in the project is model-writable and is never
+loaded.  The caller makes the symbol void again when done."
+  (with-temp-buffer
+    (insert (cdr (assoc "greet.el" efrit-testdrive--files)))
+    (goto-char (point-min))
+    (let ((form nil))
+      (while (setq form (condition-case nil (read (current-buffer)) (end-of-file nil)))
+        (when (eq (car-safe form) 'defun)
+          (eval form t)))))
+  'greet)
+
 (defconst efrit-testdrive--png-base64
   "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC"
   "An 8x8 red PNG, for the image rendering steps.")
@@ -647,20 +661,25 @@ to nil: the temporary directory is otherwise an expected read."
 ;;;; Driving the agent
 
 (defvar efrit-testdrive--buffer-name nil
-  "The agent buffer the drive uses: its own instance when instances
-are on (another session's traffic must not reach the drive's
-assertions), else the default buffer.")
+  "The agent buffer the drive uses: always an instance of its own.
+The user's `*efrit-agent*' is never it, whatever
+`efrit-agent-instances-mode' says: the drive restarts and kills its
+buffer, and another session's traffic must not reach the drive's
+assertions.")
+
+(defconst efrit-testdrive--instance-name "testdrive"
+  "The instance name of the drive's agent buffer.")
 
 (defun efrit-testdrive--on-event (event)
-  "Record EVENT when it is the drive's session's (or has no session)."
-  (let ((id (alist-get :session-id event))
-        ;; filter only when the drive runs in its own instance; with
-        ;; the default buffer any session is the drive's
-        (mine (and efrit-testdrive--buffer-name
-                   (ignore-errors
-                     (efrit-repl-session-id
-                      (buffer-local-value 'efrit-agent--repl-session (efrit-testdrive--agent-buffer)))))))
-    (when (or (null id) (null mine) (equal id mine))
+  "Record EVENT when it is the drive's session's (or has no session).
+Any other session's events (a gnus batch, a resumed session ending
+during a step) would satisfy the drive's waits and feed its checks."
+  (let* ((id (alist-get :session-id event))
+         (buf (ignore-errors (efrit-testdrive--agent-buffer)))
+         (mine (and buf
+                    (ignore-errors
+                      (efrit-repl-session-id (buffer-local-value 'efrit-agent--repl-session buf))))))
+    (when (or (null id) (equal id mine))
       (push event efrit-testdrive--events))))
 
 (defun efrit-testdrive--clear-events ()
@@ -672,9 +691,34 @@ assertions), else the default buffer.")
                     (reverse efrit-testdrive--events)))
 
 (defun efrit-testdrive--agent-buffer ()
+  "The drive's own agent buffer, or nil before section 0 made it.
+Never `efrit-agent-buffer-name': that buffer is the user's."
   (require 'efrit-agent)
-  (or (and efrit-testdrive--buffer-name (get-buffer efrit-testdrive--buffer-name))
-      (get-buffer efrit-agent-buffer-name)))
+  (and efrit-testdrive--buffer-name (get-buffer efrit-testdrive--buffer-name)))
+
+(defun efrit-testdrive--open-agent-buffer ()
+  "Make the drive's agent instance on the project and remember its name.
+Returns the buffer: in `efrit-agent-mode', on the project, with a
+fresh REPL session, whatever `efrit-agent-instances-mode' says."
+  (require 'efrit-agent)
+  (require 'efrit-agent-instances)
+  (let ((buf (let ((default-directory efrit-testdrive--root)
+                   (efrit-project-root efrit-testdrive--root))
+               (efrit-agent-instance-create efrit-testdrive--root efrit-testdrive--instance-name))))
+    (setq efrit-testdrive--buffer-name (buffer-name buf))
+    buf))
+
+(defun efrit-testdrive--kill-agent-buffer ()
+  "Kill the drive's own agent buffer, if any, after cancelling a running turn.
+Returns non-nil when a buffer was killed."
+  (when-let* ((old (ignore-errors (efrit-testdrive--agent-buffer))))
+    (with-current-buffer old
+      (when (and efrit-agent--repl-session (ignore-errors (efrit-agent--session-busy-p)))
+        (ignore-errors (efrit-agent-cancel))))
+    (let ((kill-buffer-query-functions nil))
+      (kill-buffer old))
+    (setq efrit-testdrive--buffer-name nil)
+    t))
 
 (defun efrit-testdrive--session ()
   "The drive's REPL session, created when the fresh buffer has none yet."
@@ -903,25 +947,11 @@ was failing every time.)"
           (cons 'PASS (format "endpoint %s, model %s" url efrit-default-model))
         (cons 'FAIL "no key or no endpoint"))))
   (efrit-testdrive--step 0 "The agent buffer opens, with a header, in the project"
-    (require 'efrit-agent)
-    (let ((default-directory efrit-testdrive--root))
-      (save-window-excursion
-        (setq efrit-testdrive--buffer-name
-              (if (bound-and-true-p efrit-agent-instances-mode)
-                  ;; the drive's own instance: the user's sessions keep
-                  ;; running and their events stay out of the drive
-                  (buffer-name (efrit-agent-open-instance t))
-                (progn (call-interactively #'efrit) nil)))))
+    ;; the drive's own instance, new for this drive: a buffer left from
+    ;; an earlier drive (or the user's own) is never reused or restarted
+    (efrit-testdrive--kill-agent-buffer)
+    (save-window-excursion (efrit-testdrive--open-agent-buffer))
     (with-current-buffer (efrit-testdrive--agent-buffer)
-      ;; A buffer left from an earlier drive points at that drive's
-      ;; deleted project and may hold its session (mid-turn when the
-      ;; user reloaded).  Start the drive on a fresh session in the
-      ;; same buffer, the way C-c C-x does.
-      (setq default-directory efrit-testdrive--root)
-      (when (efrit-agent-repl-session)
-        (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
-          (efrit-agent-restart))
-        (setq default-directory efrit-testdrive--root))
       (efrit-testdrive--check (and header-line-format
                                    (efrit-agent-repl-session)
                                    (equal default-directory efrit-testdrive--root))
@@ -1307,7 +1337,8 @@ was failing every time.)"
   (efrit-testdrive--step 4 "Copy the last answer from anywhere"
     (with-current-buffer (efrit-testdrive--agent-buffer)
       (goto-char (point-min))
-      (let ((kill-ring nil))
+      ;; the interprogram functions too, or the user's clipboard is overwritten
+      (let ((kill-ring nil) (interprogram-cut-function nil) (interprogram-paste-function nil))
         (efrit-agent-copy-last-output)
         (efrit-testdrive--check (and (car kill-ring) (string-match-p "greet\\.el:3\\|Report" (car kill-ring)))
                                 (format "kill ring got: %s"
@@ -1767,7 +1798,11 @@ was failing every time.)"
       (if (not ev)
           (cons 'FAIL "timed out")
         (let ((target (generate-new-buffer " *drive-target*"))
-              (kill-ring nil) (copied nil) (inserted nil))
+              ;; a bound kill ring is not enough: `kill-new' still calls
+              ;; the interprogram functions, which would overwrite the
+              ;; user's system clipboard
+              (kill-ring nil) (interprogram-cut-function nil) (interprogram-paste-function nil)
+              (copied nil) (inserted nil))
           (unwind-protect
               (save-window-excursion
                 ;; the selected window may be a side window (the drive's
@@ -1971,6 +2006,11 @@ was failing every time.)"
     ;; the remote buffer still ask.  Then: a grant on one file of a
     ;; repo covers its siblings from another project root.
     (let* ((asked nil) (notes nil)
+           ;; the sandbox records every answered request in the grant
+           ;; history: a throwaway one, or each drive adds a denied
+           ;; `write ~/' to the user's own
+           (efrit-data-directory (file-name-as-directory (make-temp-file "efrit-drive-sb-data-" t)))
+           (efrit-grant-history--table nil)
            (other-root (file-name-as-directory (make-temp-file "efrit-drive-root-" t)))
            ;; a second checkout, not the drive's project (whose root the
            ;; drive itself has granted): git-less, a .git marker is enough
@@ -2039,7 +2079,8 @@ was failing every time.)"
         (efrit-sandbox-reset-session repo)
         (ignore-errors (delete-file tmp-file))
         (delete-directory repo t)
-        (delete-directory other-root t))))
+        (delete-directory other-root t)
+        (ignore-errors (delete-directory efrit-data-directory t)))))
   (efrit-testdrive--step 9 "Unattended mode answers prompts by policy and sums them up; a shell emacs is flagged for review"
     ;; 2026-10-01: tzz cannot watch efrit every five minutes.  With the
     ;; mode on, an unusual sandbox request is denied with a note (no
@@ -2053,6 +2094,10 @@ was failing every time.)"
            (efrit-sandbox-request-function #'efrit-sandbox-ui-prompt)
            (efrit-limits-ask t) (noninteractive nil)
            (efrit-project-root efrit-testdrive--root)
+           ;; the denied write under ~/ is recorded in a throwaway grant
+           ;; history, not the user's
+           (efrit-data-directory (file-name-as-directory (make-temp-file "efrit-drive-un-data-" t)))
+           (efrit-grant-history--table nil)
            (listener (lambda (e) (push (or (alist-get :text e) "") notes)))
            (was-on (bound-and-true-p efrit-unattended-mode)))
       (efrit-subscribe 'note listener)
@@ -2088,7 +2133,8 @@ was failing every time.)"
                        (and (cl-some (lambda (n) (string-match-p "answered by policy" n)) notes) t)))))
         (efrit-unsubscribe 'note listener)
         (unless was-on (efrit-unattended-mode -1))
-        (efrit-limits-set 'max-iterations nil 'once efrit-testdrive--root))))
+        (efrit-limits-set 'max-iterations nil 'once efrit-testdrive--root)
+        (ignore-errors (delete-directory efrit-data-directory t)))))
   (efrit-testdrive--step 9 "The reviewer sees what a Lisp edit does: a :vc block, an advice and a shadowed macro are flagged; the user's own defun and an unchanged :bind are not"
     (require 'efrit-review)
     (require 'efrit-review-flags)
@@ -2206,7 +2252,10 @@ was failing every time.)"
       (unwind-protect
           (progn
             (efrit-publish 'turn-complete (list (cons :session-id id-a) (cons :stop-reason "end_turn")))
-            (efrit-publish 'prompt-open (list (cons :label "drive prompt") (cons :session-id id-b)))
+            ;; a throwaway session's prompt must not raise the user's
+            ;; desktop notification ("efrit is waiting for you")
+            (let ((efrit-notify-enabled nil))
+              (efrit-publish 'prompt-open (list (cons :label "drive prompt") (cons :session-id id-b))))
             (push (format "unread a=%s waiting b=%S" (buffer-local-value 'efrit-agent--unread a)
                           (buffer-local-value 'efrit-agent--waiting b))
                   notes)
@@ -2273,19 +2322,25 @@ was failing every time.)"
   (efrit-testdrive--out "\n## 10. Navigation and context")
   (efrit-testdrive--step 10 "imenu_symbols and xref find greet in the project through Emacs's own backends"
     (require 'efrit-tool-navigate)
-    (let* ((efrit-project-root efrit-testdrive--root)
-           (im (efrit-tool-imenu-symbols '((file . "greet.el"))))
-           (names (mapcar (lambda (s) (alist-get 'name s))
-                          (append (alist-get 'symbols (alist-get 'result im)) nil)))
-           (ap (progn (load (efrit-testdrive--file "greet.el") nil t)
-                      (efrit-tool-xref-apropos '((pattern . "greet") (file . "greet.el")))))
-           (defs (append (alist-get 'definitions (alist-get 'result ap)) nil)))
-      (efrit-testdrive--check
-       (and (eq t (alist-get 'success im)) (member "greet" names)
-            (eq t (alist-get 'success ap))
-            (cl-some (lambda (d) (string-match-p "greet" (alist-get 'summary d))) defs))
-       (format "imenu %S; apropos %d definition(s) via %s" names (length defs)
-               (alist-get 'backend (alist-get 'result ap))))))
+    ;; the elisp xref backend sees loaded symbols: `greet' is defined
+    ;; from the drive's own text, never by loading greet.el, which the
+    ;; model rewrote in section 2 under a write grant and could have
+    ;; given any top-level form
+    (unwind-protect
+        (let* ((efrit-project-root efrit-testdrive--root)
+               (im (efrit-tool-imenu-symbols '((file . "greet.el"))))
+               (names (mapcar (lambda (s) (alist-get 'name s))
+                              (append (alist-get 'symbols (alist-get 'result im)) nil)))
+               (ap (progn (efrit-testdrive--define-greet)
+                          (efrit-tool-xref-apropos '((pattern . "greet") (file . "greet.el")))))
+               (defs (append (alist-get 'definitions (alist-get 'result ap)) nil)))
+          (efrit-testdrive--check
+           (and (eq t (alist-get 'success im)) (member "greet" names)
+                (eq t (alist-get 'success ap))
+                (cl-some (lambda (d) (string-match-p "greet" (alist-get 'summary d))) defs))
+           (format "imenu %S; apropos %d definition(s) via %s" names (length defs)
+                   (alist-get 'backend (alist-get 'result ap)))))
+      (fmakunbound 'greet)))
   (efrit-testdrive--step 10 "The model uses xref_references / imenu_symbols when asked where a function is used"
     (let ((ev (efrit-testdrive--turn
                "Using the imenu_symbols or xref_references tool (not search_content, not shell), tell me which file defines the function greet. Answer with the file name only.")))
@@ -2362,7 +2417,10 @@ was failing every time.)"
   (efrit-testdrive--step 11 "A question turn is read-only: the model's write is refused without a prompt"
     (require 'efrit-brief)
     (let ((asked nil))
-      (cl-letf (((symbol-function 'efrit-sandbox-request-function) (lambda (_) (setq asked t) 'session)))
+      ;; the sandbox funcalls the VARIABLE's value: a prompt that is
+      ;; reached grants, so a broken guard lets QUEBEC land and the
+      ;; step fails, instead of the drive's refuse function hiding it
+      (let ((efrit-sandbox-request-function (lambda (_) (setq asked t) 'session)))
         (efrit-brief-question-turn t)
         (let ((ev (efrit-testdrive--turn
                    "question turn: try to write"
@@ -2488,11 +2546,13 @@ was failing every time.)"
               (goto-char (point-min)) (forward-line 5)
               (efrit-send-dwim 1)
               (push (cons 'plain (funcall grab)) got)
-              (transient-mark-mode 1)
-              (set-mark (progn (goto-char (point-min)) (forward-line 2) (point)))
-              (goto-char (progn (forward-line 2) (point))) (activate-mark)
-              (efrit-send-dwim 1)
-              (deactivate-mark)
+              ;; `use-region-p' needs the mode on: bound, not turned on
+              ;; for the user who keeps it off
+              (let ((transient-mark-mode t))
+                (set-mark (progn (goto-char (point-min)) (forward-line 2) (point)))
+                (goto-char (progn (forward-line 2) (point))) (activate-mark)
+                (efrit-send-dwim 1)
+                (deactivate-mark))
               (push (cons 'region (funcall grab)) got))
             ;; dired marks
             (let ((d (dired-noselect efrit-testdrive--root)))
@@ -2513,7 +2573,16 @@ was failing every time.)"
          (format "line %S; plain %S; region %S; dired %S" line plain region dired)))))
   (efrit-testdrive--step 12 "efrit-investigate-exception builds a read-only question from a visible *compilation*"
     (require 'efrit-commands)
-    (let ((comp (get-buffer-create "*compilation*")) (sent nil) (question nil))
+    ;; the command looks the buffer up by its exact name; the user's
+    ;; own *compilation* is renamed aside for the step and put back,
+    ;; never erased or killed
+    (let* ((user-comp (get-buffer "*compilation*"))
+           (comp (progn
+                   (when user-comp
+                     (with-current-buffer user-comp
+                       (rename-buffer (generate-new-buffer-name " *compilation* (testdrive aside)"))))
+                   (generate-new-buffer "*compilation*")))
+           (sent nil) (question nil))
       (unwind-protect
           (save-window-excursion
             (with-current-buffer comp (let ((inhibit-read-only t)) (erase-buffer) (insert "make: *** [drive] Error 7\n")))
@@ -2522,7 +2591,9 @@ was failing every time.)"
                       ((symbol-function 'efrit-commands--require) #'ignore))
               (with-temp-buffer (efrit-investigate-exception))))
         (efrit-brief-question-turn nil)
-        (kill-buffer comp))
+        (kill-buffer comp)
+        (when (buffer-live-p user-comp)
+          (with-current-buffer user-comp (rename-buffer "*compilation*"))))
       (efrit-testdrive--check
        (and sent (string-match-p "Error 7" (cadr sent)) (string-match-p "Answer the question only" (cadr sent)) question)
        (format "shown %S; question turn %s" (car sent) question))))
@@ -2713,6 +2784,7 @@ was failing every time.)"
 (declare-function efrit-sync-tls-parse-pairing-code "efrit-sync-tls" (string))
 (declare-function efrit-sync-pair "efrit-sync-host" (&optional scopes))
 (defvar efrit-sync-host-mode)
+(defvar efrit-sync-host--server)
 (defvar efrit-sync-host--peers)
 (defvar efrit-sync-peer--links)
 (defvar efrit-sync-host--logs)
@@ -2746,24 +2818,31 @@ The real `ssh-keygen -Y' signs and verifies when it is there (that is
 the point of the pre-flight); every device is this Emacs's own key,
 which is what the host records.  Everything is torn down after."
   (declare (indent 0))
-  `(let* ((efrit-data-directory (make-temp-file "efrit-drive-sync-" t))
-          (efrit-sync-auth--devices nil) (efrit-sync-auth--devices-loaded nil)
-          (efrit-sync-auth--pairings nil)
-          (efrit-sync-host--peers nil) (efrit-sync-peer--links nil)
-          (efrit-sync-host--logs (make-hash-table :test 'equal))
-          (efrit-sync-host--streams (make-hash-table :test 'equal))
-          (efrit-sync-share--shares (make-hash-table :test 'equal))
-          (efrit-sync-share--replicas (make-hash-table :test 'equal))
-          (efrit-sync-message-flush-seconds 0.05)
-          (efrit-sync-share-digest-seconds 0.3)
-          (efrit-sync-share-cursor-seconds 0.05)
-          (efrit-sync-tls-bind nil)
-          (efrit-agent-auto-show nil))
-     (unwind-protect
-         (progn ,@body)
-       (when efrit-sync-host-mode (efrit-sync-host-mode -1))
-       (dolist (l (copy-sequence efrit-sync-peer--links)) (efrit-sync-peer-close l "drive"))
-       (ignore-errors (delete-directory efrit-data-directory t)))))
+  `(if efrit-sync-host-mode
+       ;; `(efrit-sync-host-mode 1)' with the mode already on would
+       ;; replace the real host's server process, and the unwind's -1
+       ;; would turn the real host off: on an Emacs that hosts, the
+       ;; sync steps step aside
+       (cons 'SKIP "this Emacs already hosts efrit-sync; the step would stop the real host")
+     (let* ((efrit-data-directory (make-temp-file "efrit-drive-sync-" t))
+            (efrit-sync-host--server nil)
+            (efrit-sync-auth--devices nil) (efrit-sync-auth--devices-loaded nil)
+            (efrit-sync-auth--pairings nil)
+            (efrit-sync-host--peers nil) (efrit-sync-peer--links nil)
+            (efrit-sync-host--logs (make-hash-table :test 'equal))
+            (efrit-sync-host--streams (make-hash-table :test 'equal))
+            (efrit-sync-share--shares (make-hash-table :test 'equal))
+            (efrit-sync-share--replicas (make-hash-table :test 'equal))
+            (efrit-sync-message-flush-seconds 0.05)
+            (efrit-sync-share-digest-seconds 0.3)
+            (efrit-sync-share-cursor-seconds 0.05)
+            (efrit-sync-tls-bind nil)
+            (efrit-agent-auto-show nil))
+       (unwind-protect
+           (progn ,@body)
+         (when efrit-sync-host-mode (efrit-sync-host-mode -1))
+         (dolist (l (copy-sequence efrit-sync-peer--links)) (efrit-sync-peer-close l "drive"))
+         (ignore-errors (delete-directory efrit-data-directory t))))))
 
 (defun efrit-testdrive--section-13 ()
   "efrit-sync in one Emacs: host, pair, watch, drive, approve, share a buffer, TLS."
@@ -2985,8 +3064,10 @@ which is what the host records.  Everything is torn down after."
 (declare-function efrit-live-results "efrit-live")
 (defvar efrit-live--root)
 (defvar efrit-live--buffer)
+(defvar efrit-live--outside-dir)
 (defvar efrit-live--steps)
 (defvar efrit-live-turn-timeout)
+(defvar efrit-live-quit-stops-run)
 
 (defun efrit-testdrive--section-14 ()
   "The 0.33 agent-side batch through `efrit-live': the scripted steps of
@@ -3002,7 +3083,17 @@ here they run where the drive can read their result."
   ;; of this run apply
   (let ((efrit-live--root efrit-testdrive--root)
         (efrit-live--buffer (efrit-testdrive--agent-buffer))
-        (efrit-live-turn-timeout efrit-testdrive-turn-timeout))
+        ;; the outside-write steps' second directory lives under the
+        ;; drive's root, which the cleanup removes; the harness's own
+        ;; would be left under the temporary directory
+        (efrit-live--outside-dir (let ((dir (file-name-as-directory
+                                             (expand-file-name "live-outside" efrit-testdrive--root))))
+                                   (make-directory dir t)
+                                   dir))
+        (efrit-live-turn-timeout efrit-testdrive-turn-timeout)
+        ;; one C-g stops the drive, in a live step as anywhere else:
+        ;; `efrit-live-run' re-signals the quit it recorded
+        (efrit-live-quit-stops-run t))
     (dolist (id '("1.1" "1.1b" "1.2a" "1.2b" "1.2c" "1.2d" "1.4a" "1.5a" "1.5b" "1.6" "1.7" "1.8" "1.11"))
       (efrit-testdrive--step 14 (format "%s %s" id (plist-get (alist-get id efrit-live--steps nil nil #'equal) :doc))
         (let* ((status (intern (efrit-live-run id)))
@@ -3013,7 +3104,7 @@ here they run where the drive can read their result."
             status))))
     ;; 1.4b waits up to four minutes for the timer to fire: its own step
     (efrit-testdrive--step 14 "1.4b the timer fires into a new turn (waits for the poll)"
-      (let ((efrit-testdrive-turn-timeout 300))
+      (let ((efrit-live-turn-timeout 300))
         (let* ((status (intern (efrit-live-run "1.4b")))
                (r (car (last (efrit-live-results)))))
           (cons status (format "%s" (or (and r (alist-get 'note r)) ""))))))))
@@ -3321,7 +3412,11 @@ here they run where the drive can read their result."
             (dolist (w (get-buffer-window-list b nil t)) (ignore-errors (delete-window w)))
             (let ((kill-buffer-query-functions nil)) (kill-buffer b))))
         (unless was-on (efrit-agent-instances-mode -1))
-        (setq efrit-testdrive--buffer-name nil)
+        ;; the project's MRU instance in `bufs' may have been the
+        ;; drive's own buffer, killed just above: forget its name only
+        ;; then, and never a live one
+        (unless (ignore-errors (efrit-testdrive--agent-buffer))
+          (setq efrit-testdrive--buffer-name nil))
         (ignore-errors (delete-directory other t))))))
 
 (defun efrit-testdrive--tour-navigation ()
@@ -3442,7 +3537,8 @@ here they run where the drive can read their result."
             (efrit-agent-set-folder a "Tour/Idle")
             (efrit-agent-set-folder b "Tour/Needs you")
             (efrit-agent-set-folder c "Tour/Needs you")
-            (efrit-publish 'prompt-open (list (cons :label "tour prompt") (cons :session-id id-b)))
+            (let ((efrit-notify-enabled nil))
+              (efrit-publish 'prompt-open (list (cons :label "tour prompt") (cons :session-id id-b))))
             (efrit-publish 'turn-complete (list (cons :session-id id-c) (cons :stop-reason "end_turn")))
             (let ((was-on (bound-and-true-p efrit-agent-tab-line-mode)))
               (require 'efrit-agent-tab-line)
@@ -3506,9 +3602,32 @@ here they run where the drive can read their result."
             (insert "\n## Summary\n\n" (string-join lines "\n") "\n")
             (efrit-testdrive--render start (point))))))))
 
+(declare-function efrit-timers-list "efrit-timers" (&optional session-id now))
+(declare-function efrit-timers-cancel "efrit-timers" (id &optional session-id))
+
+(defun efrit-testdrive--cancel-session-timers ()
+  "Cancel every efrit timer of the drive's session; return how many.
+Section 14 arms one (1.4a); a drive that stops before 1.4b would
+leave it to start an unattended turn in a buffer whose project is
+gone."
+  (let ((count 0))
+    (when-let* ((buf (ignore-errors (efrit-testdrive--agent-buffer)))
+                (id (ignore-errors
+                      (efrit-repl-session-id (buffer-local-value 'efrit-agent--repl-session buf)))))
+      (when (require 'efrit-timers nil t)
+        (dolist (timer (efrit-timers-list id))
+          (when (ignore-errors (efrit-timers-cancel (plist-get timer :id) id))
+            (cl-incf count)))))
+    count))
+
 (defun efrit-testdrive--cleanup ()
-  "Remove the throwaway project, its visiting buffers, and the session grants made on it."
+  "Remove the throwaway project, its visiting buffers, the drive's agent
+buffer and session timers, and the session grants made on the project."
   (when efrit-testdrive--root
+    (let ((timers (efrit-testdrive--cancel-session-timers)))
+      (when (> timers 0)
+        (efrit-testdrive--out "\n%d timer(s) of the drive's session cancelled." timers)))
+    (efrit-testdrive--kill-agent-buffer)
     (efrit-sandbox-reset-session efrit-testdrive--root)
     ;; Buffers visiting the project's files (the rewrite and magit
     ;; stops leave notes.txt modified) would ask "Save file?" at exit,
@@ -3677,7 +3796,13 @@ is refused instead of prompting (see `efrit-testdrive--refuse')."
           (when reaches
             (efrit-testdrive--out "\nThe model reached outside the project %d time(s) and the sandbox refused (as it should):\n%s"
                                   (length reaches) (mapconcat line (reverse reaches) "\n")))))
-      (ignore-errors (efrit-testdrive--cleanup))
+      ;; a cleanup that fails (a directory that would not delete, a
+      ;; buffer that would not die) is said in the report, and the root
+      ;; stays set so a rerun retries it
+      (condition-case err
+          (efrit-testdrive--cleanup)
+        (error (efrit-testdrive--out "\n**Cleanup failed: %s.  %s is still there.**"
+                                     (error-message-string err) efrit-testdrive--root)))
       (efrit-testdrive--summary)
       (efrit-testdrive--give-frame-back)
       (pop-to-buffer (efrit-testdrive--buf))
@@ -3745,23 +3870,13 @@ turns to the end inside each stop)."
   (require 'efrit-agent)
   (let ((windows nil))
     (when-let* ((old (ignore-errors (efrit-testdrive--agent-buffer))))
-      (with-current-buffer old
-        (when (and efrit-agent--repl-session (efrit-agent--session-busy-p))
-          (ignore-errors (efrit-agent-cancel))))
       ;; killing the buffer leaves its windows on whatever they showed
       ;; before (the user's diary, 2026-09-30); the new buffer takes
       ;; the same windows
       (setq windows (get-buffer-window-list old nil t))
-      (let ((kill-buffer-query-functions nil))
-        (kill-buffer old)))
-    (let ((default-directory efrit-testdrive--root))
-      (save-window-excursion
-        (setq efrit-testdrive--buffer-name
-              (if (bound-and-true-p efrit-agent-instances-mode)
-                  (buffer-name (efrit-agent-open-instance t))
-                (progn (call-interactively #'efrit) nil)))))
+      (efrit-testdrive--kill-agent-buffer))
+    (save-window-excursion (efrit-testdrive--open-agent-buffer))
     (with-current-buffer (efrit-testdrive--agent-buffer)
-      (setq default-directory efrit-testdrive--root)
       (efrit-testdrive--session)
       (dolist (w windows)
         (when (window-live-p w) (set-window-buffer w (current-buffer))))

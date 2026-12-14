@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 
 ;; Author: Ted Zlatanov <tzz@lifelogs.com>
-;; Version: 0.35.19
+;; Version: 0.36.0
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -69,11 +69,12 @@
   :group 'efrit-agent
   :prefix "efrit-agent-header-")
 
-(defcustom efrit-agent-header-style
-  (if (and (display-graphic-p) (image-type-available-p 'svg)) 'graphical 'text)
+(defcustom efrit-agent-header-style 'graphical
   "How the agent buffer header is drawn.
-`graphical' is a two-line SVG with an icon; `text' is the one-line
-propertized string; `none' hides the header."
+`graphical' is a two-line SVG with an icon, drawn where the frame can
+show it and as the one-line text header elsewhere (decided per
+render, so a daemon's later GUI frames get the SVG); `text' is the
+one-line propertized string; `none' hides the header."
   :type '(choice (const graphical) (const text) (const none))
   :group 'efrit-agent-header)
 
@@ -385,12 +386,17 @@ and `textLength' merely keeps each run inside its cell."
 (defun efrit-agent-svg--place-spinners (svg font-size)
   "Draw the arc for every tspan in SVG that carries `efrit-spinner'.
 The tspan's absolute x is the arc's left edge; the arc is a FONT-SIZE
-square centred on the letters beside it (baseline minus ~0.35em)."
+square centred on the letters beside it (baseline minus ~0.35em).
+The attribute is removed once read: `svg-print' writes attributes
+unescaped, and the slot holds the status word, which for a failed
+turn carries the error text, quotes and all (a `\"' there broke the
+whole header image)."
   (dolist (row (dom-by-tag svg 'text))
     (let ((y (string-to-number (format "%s" (dom-attr row 'y)))))
       (dolist (child (dom-children row))
         (when (and (consp child) (eq (dom-tag child) 'tspan))
           (when-let* ((spin (dom-attr child 'efrit-spinner)))
+            (dom-set-attributes child (assq-delete-all 'efrit-spinner (dom-attributes child)))
             (let* ((x (string-to-number (format "%s" (dom-attr child 'x))))
                    (size font-size)
                    (frame (efrit-agent-spinner--svg size (nth 1 spin) (nth 2 spin)

@@ -122,17 +122,28 @@ past their ends, so a gap always comes."
 (defvar-local efrit-crdt--applying nil
   "Non-nil while a remote op is applied: the change hooks stand down.")
 
+;; A major-mode change (`M-x text-mode', `revert-buffer') runs
+;; `kill-all-local-variables': the ids in the text survive it, so the
+;; replica's site, op function and hooks must too, or the buffer goes
+;; on looking shared while nothing it types is sent.
+(dolist (v '(efrit-crdt-site efrit-crdt-op-function efrit-crdt--pending))
+  (put v 'permanent-local t))
+
 (defun efrit-crdt--block-at (pos)
   "The block of the character at POS, or nil."
   (get-text-property pos 'efrit-crdt-id))
 
+;; The limits are the whole buffer, not the accessible part: a run
+;; that crosses a narrowing boundary is still one run.
+
 (defun efrit-crdt--run-start (pos)
   "Where the run of the character at POS starts."
-  (or (previous-single-property-change (1+ pos) 'efrit-crdt-id nil (point-min)) (point-min)))
+  (or (previous-single-property-change (1+ pos) 'efrit-crdt-id nil 1) 1))
 
 (defun efrit-crdt--run-end (pos)
   "One past the run of the character at POS."
-  (or (next-single-property-change pos 'efrit-crdt-id nil (point-max)) (point-max)))
+  (let ((end (1+ (buffer-size))))
+    (or (next-single-property-change pos 'efrit-crdt-id nil end) end)))
 
 (defun efrit-crdt--offset-at (pos)
   "The offset of the character at POS within its block."
@@ -170,44 +181,46 @@ between LEFT-BLOCK's last and POS may be new text without ids yet."
 EXACT non-nil means the character at POS has ID; otherwise POS is
 where a character with ID would go.  HINT is a position to start the
 walk from (the sender's), any position is fine."
-  (if (= (point-min) (point-max))
-      (cons (point-min) nil)
-    (let* ((pos (min (max (or hint (point-min)) (point-min)) (1- (point-max))))
-           (run-start (efrit-crdt--run-start pos))
-           (done nil) (result nil))
-      (while (not done)
-        (let* ((block (efrit-crdt--block-at run-start))
-               (run-end (efrit-crdt--run-end run-start))
-               (base (efrit-crdt-block-base block))
-               (start (efrit-crdt-block-start block))
-               (len (- run-end run-start))
-               (first (efrit-crdt-make-id base start))
-               (next-first (and (< run-end (point-max)) (efrit-crdt-id-at run-end))))
-          (cond
-           ((efrit-crdt-id< id first)
-            (if (= run-start (point-min))
-                (setq done t result (cons (point-min) nil))
-              (setq run-start (efrit-crdt--run-start (1- run-start)))))
-           ((and next-first (not (efrit-crdt-id< id next-first)))
-            (setq run-start run-end))
-           (t
-            ;; first <= id < next-first: inside this run's span
-            (let ((nb (length base)))
-              (setq done t
-                    result
-                    (if (and (> (length id) nb)
-                             (cl-every #'= base (substring id 0 nb)))
-                        (let ((k (aref id nb)))
-                          (cond
-                           ;; the same base, an offset in the run: the character itself
-                           ((and (= (length id) (1+ nb)) (< k (+ start len)))
-                            (cons (+ run-start (- k start)) t))
-                           ;; a longer id below char k+1: between characters k and k+1
-                           ((and (> (length id) (1+ nb)) (< k (+ start len)))
-                            (cons (+ run-start (- k start) 1) nil))
-                           (t (cons run-end nil))))
-                      (cons run-end nil))))))))
-      result)))
+  (save-restriction
+    (widen)
+    (if (= (point-min) (point-max))
+        (cons (point-min) nil)
+      (let* ((pos (min (max (or hint (point-min)) (point-min)) (1- (point-max))))
+             (run-start (efrit-crdt--run-start pos))
+             (done nil) (result nil))
+        (while (not done)
+          (let* ((block (efrit-crdt--block-at run-start))
+                 (run-end (efrit-crdt--run-end run-start))
+                 (base (efrit-crdt-block-base block))
+                 (start (efrit-crdt-block-start block))
+                 (len (- run-end run-start))
+                 (first (efrit-crdt-make-id base start))
+                 (next-first (and (< run-end (point-max)) (efrit-crdt-id-at run-end))))
+            (cond
+             ((efrit-crdt-id< id first)
+              (if (= run-start (point-min))
+                  (setq done t result (cons (point-min) nil))
+                (setq run-start (efrit-crdt--run-start (1- run-start)))))
+             ((and next-first (not (efrit-crdt-id< id next-first)))
+              (setq run-start run-end))
+             (t
+              ;; first <= id < next-first: inside this run's span
+              (let ((nb (length base)))
+                (setq done t
+                      result
+                      (if (and (> (length id) nb)
+                               (cl-every #'= base (substring id 0 nb)))
+                          (let ((k (aref id nb)))
+                            (cond
+                             ;; the same base, an offset in the run: the character itself
+                             ((and (= (length id) (1+ nb)) (< k (+ start len)))
+                              (cons (+ run-start (- k start)) t))
+                             ;; a longer id below char k+1: between characters k and k+1
+                             ((and (> (length id) (1+ nb)) (< k (+ start len)))
+                              (cons (+ run-start (- k start) 1) nil))
+                             (t (cons run-end nil))))
+                        (cons run-end nil))))))))
+        result))))
 
 ;;;; Local edits
 
@@ -229,13 +242,19 @@ walk from (the sender's), any position is fine."
 ;; these two becomes a `desync' op instead, which the owner answers
 ;; with a re-sync.
 
+;; Both hooks widen: a narrowed buffer (`C-x n s', `narrow-to-defun')
+;; must not cut a run at the restriction, or the ids of the first run
+;; inside it come out wrong and peers delete other text.
+
 (defun efrit-crdt--before-change (beg end)
   (unless (or efrit-crdt--applying (not efrit-crdt-site))
-    (setq efrit-crdt--pending
-          (when (> end beg)
-            (condition-case err
-                (list beg end (efrit-crdt--runs beg end))
-              (error (list beg end nil (error-message-string err))))))))
+    (save-restriction
+      (widen)
+      (setq efrit-crdt--pending
+            (when (> end beg)
+              (condition-case err
+                  (list beg end (efrit-crdt--runs beg end))
+                (error (list beg end nil (error-message-string err)))))))))
 
 (defun efrit-crdt--after-change (beg end old-len)
   (unless (or efrit-crdt--applying (not efrit-crdt-site))
@@ -243,7 +262,8 @@ walk from (the sender's), any position is fine."
           (ops nil))
       (setq efrit-crdt--pending nil)
       (condition-case err
-          (progn
+          (save-restriction
+            (widen)
             (when (> old-len 0)
               (let ((runs (efrit-crdt--pending-runs pending beg old-len)))
                 (if runs
@@ -256,6 +276,8 @@ walk from (the sender's), any position is fine."
               (dolist (op (nreverse ops))
                 (funcall efrit-crdt-op-function op))))
         (error (efrit-crdt--desync (error-message-string err)))))))
+(put 'efrit-crdt--before-change 'permanent-local-hook t)
+(put 'efrit-crdt--after-change 'permanent-local-hook t)
 
 (defun efrit-crdt--pending-runs (pending beg old-len)
   "The id runs of the OLD-LEN characters that went at BEG, from PENDING.
@@ -396,14 +418,27 @@ must run outside this form, on the real list."
 Returns `applied', or `stale' when nothing changed (a duplicate
 insert, a delete of ids already gone)."
   (let ((kind (cdr (assoc "op" op))))
-    (pcase kind
-      ("insert" (efrit-crdt--remote-insert (efrit-crdt--vector (cdr (assoc "id" op)))
-                                           (cdr (assoc "text" op)) (cdr (assoc "hint" op))))
-      ("delete" (efrit-crdt--remote-delete (cdr (assoc "ids" op)) (cdr (assoc "hint" op))))
-      (_ (signal 'efrit-crdt-desync (list "unknown op" kind))))))
+    (save-restriction
+      (widen)
+      (pcase kind
+        ("insert" (efrit-crdt--remote-insert (efrit-crdt--vector (cdr (assoc "id" op)))
+                                             (cdr (assoc "text" op)) (cdr (assoc "hint" op))))
+        ("delete" (efrit-crdt--remote-delete (cdr (assoc "ids" op)) (cdr (assoc "hint" op))))
+        (_ (signal 'efrit-crdt-desync (list "unknown op" kind)))))))
+
+(defun efrit-crdt--word-p (word)
+  "Non-nil when WORD is one an id may hold: a fixnum below `efrit-crdt-word-max'."
+  (and (fixnump word) (<= 0 word) (< word efrit-crdt-word-max)))
 
 (defun efrit-crdt--vector (v)
-  (cond ((vectorp v) v) ((listp v) (vconcat v)) (t (signal 'efrit-crdt-desync (list "bad id" v)))))
+  "V from the wire as an id vector, or `efrit-crdt-desync'.
+An id is at least a digit, a site and an offset, every one a word; a
+string or an oversized number in it would sort in, stay in the text
+and break the next local edit beside it."
+  (let ((id (cond ((vectorp v) v) ((listp v) (vconcat v)))))
+    (unless (and id (>= (length id) 3) (cl-every #'efrit-crdt--word-p id))
+      (signal 'efrit-crdt-desync (list "bad id" v)))
+    id))
 
 (defun efrit-crdt--remote-insert (id text hint)
   (let* ((found (efrit-crdt-position-of id hint))
@@ -443,6 +478,10 @@ Only characters whose ids match go; ids not found are skipped."
              (base (efrit-crdt-id-base id))
              (first-offset (efrit-crdt-id-offset id))
              (k 0))
+        ;; the length bounds a walk over the buffer per missing id, and
+        ;; it comes from the wire: a run never exceeds one block
+        (unless (and (fixnump len) (< 0 len) (<= len efrit-crdt-word-max))
+          (signal 'efrit-crdt-desync (list "bad run length" len)))
         (while (< k len)
           (let* ((target (efrit-crdt-make-id base (+ first-offset k)))
                  (found (efrit-crdt-position-of target hint)))
@@ -480,42 +519,50 @@ Only characters whose ids match go; ids not found are skipped."
 ;;;; Snapshots
 
 (defun efrit-crdt-dump ()
-  "The buffer as runs: a vector of [ID LEN OPEN TEXT], ID the run's first id."
-  (let ((out nil) (pos (point-min)))
-    (while (< pos (point-max))
-      (let* ((block (efrit-crdt--block-at pos))
-             (end (efrit-crdt--run-end pos)))
-        (unless block (signal 'efrit-crdt-desync (list "text without an id" pos)))
-        (push (vector (efrit-crdt-make-id (efrit-crdt-block-base block) (efrit-crdt--offset-at pos))
-                      (- end pos) (if (efrit-crdt-block-open block) t :false)
-                      (buffer-substring-no-properties pos end))
-              out)
-        (setq pos end)))
-    (vconcat (nreverse out))))
+  "The buffer as runs: a vector of [ID LEN OPEN TEXT], ID the run's first id.
+The whole buffer, narrowed or not: a snapshot of the accessible part
+would never match the replicas' digests."
+  (save-restriction
+    (widen)
+    (let ((out nil) (pos (point-min)))
+      (while (< pos (point-max))
+        (let* ((block (efrit-crdt--block-at pos))
+               (end (efrit-crdt--run-end pos)))
+          (unless block (signal 'efrit-crdt-desync (list "text without an id" pos)))
+          (push (vector (efrit-crdt-make-id (efrit-crdt-block-base block) (efrit-crdt--offset-at pos))
+                        (- end pos) (if (efrit-crdt-block-open block) t :false)
+                        (buffer-substring-no-properties pos end))
+                out)
+          (setq pos end)))
+      (vconcat (nreverse out)))))
 
 (defun efrit-crdt-load (runs)
   "Replace the buffer's text and ids with RUNS (from `efrit-crdt-dump', or parsed JSON).
 Point stays at the same offset when it can; undo is not recorded."
   (let ((where (point)))
-    (efrit-crdt--as-remote
-      (erase-buffer)
-      (dolist (run (append runs nil))
-        (let* ((run (append run nil))
-               (id (efrit-crdt--vector (nth 0 run)))
-               (text (nth 3 run))
-               (open (eq (nth 2 run) t))
-               (start (point)))
-          (insert text)
-          (efrit-crdt--set-block start (point) (efrit-crdt-block--make :base (efrit-crdt-id-base id)
-                                                                      :start (efrit-crdt-id-offset id)
-                                                                      :open open)))))
-    (setq buffer-undo-list nil)
-    (goto-char (min where (point-max)))))
+    (save-restriction
+      (widen)
+      (efrit-crdt--as-remote
+        (erase-buffer)
+        (dolist (run (append runs nil))
+          (let* ((run (append run nil))
+                 (id (efrit-crdt--vector (nth 0 run)))
+                 (text (nth 3 run))
+                 (open (eq (nth 2 run) t))
+                 (start (point)))
+            (insert text)
+            (efrit-crdt--set-block start (point) (efrit-crdt-block--make :base (efrit-crdt-id-base id)
+                                                                        :start (efrit-crdt-id-offset id)
+                                                                        :open open)))))
+      (setq buffer-undo-list nil)
+      (goto-char (min where (point-max))))))
 
 (defun efrit-crdt-digest ()
   "A short digest of the text: replicas with the same digest hold the same text."
-  (format "%d:%s" (buffer-size)
-          (substring (secure-hash 'sha1 (buffer-substring-no-properties (point-min) (point-max))) 0 20)))
+  (save-restriction
+    (widen)
+    (format "%d:%s" (buffer-size)
+            (substring (secure-hash 'sha1 (buffer-substring-no-properties (point-min) (point-max))) 0 20))))
 
 ;;;; Attaching
 
@@ -524,15 +571,17 @@ Point stays at the same offset when it can; undo is not recorded."
 Text already there gets ids of SITE's own.  Returns the buffer."
   (with-current-buffer (or buffer (current-buffer))
     (setq efrit-crdt-site site)
-    (efrit-crdt--as-remote
-      (with-silent-modifications
-        (remove-list-of-text-properties (point-min) (point-max) '(efrit-crdt-id)))
-      (let ((pos (point-min)) (low nil))
-        (while (< pos (point-max))
-          (let* ((end (min (point-max) (+ pos efrit-crdt-block-max)))
-                 (id (efrit-crdt-generate-id low nil site)))
-            (efrit-crdt--set-block pos end (efrit-crdt-block--make :base (efrit-crdt-id-base id) :start 0 :open t))
-            (setq low (efrit-crdt-id-at (1- end)) pos end)))))
+    (save-restriction
+      (widen)
+      (efrit-crdt--as-remote
+        (with-silent-modifications
+          (remove-list-of-text-properties (point-min) (point-max) '(efrit-crdt-id)))
+        (let ((pos (point-min)) (low nil))
+          (while (< pos (point-max))
+            (let* ((end (min (point-max) (+ pos efrit-crdt-block-max)))
+                   (id (efrit-crdt-generate-id low nil site)))
+              (efrit-crdt--set-block pos end (efrit-crdt-block--make :base (efrit-crdt-id-base id) :start 0 :open t))
+              (setq low (efrit-crdt-id-at (1- end)) pos end))))))
     (add-hook 'before-change-functions #'efrit-crdt--before-change nil t)
     (add-hook 'after-change-functions #'efrit-crdt--after-change nil t)
     (current-buffer)))
@@ -550,8 +599,10 @@ Text already there gets ids of SITE's own.  Returns the buffer."
   (with-current-buffer (or buffer (current-buffer))
     (remove-hook 'before-change-functions #'efrit-crdt--before-change t)
     (remove-hook 'after-change-functions #'efrit-crdt--after-change t)
-    (with-silent-modifications
-      (remove-list-of-text-properties (point-min) (point-max) '(efrit-crdt-id)))
+    (save-restriction
+      (widen)
+      (with-silent-modifications
+        (remove-list-of-text-properties (point-min) (point-max) '(efrit-crdt-id))))
     (setq efrit-crdt-site nil efrit-crdt--pending nil)))
 
 (defun efrit-crdt-attached-p (&optional buffer)

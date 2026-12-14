@@ -149,9 +149,7 @@ sandbox decision: the trace to read when something looks wrong."
       
       ;; Echo to message area if needed
       (when (efrit-log--level-echo-p level)
-        ;; Escape % characters in message to prevent format string errors
-        (let ((safe-message (replace-regexp-in-string "%" "%%" message)))
-          (message "%s%s" prefix safe-message))))))
+        (message "%s%s" prefix message)))))
 
 (defun efrit-log-safe (level format-string &rest args)
   "Log message with automatic API key and sensitive data sanitization.
@@ -286,7 +284,7 @@ them.  WHAT is evaluated only when an error is logged."
             (let ((line (buffer-substring-no-properties
                         (line-beginning-position)
                         (line-end-position))))
-              (when (string-match-p "\\[\\(ERROR\\|WARN\\)\\]" line)
+              (when (string-match-p "^\\[[0-9:]+\\] \\(?:ERROR\\|WARN\\): " line)
                 (push line errors)))
             (forward-line 1))))
       (if (null errors)

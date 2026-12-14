@@ -54,6 +54,13 @@
   :type 'integer
   :group 'efrit-session)
 
+(defcustom efrit-session-max-tool-history-entries 200
+  "Most tool calls kept in a session's tool history; older ones are dropped.
+Loop detection and the session report read the newest few; the list
+grew by one entry per tool call for the life of the session."
+  :type 'integer
+  :group 'efrit-session)
+
 ;;; Forward declarations for unified context (defined in efrit-session-context.el)
 (declare-function efrit-unified-context-add-message "efrit-session-context")
 
@@ -112,6 +119,11 @@ Records TOOL-NAME, INPUT-DATA, and RESULT."
            (result-hash (secure-hash 'sha1 (format "%s" result)))
            (entry (list tool-name timestamp progress-tick input-hash result-hash)))
       (push entry (efrit-session-tool-history session))
+      (when (> (length (efrit-session-tool-history session))
+               efrit-session-max-tool-history-entries)
+        (setf (efrit-session-tool-history session)
+              (seq-take (efrit-session-tool-history session)
+                        efrit-session-max-tool-history-entries)))
 
       ;; Update last-tool-called for simple repeat detection
       (setf (efrit-session-last-tool-called session) tool-name))))

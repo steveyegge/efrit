@@ -20,7 +20,12 @@
 ;;; Code:
 
 (require 'efrit-tool-utils)
+(require 'efrit-file-io)
+(require 'efrit-tool-undo-edit)
 (require 'cl-lib)
+
+(declare-function efrit-sandbox-check "efrit-sandbox" (cap target &optional tool detail))
+(defvar efrit-sandbox-enabled)
 
 ;;; Customization
 
@@ -87,13 +92,21 @@ Returns the formatted content string."
 (defun efrit-tool-format-file--run-external (file-path formatter)
   "Run external FORMATTER on FILE-PATH.
 FORMATTER is (COMMAND . ARGS).
-Returns (success . error-message)."
+Returns (success . error-message).
+
+A formatter is a program the project configures (prettier loads the
+plugins .prettierrc names, rubocop the files its `require:' lists), so
+the run goes through the sandbox's shell capability with the full
+command line in view, the way run_program does; a write grant on the
+file is not a licence to run programs.  A refusal signals
+`efrit-sandbox-denied'."
   (let* ((cmd (car formatter))
          ;; Run on the file's host: a remote file gets the remote
          ;; formatter, with the host-local path as its argument.
          (default-directory (file-name-directory file-path))
          (args (append (cdr formatter)
                        (list (efrit-tool-local-name file-path))))
+         (line (mapconcat #'shell-quote-argument (cons cmd args) " "))
          (exit-code nil)
          (output nil))
     ;; Check if formatter is available
@@ -102,6 +115,9 @@ Returns (success . error-message)."
                           (if (file-remote-p default-directory)
                               (format " on %s" (file-remote-p default-directory))
                             "")))
+      (when (bound-and-true-p efrit-sandbox-enabled)
+        (require 'efrit-sandbox)
+        (efrit-sandbox-check 'shell line "format_file" line))
       ;; Run the formatter
       (with-temp-buffer
         (setq exit-code (apply #'efrit-tool-call-process cmd nil t nil args))
@@ -155,10 +171,10 @@ Returns a standard tool response with diff showing changes."
         (when (efrit-tool-binary-file-p path 8192)
           (signal 'user-error (list "Cannot format binary file" path)))
 
-        ;; Read original content
-        (let ((original-content (with-temp-buffer
-                                  (insert-file-contents path)
-                                  (buffer-string)))
+        ;; Read what the user sees: the visiting buffer when there is
+        ;; one, unsaved edits included
+        (let ((original-content (efrit-file-read-string path))
+              (buffer (efrit-file-visiting-buffer path))
               (new-content nil)
               (formatter-used nil))
 
@@ -171,14 +187,22 @@ Returns a standard tool response with diff showing changes."
 
            ;; Other files - try external formatter
            ((efrit-tool-format-file--find-formatter path)
+            ;; the program rewrites the disk copy: it must see the
+            ;; buffer's text first, and the buffer must show its
+            ;; result after, or the user's next save undoes the format
+            (when (and buffer (buffer-modified-p buffer))
+              (efrit-file-save-buffer buffer)
+              (push (format "Saved the live buffer visiting %s before formatting" path-relative) warnings))
             (let* ((formatter (efrit-tool-format-file--find-formatter path))
                    (result (efrit-tool-format-file--run-external path formatter)))
               (if (car result)
                   (progn
+                    (when (and buffer (not (buffer-modified-p buffer)))
+                      (with-current-buffer buffer
+                        (let ((inhibit-message t))
+                          (revert-buffer t t t))))
                     ;; Re-read file after formatter modified it
-                    (setq new-content (with-temp-buffer
-                                        (insert-file-contents path)
-                                        (buffer-string)))
+                    (setq new-content (efrit-file-read-string path))
                     (setq formatter-used (format "%s" (car formatter))))
                 ;; Formatter failed
                 (signal 'user-error (list (cdr result))))))
@@ -200,10 +224,19 @@ Returns a standard tool response with diff showing changes."
                  (message . "File already formatted correctly"))
                warnings)
 
-            ;; For elisp, we need to write the changes ourselves
+            ;; For elisp, we need to write the changes ourselves:
+            ;; through the visiting buffer when there is one
             (when (efrit-tool-format-file--elisp-file-p path)
-              (with-temp-file path
-                (insert new-content)))
+              (let ((w (efrit-file-write-string path new-content)))
+                (when (eq (plist-get w :via) 'buffer)
+                  (push (format "Applied in the live buffer visiting %s%s"
+                                path-relative
+                                (if (plist-get w :saved) " and saved" " (buffer left modified, not saved)"))
+                        warnings))))
+            ;; undo_edit can take the format back like any edit
+            (efrit-undo-edit--register-edit path original-content
+                                            :new-content new-content
+                                            :sensitive (plist-get path-info :is-sensitive))
 
             ;; Generate and return diff
             (let ((diff-output (efrit-tool-format-file--generate-diff

@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Maintainer: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.35.19
+;; Version: 0.36.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience, ai, assistant, claude
 ;; URL: https://github.com/steveyegge/efrit
@@ -215,7 +215,8 @@ Shows version, installation status, and basic connectivity."
   (interactive)
   (require 'efrit-config)
   (require 'efrit-common)
-  (let* ((version "0.12.12")
+  (defvar efrit-version)
+  (let* ((version efrit-version)
          (api-key (condition-case nil
                       (efrit-common-get-api-key)
                     (error nil)))
@@ -253,7 +254,16 @@ Executes all ERT tests and displays results in a buffer."
   (interactive)
   (let* ((lisp-dir (file-name-directory (locate-library "efrit")))
          (test-dir (expand-file-name "../test" lisp-dir))
-         (test-files (directory-files test-dir t "^test-.*\\.el$")))
+         ;; only ERT suites: test/ also holds script-style files that
+         ;; run at load (one starts a real model turn), the same rule
+         ;; as `efrit-run-tests--ert-file-p' in lisp/dev
+         (test-files (cl-remove-if-not
+                      (lambda (file)
+                        (with-temp-buffer
+                          (insert-file-contents file)
+                          (goto-char (point-min))
+                          (re-search-forward "^(ert-deftest " nil t)))
+                      (directory-files test-dir t "^test-.*\\.el$"))))
     (if (null test-files)
         (message "No test files found in %s" test-dir)
       (message "Loading %d test files..." (length test-files))

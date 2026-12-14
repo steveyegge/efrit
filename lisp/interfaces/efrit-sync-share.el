@@ -41,6 +41,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'efrit-common)
 (require 'efrit-log)
 (require 'efrit-events)
 (require 'efrit-crdt)
@@ -66,12 +67,15 @@
     python-mode python-ts-mode c-mode c-ts-mode c++-mode c++-ts-mode js-mode js-ts-mode
     typescript-ts-mode tsx-ts-mode ruby-mode ruby-ts-mode go-mode go-ts-mode rust-mode rust-ts-mode
     sh-mode bash-ts-mode makefile-mode json-mode json-ts-mode yaml-mode yaml-ts-mode toml-ts-mode
-    markdown-mode org-mode conf-mode conf-unix-mode css-mode css-ts-mode html-mode mhtml-mode
+    markdown-mode conf-mode conf-unix-mode css-mode css-ts-mode html-mode mhtml-mode
     sql-mode java-mode java-ts-mode perl-mode cperl-mode tex-mode latex-mode nxml-mode)
   "Major modes a replica may enter for a shared buffer's mode name.
 A name from the wire is looked up here; anything else leaves the
 replica in `fundamental-mode'.  Modes that start processes or read
-files on entry do not belong here."
+files on entry do not belong here: `org-mode' is out because its
+startup reads `#+SETUPFILE' (a file or a URL) and runs previews from
+the buffer's text; add it back here with `org-inhibit-startup' in
+mind if you trust everyone who may type into a shared buffer."
   :type '(repeat symbol)
   :group 'efrit-sync-share)
 
@@ -664,6 +668,12 @@ holds.  The sender then gets a reject and a fresh snapshot."
           (efrit-sync-share-flush)
           (condition-case err
               (dolist (op ops)
+                ;; an insert carries its author's site in the id: one
+                ;; forged with another peer's site and next offset is
+                ;; the id that peer generates for its next keystroke
+                (when (and (equal (cdr (assoc "op" op)) "insert")
+                           (not (eql (efrit-crdt-id-site (efrit-crdt--vector (cdr (assoc "id" op)))) site)))
+                  (signal 'efrit-crdt-desync (list "insert with another site's id" (cdr (assoc "id" op)))))
                 (efrit-crdt-apply op)
                 (push op applied))
             (error (setq failure (error-message-string err))))
@@ -718,29 +728,41 @@ the command's own scope."
       (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "scope" "buffer:write")))
      (t
       (let* ((name (efrit-sync-share--sanitize-name (format "%s@%s" raw (efrit-sync-host--peer-name peer))))
-             (buffer (generate-new-buffer (format "*shared %s*" name))))
-        (when (gethash name efrit-sync-share--shares)
-          (efrit-sync-share--end (gethash name efrit-sync-share--shares) "shared again"))
+             (buffer (generate-new-buffer (format "*shared %s*" name)))
+             (bad-runs nil))
+        ;; the runs are loaded before anything else changes: a bad run
+        ;; must leave the existing share and the peer as they were
         (with-current-buffer buffer
           (efrit-sync-share--set-mode mode)
-          (setq efrit-sync-share--name name
-                efrit-sync-share--role 'relay
-                efrit-sync-share--site 0)
           (efrit-crdt-attach-empty 0)
-          (efrit-crdt-load runs)
-          (setq efrit-crdt-op-function #'efrit-sync-share--host-local-op)
-          (efrit-sync-share--install-cursor-hooks)
-          (efrit-sync-share-mode 1)
-          (add-hook 'kill-buffer-hook #'efrit-sync-share--buffer-killed nil t))
-        (let ((share (efrit-sync-share--make :name name :buffer buffer :owner peer
-                                             :owner-device (alist-get 'id (efrit-sync-peer-record peer)))))
-          (puthash name share efrit-sync-share--shares)
-          ;; the owner is site 1, subscribed at once
-          (puthash peer 1 (efrit-sync-share-sites share))
-          (setf (efrit-sync-share-next-site share) 2)
-          (efrit-sync-host--send peer (efrit-sync-host--reply frame "ok" "buffer" name "site" 1))
-          (efrit-publish 'share-started `((:name . ,name) (:owner . ,(efrit-sync-host--peer-name peer))))
-          (message "efrit-sync: %s shares %s (buffer %s)" (efrit-sync-host--peer-name peer) raw (buffer-name buffer))))))))
+          (condition-case err
+              (efrit-crdt-load runs)
+            (error (setq bad-runs (error-message-string err)))))
+        (cond
+         (bad-runs
+          (kill-buffer buffer)
+          (efrit-log 'warn "efrit-sync: %s sent a share with bad runs: %s" (efrit-sync-host--peer-name peer) bad-runs)
+          (efrit-sync-host--send peer (efrit-sync-host--reply frame "denied" "reason" "bad-share")))
+         (t
+          (when (gethash name efrit-sync-share--shares)
+            (efrit-sync-share--end (gethash name efrit-sync-share--shares) "shared again"))
+          (with-current-buffer buffer
+            (setq efrit-sync-share--name name
+                  efrit-sync-share--role 'relay
+                  efrit-sync-share--site 0)
+            (setq efrit-crdt-op-function #'efrit-sync-share--host-local-op)
+            (efrit-sync-share--install-cursor-hooks)
+            (efrit-sync-share-mode 1)
+            (add-hook 'kill-buffer-hook #'efrit-sync-share--buffer-killed nil t))
+          (let ((share (efrit-sync-share--make :name name :buffer buffer :owner peer
+                                               :owner-device (alist-get 'id (efrit-sync-peer-record peer)))))
+            (puthash name share efrit-sync-share--shares)
+            ;; the owner is site 1, subscribed at once
+            (puthash peer 1 (efrit-sync-share-sites share))
+            (setf (efrit-sync-share-next-site share) 2)
+            (efrit-sync-host--send peer (efrit-sync-host--reply frame "ok" "buffer" name "site" 1))
+            (efrit-publish 'share-started `((:name . ,name) (:owner . ,(efrit-sync-host--peer-name peer))))
+            (message "efrit-sync: %s shares %s (buffer %s)" (efrit-sync-host--peer-name peer) raw (buffer-name buffer))))))))))
 
 (defun efrit-sync-share--cmd-unshare (peer frame)
   (let* ((name (efrit-sync-wire-get frame "buffer"))
@@ -782,6 +804,8 @@ the command's own scope."
   (when (and efrit-sync-share--name (not efrit-sync-share--cursor-timer))
     (efrit-sync-share--timer 'efrit-sync-share--cursor-timer efrit-sync-share-cursor-seconds
                              #'efrit-sync-share--send-cursor)))
+;; a major-mode change in a shared buffer keeps the share: so does its hook
+(put 'efrit-sync-share--maybe-send-cursor 'permanent-local-hook t)
 
 (defun efrit-sync-share--send-cursor ()
   (let* ((pt (point))
@@ -816,11 +840,17 @@ the command's own scope."
         (t nil)))
 
 (defun efrit-sync-share--show-cursor (site label point-id mark-id)
-  "Draw SITE's point and region (ids from the wire) as overlays labelled LABEL."
-  (let ((pos (efrit-sync-share--pos-of-wire-id point-id))
+  "Draw SITE's point and region (ids from the wire) as overlays labelled LABEL.
+SITE must be a fixnum: the cursor table is keyed with `eq', and a
+float or a string from the wire would add a cell and two overlays
+per frame."
+  (let ((pos (and (fixnump site) (efrit-sync-share--pos-of-wire-id point-id)))
         (mark (efrit-sync-share--pos-of-wire-id mark-id)))
-    (if (null pos)
-        (efrit-sync-share--drop-cursor site)
+    (cond
+     ((not (fixnump site)) nil)
+     ((null pos)
+      (efrit-sync-share--drop-cursor site))
+     (t
       (let* ((entry (or (alist-get site efrit-sync-share--cursors)
                         (let ((e (list label (make-overlay 1 1) (make-overlay 1 1))))
                           (overlay-put (nth 1 e) 'face 'efrit-sync-share-cursor)
@@ -840,7 +870,7 @@ the command's own scope."
             (move-overlay rov (min pos mark) (max pos mark))
           (move-overlay rov 1 1))
         (when (eql site efrit-sync-share--following)
-          (efrit-sync-share--follow-to pos))))))
+          (efrit-sync-share--follow-to pos)))))))
 
 (defun efrit-sync-share--drop-cursor (site)
   (when-let* ((entry (alist-get site efrit-sync-share--cursors)))
@@ -1116,11 +1146,18 @@ out first when the link is up."
 
 ;;;; Peer side: replicas
 
+(defvar org-inhibit-startup)
+
 (defun efrit-sync-share--set-mode (name)
-  "Enter the major mode named NAME when it is allowed; else fundamental."
+  "Enter the major mode named NAME when it is allowed; else fundamental.
+The caller empties the buffer first: a mode's startup must never see
+text the peers put there.  Org's startup is inhibited besides, for a
+user who adds `org-mode' to `efrit-sync-share-modes'."
   (let ((sym (and (stringp name) (intern-soft name))))
-    (if (and sym (memq sym efrit-sync-share-modes) (fboundp sym))
-        (condition-case err (funcall sym)
+    (if (and sym (memq sym efrit-sync-share-modes) (efrit-major-mode-p sym))
+        (condition-case err
+            (let ((org-inhibit-startup t))
+              (funcall sym))
           (error (efrit-log 'warn "efrit-sync: %s failed in a replica: %s" sym (error-message-string err))
                  (fundamental-mode)))
       (fundamental-mode))))
@@ -1264,8 +1301,10 @@ Edits made meanwhile wait in the outbox."
        (when (buffer-live-p buf)
          (with-current-buffer buf
            (cond
-            ((equal (efrit-sync-wire-type reply) "ok")
-             (setq efrit-sync-share--site (efrit-sync-wire-get reply "site")))
+            ;; the snapshot that follows carries the site; taking it
+            ;; from here would make `efrit-sync-share--load-snapshot'
+            ;; compare the new site with itself
+            ((equal (efrit-sync-wire-type reply) "ok") nil)
             ;; the link went before the host answered: the next `ready' asks again
             ((efrit-sync-share--link-denial-p reply) (efrit-sync-share--mode-line))
             (t
@@ -1353,18 +1392,25 @@ after the host's snapshot once the link is back."
              (efrit-sync-share--take-sites (efrit-sync-wire-get frame "sites"))
              (efrit-sync-share--authors-refresh-later))
             ("buf.unshared"
-             ;; out of the replica table: a reconnect must not subscribe it again
-             (remhash (efrit-sync-share--replica-key link efrit-sync-share--name) efrit-sync-share--replicas)
-             (efrit-sync-share--cancel-timer 'efrit-sync-share--batch-timer)
-             (setq efrit-sync-share--outbox nil efrit-sync-share--batch-since nil efrit-sync-share--awaiting-snapshot nil)
-             (when efrit-sync-share-authors-mode (efrit-sync-share-authors-mode -1))
-             (efrit-crdt-detach)
-             (efrit-sync-share--remove-cursor-hooks)
-             (efrit-sync-share--clear-cursors)
-             (efrit-sync-share-mode -1)
-             (setq buffer-read-only t efrit-sync-share--following nil)
-             (efrit-sync-share--mode-line (format "unshared: %s" (efrit-sync-wire-get frame "reason")))
-             (message "efrit-sync: %s is no longer shared (%s)" efrit-sync-share--name (efrit-sync-wire-get frame "reason"))))))
+             (let ((name efrit-sync-share--name) (reason (efrit-sync-wire-get frame "reason")))
+               (if efrit-sync-share--owned
+                   ;; the host ended the relay of our own buffer: it is
+                   ;; an ordinary buffer again, writable, text kept
+                   (progn
+                     (efrit-sync-share--leave-replica)
+                     (message "efrit-sync: %s is no longer shared through %s (%s)" name (efrit-sync-link-name link) reason))
+                 ;; out of the replica table: a reconnect must not subscribe it again
+                 (remhash (efrit-sync-share--replica-key link name) efrit-sync-share--replicas)
+                 (efrit-sync-share--cancel-timer 'efrit-sync-share--batch-timer)
+                 (setq efrit-sync-share--outbox nil efrit-sync-share--batch-since nil efrit-sync-share--awaiting-snapshot nil)
+                 (when efrit-sync-share-authors-mode (efrit-sync-share-authors-mode -1))
+                 (efrit-crdt-detach)
+                 (efrit-sync-share--remove-cursor-hooks)
+                 (efrit-sync-share--clear-cursors)
+                 (efrit-sync-share-mode -1)
+                 (setq buffer-read-only t efrit-sync-share--following nil)
+                 (efrit-sync-share--mode-line (format "unshared: %s" reason))
+                 (message "efrit-sync: %s is no longer shared (%s)" name reason)))))))
       t)))
 
 (defun efrit-sync-share--take-sites (sites)
@@ -1398,7 +1444,8 @@ devices' edits), nothing else about the buffer changes."
          (writable (member "buffer:write" (efrit-sync-link-scopes efrit-sync-share--link)))
          (same-site (or (null efrit-sync-share--site) (eql site efrit-sync-share--site)))
          (queued (and same-site (nreverse efrit-sync-share--outbox)))
-         (modified (buffer-modified-p)))
+         (modified (buffer-modified-p))
+         (before (efrit-crdt-digest)))
     (when (and efrit-sync-share--outbox (not same-site))
       (efrit-log 'warn "efrit-sync: %s: site changed from %s to %s; %d kept edits dropped"
                  efrit-sync-share--name efrit-sync-share--site site (length efrit-sync-share--outbox))
@@ -1412,6 +1459,10 @@ devices' edits), nothing else about the buffer changes."
       (when (efrit-crdt-attached-p) (efrit-crdt-detach))
       (efrit-sync-share--clear-cursors)
       (unless efrit-sync-share--owned
+        ;; the mode runs on an empty buffer: a mode's startup reads
+        ;; and acts on the text (org's SETUPFILE, previews), and the
+        ;; text here is whatever the peers typed
+        (efrit-crdt--as-remote (erase-buffer))
         ;; the mode change resets the locals the mode does not know;
         ;; ours survive because they are set again here
         (efrit-sync-share--set-mode (efrit-sync-wire-get frame "mode")))
@@ -1423,7 +1474,10 @@ devices' edits), nothing else about the buffer changes."
       (when efrit-sync-share-authors-mode
         ;; `kill-all-local-variables' in the mode change took the local hook
         (add-hook 'after-change-functions #'efrit-sync-share--authors-after-change nil t))
-      (set-buffer-modified-p (and efrit-sync-share--owned modified)))
+      ;; an owned file buffer whose text the snapshot changed differs
+      ;; from its file now, whatever the flag said before
+      (set-buffer-modified-p (and efrit-sync-share--owned
+                                  (or modified (not (equal before (efrit-crdt-digest)))))))
     (setq buffer-read-only (and (not writable) (not efrit-sync-share--owned))
           efrit-sync-share--awaiting-snapshot nil)
     (unless (equal (efrit-sync-wire-get frame "digest") (efrit-crdt-digest))
@@ -1512,6 +1566,14 @@ a replica of it (site 1).  Needs `buffer:write' on the link."
     (with-current-buffer buffer
       ;; id the text as site 1, the number the host gives the owner
       (efrit-crdt-attach 1)
+      ;; what the user types between the dump and the host's answer
+      ;; is captured and held in the outbox (the snapshot is awaited),
+      ;; then sent after the `ok': without this the host's copy lacks
+      ;; those keystrokes and the first re-sync erases them
+      (setq efrit-sync-share--link link
+            efrit-sync-share--role 'peer
+            efrit-sync-share--awaiting-snapshot t
+            efrit-crdt-op-function #'efrit-sync-share--peer-local-op)
       (let ((runs (efrit-crdt-dump))
             (raw (buffer-name buffer)))
         (efrit-sync-link-request
@@ -1521,6 +1583,9 @@ a replica of it (site 1).  Needs `buffer:write' on the link."
              (with-current-buffer buffer
                (if (not (equal (efrit-sync-wire-type reply) "ok"))
                    (progn (efrit-crdt-detach)
+                          (setq efrit-sync-share--link nil efrit-sync-share--role nil
+                                efrit-sync-share--awaiting-snapshot nil efrit-crdt-op-function nil
+                                efrit-sync-share--outbox nil efrit-sync-share--batch-since nil)
                           (message "efrit-sync: %s refused the share: %s" (efrit-sync-link-name link)
                                    (or (efrit-sync-wire-get reply "scope") (efrit-sync-wire-get reply "reason"))))
                  (let ((name (efrit-sync-wire-get reply "buffer")))
@@ -1529,13 +1594,16 @@ a replica of it (site 1).  Needs `buffer:write' on the link."
                          efrit-sync-share--link link
                          efrit-sync-share--owned t
                          efrit-sync-share--site (efrit-sync-wire-get reply "site")
+                         efrit-sync-share--awaiting-snapshot nil
                          efrit-crdt-op-function #'efrit-sync-share--peer-local-op)
                    (puthash (efrit-sync-share--replica-key link name) buffer efrit-sync-share--replicas)
                    (efrit-sync-share--install-cursor-hooks)
                    (efrit-sync-share-mode 1)
                    (add-hook 'kill-buffer-hook #'efrit-sync-share--replica-killed nil t)
                    (efrit-sync-share--mode-line (format "shared→%s" (efrit-sync-link-name link)))
-                   (message "efrit-sync: %s shared with %s as %s" raw (efrit-sync-link-name link) name))))))))
+                   (message "efrit-sync: %s shared with %s as %s" raw (efrit-sync-link-name link) name)
+                   ;; the keystrokes of the gap
+                   (efrit-sync-share-flush))))))))
       buffer)))
 
 (defun efrit-sync-share--reshare ()
@@ -1555,8 +1623,8 @@ from its current text."
        (when (buffer-live-p buffer)
          (with-current-buffer buffer
            (cond
-            ((equal (efrit-sync-wire-type reply) "ok")
-             (setq efrit-sync-share--site (efrit-sync-wire-get reply "site")))
+            ;; the snapshot that follows carries the site (see `efrit-sync-share--subscribe')
+            ((equal (efrit-sync-wire-type reply) "ok") nil)
             ;; the link went again before the host answered: the next `ready' asks again
             ((efrit-sync-share--link-denial-p reply) (efrit-sync-share--mode-line))
             (t

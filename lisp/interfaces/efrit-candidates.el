@@ -14,7 +14,7 @@
 ;; shows them in a buffer, one section each, numbered; `n'/`p' move,
 ;; `1'..`9' and RET pick, `e` edits the one at point before picking,
 ;; `q' gives up.  The raw text of each candidate is kept in a table
-;; keyed by its hash and never re-read from the display, so display
+;; keyed by its number and hash and never re-read from the display, so display
 ;; decoration cannot leak into what is inserted (copilot's panel
 ;; trick, 2026-09-28).  ON-CHOOSE receives the chosen string; it is
 ;; called from the command loop after the panel is gone.
@@ -61,8 +61,11 @@
         (concat " " (propertize "Pick a candidate" 'face 'bold)
                 (propertize "   n/p move   RET or 1-9 pick   e edit then pick   q none" 'face 'shadow))))
 
-(defun efrit-candidates--key (text)
-  (secure-hash 'sha1 text))
+(defun efrit-candidates--key (index text)
+  "The table key of candidate INDEX with TEXT.
+The index is part of it: two identical candidates are two sections,
+numbered, moved to and picked apart, not one run."
+  (format "%d:%s" index (secure-hash 'sha1 text)))
 
 (defun efrit-candidates--bounds-at (pos)
   "The (START . END) of the candidate section at POS, or nil."
@@ -159,10 +162,12 @@
 ;;;###autoload
 (defun efrit-candidates-choose (candidates on-choose &optional title)
   "Show CANDIDATES (strings) in a panel; call ON-CHOOSE with the pick.
-TITLE names the buffer.  One candidate is chosen without a panel."
+TITLE names the buffer.  One candidate is chosen without a panel.
+ON-CHOOSE always runs from a timer, never inside this call, so a
+caller gets the same context (the command loop) whatever the count."
   (cond
    ((null candidates) (message "efrit: no candidates"))
-   ((null (cdr candidates)) (funcall on-choose (car candidates)))
+   ((null (cdr candidates)) (run-at-time 0 nil on-choose (car candidates)))
    (t
     (let ((buf (get-buffer-create (format "*efrit pick: %s*" (or title "candidates")))))
       (with-current-buffer buf
@@ -172,7 +177,7 @@ TITLE names the buffer.  One candidate is chosen without a panel."
           (setq efrit-candidates--table (make-hash-table :test 'equal)
                 efrit-candidates--on-choose on-choose)
           (cl-loop for text in candidates for i from 1 do
-                   (let ((key (efrit-candidates--key text)))
+                   (let ((key (efrit-candidates--key i text)))
                      (puthash key text efrit-candidates--table)
                      (let ((start (point)))
                        (insert (propertize (format "%d. " i) 'face 'efrit-candidates-number)

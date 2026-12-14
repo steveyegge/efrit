@@ -87,7 +87,7 @@ reset forgets."
       (let* ((first (efrit-session-diff--one (file-truename fresh) 'new))
              (short (efrit-session-diff-text nil (+ 20 (length first)))))
         (should (string-match-p "fresh" short))
-        (should (string-match-p "\\[1 more changed file not shown for size: .*tracked.el\\]" short))
+        (should (string-match-p "\\[1 more file this session wrote not shown for size: .*tracked.el\\]" short))
         (should-not (string-match-p "^-(defun sd-a" short)))
       ;; the unsaved buffer text counts, not the file on disk
       (with-current-buffer (find-file-noselect tracked)

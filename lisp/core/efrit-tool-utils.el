@@ -390,7 +390,9 @@ Returns a plist with:
   :limit - the limit used
   :truncated - t if more items available"
   (let* ((total (length items))
-         (offset (or offset 0))
+         ;; an offset past the end (the list shrank since the previous
+         ;; page) is an empty page, not a `cl-subseq' bounds error
+         (offset (min (max 0 (or offset 0)) total))
          (limit (or limit 50))
          (end (min (+ offset limit) total))
          (paginated (cl-subseq items offset end)))
@@ -571,56 +573,33 @@ TIME can be a time value or nil (uses current time)."
     (efrit-tool-format-time (file-attribute-modification-time
                              (file-attributes path)))))
 
-;;; Network Access Controls
+;;; Visiting a model-named file for a read
 
-(defcustom efrit-enable-web-access nil
-  "When non-nil, enable web search and URL fetching tools.
-This is disabled by default for security.  Enable when you need
-Claude to access external documentation or search the web."
-  :type 'boolean
-  :group 'efrit-tool-utils)
+(defun efrit-tool-visit-file-for-read (file)
+  "The buffer visiting FILE, made the way a read tool must make it.
+A buffer already visiting FILE is returned as is.  Otherwise FILE is
+visited with only the safe file-local variables applied, no local
+`eval', no large-file question and no \"reread?\" question: any of
+those prompts from a tool call stops the turn, and a repository's
+`.dir-locals.el' is untrusted input."
+  (or (find-buffer-visiting file)
+      (let ((enable-local-variables :safe)
+            (enable-local-eval nil)
+            (large-file-warning-threshold nil)
+            (revert-without-query '("")))
+        (find-file-noselect file t))))
 
-(defcustom efrit-allowed-domains
-  '("gnu.org" "emacs.org" "www.gnu.org"
-    "stackoverflow.com" "emacs.stackexchange.com"
-    "github.com" "raw.githubusercontent.com"
-    "gitlab.com"
-    "docs.python.org" "developer.mozilla.org"
-    "devdocs.io" "api.anthropic.com")
-  "Domains allowed for web fetching when web access is enabled.
-Add domains you trust to this list.  Subdomains are automatically allowed."
-  :type '(repeat string)
-  :group 'efrit-tool-utils)
-
-(defcustom efrit-confirm-each-fetch t
-  "When non-nil, confirm before each URL fetch.
-Even with web access enabled, this provides per-request control."
-  :type 'boolean
-  :group 'efrit-tool-utils)
-
-(defun efrit-tool-domain-allowed-p (url)
-  "Check if URL's domain is in the allowed list."
-  (when-let* ((parsed (url-generic-parse-url url))
-              (host (url-host parsed)))
-    (cl-some (lambda (allowed)
-               (or (string= host allowed)
-                   (string-suffix-p (concat "." allowed) host)))
-             efrit-allowed-domains)))
-
-(defun efrit-tool-check-web-access (url)
-  "Check if web access to URL is permitted.
-Returns nil if allowed, or an error response if blocked."
-  (cond
-   ((not efrit-enable-web-access)
-    (efrit-tool-error 'permission_denied
-                      "Web access is disabled. Set efrit-enable-web-access to t to enable."
-                      `((url . ,url))))
-   ((not (efrit-tool-domain-allowed-p url))
-    (efrit-tool-error 'permission_denied
-                      (format "Domain not in allowed list: %s" url)
-                      `((url . ,url)
-                        (allowed_domains . ,(vconcat efrit-allowed-domains)))))
-   (t nil)))
+(defun efrit-tool-with-file-buffer (file function)
+  "Call FUNCTION with a buffer visiting FILE current; return its value.
+The buffer is made by `efrit-tool-visit-file-for-read'.  A buffer this
+call created is killed afterwards, whatever FUNCTION did; one the
+user already had stays."
+  (let* ((existing (find-buffer-visiting file))
+         (buffer (or existing (efrit-tool-visit-file-for-read file))))
+    (unwind-protect
+        (with-current-buffer buffer (funcall function))
+      (unless (or existing (not (buffer-live-p buffer)))
+        (kill-buffer buffer)))))
 
 ;;; Audit Logging
 

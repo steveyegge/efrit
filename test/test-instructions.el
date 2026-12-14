@@ -189,6 +189,7 @@ Every call is recorded; the host has /home/u/proj/ as the project and
                 (concat "/instr-test:" (expand-file-name path (substring dir (length "/instr-test:")))))
                (t (concat "/instr-test:" (expand-file-name path "/"))))))
       ('file-readable-p (equal path "/instr-test:/home/u/CLAUDE.md"))
+      ('file-regular-p (equal path "/instr-test:/home/u/CLAUDE.md"))
       ('file-directory-p (and (member path '("/instr-test:/" "/instr-test:/home/" "/instr-test:/home/u/"
                                              "/instr-test:/home/u/proj/"))
                               t))

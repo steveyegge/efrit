@@ -126,6 +126,7 @@ thread list opens (`efrit-t3-threads')."
                     (push e efrit-t3--envs)
                     e))))
     (setf (efrit-t3-env-state env) 'connecting)
+    (efrit-t3--close-previous-rpc env)
     (message "efrit-t3: connecting to %s…" base)
     (efrit-t3-rpc-connect-with-credential
      base :pairing pairing
@@ -135,12 +136,27 @@ thread list opens (`efrit-t3-threads')."
                 (efrit-t3--subscribe-shell env)
                 (message "efrit-t3: connected to %s" base)
                 (efrit-t3-threads env))
-     :on-close (lambda (_rpc code reason)
-                 (efrit-t3--on-closed env code reason)))
+     :on-close (lambda (rpc code reason)
+                 (efrit-t3--on-closed env code reason rpc)))
     env))
 
-(defun efrit-t3--on-closed (env code reason)
-  "The connection to ENV ended with CODE and REASON: tell every buffer."
+(defun efrit-t3--close-previous-rpc (env)
+  "Connecting ENV again: close the rpc it has, and forget it first.
+Forgotten before the close, so its `on-close' (which may run after
+the new socket opened) is not taken for the current connection's."
+  (when-let* ((old (efrit-t3-env-rpc env)))
+    (setf (efrit-t3-env-rpc env) nil)
+    (ignore-errors (efrit-t3-rpc-close old))))
+
+(defun efrit-t3--on-closed (env code reason &optional rpc)
+  "The connection to ENV ended with CODE and REASON: tell every buffer.
+RPC is the session that closed; one that is not ENV's current one (an
+earlier connection) is ignored.  A nil RPC is a bootstrap failure,
+before any session existed."
+  (when (or (null rpc) (eq rpc (efrit-t3-env-rpc env)))
+    (efrit-t3--mark-closed env code reason)))
+
+(defun efrit-t3--mark-closed (env code reason)
   (setf (efrit-t3-env-state env) 'closed)
   (let ((why (or reason (and code (format "closed (%d)" code)) "closed")))
     (message "efrit-t3: %s: %s" (efrit-t3-env-base-url env) why)
@@ -167,6 +183,7 @@ thread list opens (`efrit-t3-threads')."
                          (and efrit-t3--list-env (not (eq (efrit-t3-env-state efrit-t3--list-env) 'ready)) efrit-t3--list-env)
                          (efrit-t3--read-env t))))
   (setf (efrit-t3-env-state env) 'connecting)
+  (efrit-t3--close-previous-rpc env)
   (efrit-t3-rpc-connect-with-credential
    (efrit-t3-env-base-url env)
    :on-open (lambda (rpc)
@@ -181,7 +198,7 @@ thread list opens (`efrit-t3-threads')."
                              (efrit-t3--subscribe-thread buf))))
                        (efrit-t3-env-buffers env))
               (message "efrit-t3: connected to %s" (efrit-t3-env-base-url env)))
-   :on-close (lambda (_rpc code reason) (efrit-t3--on-closed env code reason))))
+   :on-close (lambda (rpc code reason) (efrit-t3--on-closed env code reason rpc))))
 
 (defun efrit-t3--read-env (&optional any)
   "An environment: the one connected, or a choice.  ANY: closed ones too."
@@ -242,7 +259,7 @@ thread list opens (`efrit-t3-threads')."
 
 (defun efrit-t3--status-text (thread)
   "The status word of shell row THREAD, with its pending request."
-  (let ((status (or (alist-get 'status thread) "idle"))
+  (let ((status (or (efrit-t3--text thread 'status) "idle"))
         (pending (efrit-t3--row-pending thread)))
     (if pending
         (propertize (format "⛨ %s" (or (alist-get 'kind pending) "approval")) 'face 'warning)
@@ -273,9 +290,10 @@ thread list opens (`efrit-t3-threads')."
        (let* ((project (gethash (alist-get 'projectId th) (efrit-t3-env-projects env)))
               (pending (efrit-t3--row-pending th))
               (open (gethash id (efrit-t3-env-buffers env))))
+         ;; JSON null arrives as `:null': a `tabulated-list' cell must be a string
          (push (list id (vector (cond (pending "⛨") ((and open (buffer-live-p open)) "●") (t ""))
-                                (or (alist-get 'title th) "(untitled)")
-                                (or (and project (alist-get 'title project)) (alist-get 'projectId th) "")
+                                (or (efrit-t3--text th 'title) "(untitled)")
+                                (or (and project (efrit-t3--text project 'title)) (efrit-t3--text th 'projectId) "")
                                 (efrit-t3--status-text th)
                                 id))
                rows)))
@@ -354,7 +372,7 @@ model selection and status.  Whichever arrived says it first.")
 (defun efrit-t3--make-thread-buffer (env thread-id)
   (require 'efrit-agent)
   (let* ((row (gethash thread-id (efrit-t3-env-threads env)))
-         (title (or (and row (alist-get 'title row)) thread-id))
+         (title (or (and row (efrit-t3--text row 'title)) thread-id))
          (buf (generate-new-buffer (format "*efrit[t3:%s]*" (truncate-string-to-width title 32 nil nil "…")))))
     (with-current-buffer buf
       (efrit-agent-mode)
@@ -437,16 +455,19 @@ model selection and status.  Whichever arrived says it first.")
 
 (defun efrit-t3--subscribe-thread (buf)
   (with-current-buffer buf
-    (let ((env efrit-t3--env) (id efrit-t3--thread-id) (after efrit-t3--sequence))
+    (let* ((env efrit-t3--env) (id efrit-t3--thread-id) (after efrit-t3--sequence)
+           (rpc (efrit-t3-env-rpc env)))
       (setq efrit-t3--subscription
             (efrit-t3-rpc-subscribe
-             (efrit-t3-env-rpc env) "orchestration.subscribeThread"
+             rpc "orchestration.subscribeThread"
              (append `((threadId . ,id)) (when after `((afterSequence . ,after))))
              (lambda (item)
                (when (buffer-live-p buf)
                  (with-current-buffer buf (efrit-t3--on-thread-item item))))
              (lambda (_v err)
-               (when (buffer-live-p buf)
+               ;; the end of a subscription on an earlier connection
+               ;; (closed by a reconnect) says nothing about this one
+               (when (and (buffer-live-p buf) (eq rpc (efrit-t3-env-rpc env)))
                  (with-current-buffer buf
                    (setq efrit-t3--subscription nil)
                    (when err (efrit-t3--note (format "subscription ended: %s" err) 'warning))))))))))
@@ -659,14 +680,16 @@ model selection and status.  Whichever arrived says it first.")
          (rid (alist-get 'requestId item))
          (request (gethash rid efrit-t3--requests))
          (prompt (or (efrit-t3--text item 'prompt 'title) "the agent asks for approval"))
-         (options (or (alist-get 'options item)
-                      '(((decision . "accept") (label . "Allow")) ((decision . "decline") (label . "Deny")))))
+         ;; `:null' (JSON null) and an empty list both mean the default options
+         (options (let ((given (alist-get 'options item)))
+                    (if (and (listp given) given)
+                        given
+                      '(((decision . "accept") (label . "Allow")) ((decision . "decline") (label . "Deny"))))))
          (buf (current-buffer)))
     (if (not (efrit-t3--request-pending-p rid))
         (efrit-t3--insert-block
          id (propertize (format "  ⛨ %s — %s\n\n" prompt
-                                (or (and (stringp (alist-get 'decision request)) (alist-get 'decision request))
-                                    (alist-get 'status request) "answered"))
+                                (or (efrit-t3--text request 'decision 'status) "answered"))
                         'face 'shadow)
          'efrit-type 'sync-prompt-done)
       (efrit-agent--with-render
@@ -716,7 +739,7 @@ model selection and status.  Whichever arrived says it first.")
                  (if (listp questions) questions nil) "")
                 (propertize (if pending
                                 "     type the answer below and press RET (it answers the first question)\n\n"
-                              (format "     — %s\n\n" (or (alist-get 'status request) "answered")))
+                              (format "     — %s\n\n" (or (efrit-t3--text request 'status) "answered")))
                             'face 'shadow))
      'efrit-type (if pending 'sync-prompt 'sync-prompt-done))))
 

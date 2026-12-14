@@ -542,14 +542,16 @@ is active, is cancelled as before."
       (let ((session efrit-agent--repl-session))
         ;; Abort this session's in-flight streaming request first so
         ;; the model actually stops, not just the UI.  Only this
-        ;; session's: other agent buffers keep running.
-        (when (fboundp 'efrit-api-stream-cancel)
-          (efrit-api-stream-cancel (if session (efrit-repl-session-id session) nil)))
+        ;; session's: other agent buffers keep running, and with no
+        ;; REPL session nothing in flight is touched (nil cancels
+        ;; nothing; `all' is the interactive sweep).
+        (when (and session (fboundp 'efrit-api-stream-cancel))
+          (efrit-api-stream-cancel (efrit-repl-session-id session)))
         ;; A tool waiting on its own request (image or video
         ;; generation, a decision batch) ends it too: the tool returns
         ;; "cancelled" and the loop goes on to read the flag
-        (when (fboundp 'efrit-http-cancel)
-          (efrit-http-cancel))
+        (when (and session (fboundp 'efrit-http-cancel))
+          (efrit-http-cancel (efrit-repl-session-id session)))
         (when session
           (pcase (efrit-repl-session-status session)
             ;; Inside a tool: the loop checks the flag before its next
@@ -576,7 +578,10 @@ is active, is cancelled as before."
         ;; The efrit-do session, only when this buffer is its surface
         (when (and (efrit-session-active) (null session) efrit-agent--session-id)
           (efrit-executor-cancel))
-        (efrit-agent-set-status 'failed (current-buffer))
+        ;; A cancel is the user's choice, not a failure: `failed' kept
+        ;; an earlier turn's error text in the header (ef-1xb)
+        (setq efrit-agent--failure-reason nil)
+        (efrit-agent-set-status 'interrupted (current-buffer))
         ;; Update status in place: a full render here erased the
         ;; incrementally rendered conversation (ef-7t0)
         (efrit-agent--refresh-status-line))
@@ -712,8 +717,8 @@ crashed on the first such entry (`stringp')."
       ((or (vectorp content) (listp content))
        (let ((text (string-trim (efrit-repl-session--content-text content)))
              (tools (delq nil (mapcar (lambda (b)
-                                        (and (equal (efrit-repl-session--block-get b "type") "tool_use")
-                                             (efrit-repl-session--block-get b "name")))
+                                        (and (equal (efrit-content-block-get b "type") "tool_use")
+                                             (efrit-content-block-get b "name")))
                                       (append content nil)))))
          (unless (string-empty-p text)
            (efrit-agent--add-claude-message text)
@@ -967,7 +972,18 @@ For `buffer_create' rows that is the report buffer, shown as a popup
                                    (dedicated . t)))))
         (when (window-live-p win) (select-window win))))
      (buffer-name (message "Buffer %s no longer exists" buffer-name))
-     ((and (stringp path) (file-exists-p path)) (find-file-other-window path))
+     ;; The path is the model's tool input, shown even on a denied row:
+     ;; `file-exists-p' on a TRAMP name opens the connection (a
+     ;; `/sudo::' prefix asks for the root password), so a remote path
+     ;; is opened only on the host the agent already works on
+     ((and (stringp path) (file-remote-p path)
+           (not (equal (file-remote-p path) (file-remote-p default-directory))))
+      (message "Not opening %s: a remote path outside the agent's host" path))
+     ((and (stringp path) (or (file-regular-p path) (file-directory-p path)))
+      (find-file-other-window path))
+     ;; a FIFO or a device blocks `find-file' until C-g
+     ((and (stringp path) (file-exists-p path))
+      (message "Not opening %s: not a regular file or a directory" path))
      (t (efrit-agent-toggle-expand)))))
 
 (defun efrit-agent-toggle-expand (&optional recursive)
@@ -984,9 +1000,17 @@ closes every tool row inside along with it."
    ((efrit-agent--toggle-tool-expansion))
    (t (message "No expandable tool call at point"))))
 
+(defun efrit-agent--row-in-closed-fold-p (pos)
+  "Non-nil when the row at POS is hidden under a closed turn fold.
+Expanding such a row lifts its body out of the fold while the row's
+own line stays hidden: an orphan block under the fold header."
+  (and (get-text-property pos 'efrit-fold)
+       (eq (get-text-property pos 'invisible) 'efrit-turn-work)))
+
 (defun efrit-agent-expand-all ()
   "Expand all tool calls in the buffer.
-Sets user expansion state for all tools, overriding display-mode and hints."
+Sets user expansion state for all tools, overriding display-mode and hints.
+Rows under a closed turn fold are left alone; open the fold first."
   (interactive)
   (let ((count 0))
     (save-excursion
@@ -995,7 +1019,8 @@ Sets user expansion state for all tools, overriding display-mode and hints."
         (let ((tool-id (get-text-property (point) 'efrit-id))
               (tool-type (get-text-property (point) 'efrit-type))
               (expanded (get-text-property (point) 'efrit-tool-expanded)))
-          (when (and tool-id (eq tool-type 'tool-call))
+          (when (and tool-id (eq tool-type 'tool-call)
+                     (not (efrit-agent--row-in-closed-fold-p (point))))
             ;; Record user preference for expansion
             (when efrit-agent--expansion-state
               (puthash tool-id t efrit-agent--expansion-state))
@@ -1009,7 +1034,8 @@ Sets user expansion state for all tools, overriding display-mode and hints."
 
 (defun efrit-agent-collapse-all ()
   "Collapse all tool calls in the buffer.
-Sets user expansion state for all tools, overriding display-mode and hints."
+Sets user expansion state for all tools, overriding display-mode and hints.
+Rows under a closed turn fold are left alone."
   (interactive)
   (let ((count 0))
     (save-excursion
@@ -1018,7 +1044,8 @@ Sets user expansion state for all tools, overriding display-mode and hints."
         (let ((tool-id (get-text-property (point) 'efrit-id))
               (tool-type (get-text-property (point) 'efrit-type))
               (expanded (get-text-property (point) 'efrit-tool-expanded)))
-          (when (and tool-id (eq tool-type 'tool-call))
+          (when (and tool-id (eq tool-type 'tool-call)
+                     (not (efrit-agent--row-in-closed-fold-p (point))))
             ;; Record user preference for collapse
             (when efrit-agent--expansion-state
               (puthash tool-id nil efrit-agent--expansion-state))
@@ -1229,16 +1256,15 @@ rendered conversation is preserved; the legacy full render erased it
 \(ef-yqv)."
   (when-let* ((anchor (text-property-any (point-min) (point-max)
                                          'efrit-agent-status-line t)))
-    (let ((inhibit-read-only t))
-      (save-excursion
-        (goto-char anchor)
-        ;; Replace the whole physical line: in-place edits (elapsed
-        ;; ticks, padding) can split the property span mid-line
-        (let ((start (line-beginning-position))
-              (end (min (point-max) (1+ (line-end-position)))))
-          (delete-region start end)
-          (goto-char start)
-          (efrit-agent--render-status-line))))))
+    (efrit-agent--with-render
+      (goto-char anchor)
+      ;; Replace the whole physical line: in-place edits (elapsed
+      ;; ticks, padding) can split the property span mid-line
+      (let ((start (line-beginning-position))
+            (end (min (point-max) (1+ (line-end-position)))))
+        (delete-region start end)
+        (goto-char start)
+        (efrit-agent--render-status-line)))))
 
 (defun efrit-agent--render-header ()
   "Render the header section."
@@ -1599,11 +1625,19 @@ ACTIVITY is a plist with :type, :timestamp, and type-specific fields."
 
 (defun efrit-agent-set-status (status &optional buffer)
   "Set the session STATUS in BUFFER.
-STATUS should be one of: working, paused, waiting, complete, failed."
+STATUS should be one of: working, paused, waiting, complete, failed,
+interrupted, idle.  A turn that starts (`working') forgets the last
+failure's reason; a status with nothing in flight stops the spinner,
+whose label would otherwise be drawn beside \"Failed\" until the next
+turn (the SVG header carried the error text in an attribute)."
   (let ((buffer (efrit-agent--target-buffer buffer)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (setq efrit-agent--status status)
+        (when (eq status 'working)
+          (setq efrit-agent--failure-reason nil))
+        (when (memq status '(complete failed interrupted idle))
+          (efrit-agent--spinner-stop))
         ;; Force header-line update instead of full re-render
         (force-mode-line-update)))))
 

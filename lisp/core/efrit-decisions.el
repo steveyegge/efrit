@@ -330,7 +330,9 @@ Waits without blocking Emacs; C-g cancels.  See `efrit-decide-async'."
 At most `efrit-decisions-parallel' requests run at once.  CALLBACK is
 (lambda (RESULTS)) with one (INPUT ANSWERS ERROR) per input, in order.
 PROGRESS, when given, is called with (DONE TOTAL) after each answer.
-Returns a function that cancels what is left."
+Returns a function that cancels what is left; called with a non-nil
+argument it also delivers what came back through CALLBACK, the
+missing results carrying the error \"cancelled\"."
   (efrit-decisions-check-questions questions)
   (let* ((backend (efrit-decisions-resolve-backend backend))
          (total (length inputs))
@@ -360,24 +362,30 @@ Returns a function that cancels what is left."
       (if (zerop total)
           (progn (funcall callback nil) #'ignore)
         (start-next)
-        (lambda ()
+        (lambda (&optional deliver)
           (setq cancelled t pending nil)
           (dolist (r inflight) (efrit-http-cancel r))
+          (when deliver
+            (dotimes (i total)
+              (unless (aref results i)
+                (aset results i (list (nth i inputs) nil "cancelled"))))
+            (funcall callback (append results nil)))
           (length inflight))))))
 
 (cl-defun efrit-decide-many-sync (inputs questions &rest args)
   "Like `efrit-decide-many' but wait; return the results list.
 ARGS are its keyword arguments.  Emacs keeps processing; C-g cancels
 what is left and returns what came back (missing ones carry the error
-\"cancelled\")."
+\"cancelled\"): ninety answers of a triage are not thrown away at the
+ninety-first."
   (let* ((results nil) (done nil)
          (cancel (apply #'efrit-decide-many inputs questions
                         (lambda (r) (setq results r done t))
                         args)))
     (condition-case nil
-        (efrit-http-wait-while (lambda () (not done)) cancel)
-      (quit (setq results (mapcar (lambda (in) (list in nil "cancelled")) inputs))
-            (signal 'quit nil)))
+        (efrit-http-wait-while (lambda () (not done)) (lambda () (funcall cancel t)))
+      ;; the quit ended the wait; the partial results are the answer
+      (quit nil))
     results))
 
 ;;;; Showing answers

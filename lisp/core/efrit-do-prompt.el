@@ -16,13 +16,14 @@
 
 (require 'cl-lib)
 (require 'efrit-log)
+(require 'efrit-common)       ; efrit-truncate-string
+(require 'efrit-tool-utils)   ; efrit-tool--get-project-root
 (require 'efrit-instructions)
 (require 'efrit-todo)
 
 ;; Forward declarations for functions used from efrit-do.el
 (declare-function efrit-do--get-context-items "efrit-do")
 (declare-function efrit-do--build-error-context "efrit-do")
-(declare-function efrit-tool--get-project-root "efrit-tools")
 (declare-function efrit-context-item-command "efrit-context")
 (declare-function efrit-context-item-result "efrit-context")
 
@@ -36,6 +37,9 @@ Defined here, where the prompt reads it, and reused by efrit-do:
 the REPL loop builds its system prompt without efrit-do loaded.")
 (defvar efrit-do-max-retries)
 (defvar efrit-project-root)
+
+(defconst efrit-do-previous-context-max-chars 400
+  "Most characters of the last command and of its result in PREVIOUS CONTEXT.")
 
 ;;; Extension hook
 
@@ -127,8 +131,8 @@ Returns a string (possibly empty) ready to splice into the prompt."
    "  or no Emacs facility exists (check with emacs_apropos first)\n"
    "- eval_sexp evaluates INSIDE the running Emacs you are working in. Prefer it: to test\n"
    "  Lisp, eval it here (a temp buffer, ert if loaded). A second Emacs (`emacs --batch`)\n"
-   "  is for one thing only: a test that must run in a clean emacs -Q. Byte-compile with\n"
-   "  (byte-compile-file …) here; package operations go to the user. When you do start\n"
+   "  is for one thing only: a test that must run in a clean emacs -Q. Load a project\n"
+   "  file with load_project_file; package operations go to the user. When you do start\n"
    "  one, write \"This needs a separate Emacs because …\" first; the reviewer requires it.\n"
    "- If code you test needs a definition this Emacs lacks (a macro, a library), do NOT stub\n"
    "  it with a defmacro/defalias of your own: ask the user how they want it provided\n"
@@ -399,8 +403,8 @@ Returns a string (possibly empty) ready to splice into the prompt."
    "  - Customization: (defcustom package-name-option ...)\n"
    "  - Constants: (defconst package-name-constant ...)\n\n"
    "**Testing Elisp:**\n"
-   "  - eval_sexp: (byte-compile-file \"path.el\") to check for errors\n"
-   "  - eval_sexp: (load-file \"path.el\") to test loading\n"
+   "  - load_project_file path=\"path.el\" to load it into this Emacs (eval_sexp refuses load-file)\n"
+   "  - run_ert selector=\"regexp\" to run its tests here\n"
    "  - get_diagnostics after editing to check for issues\n\n"))
 
 (declare-function efrit-approval-level "efrit-approval" (&optional session))
@@ -457,10 +461,15 @@ If SESSION-ID is provided, include session continuation protocol with WORK-LOG."
   (let ((context-info (when efrit-do--last-result
                         (let ((recent-items (efrit-do--get-context-items 1)))
                           (when recent-items
+                            ;; clipped: the result is every tool result of
+                            ;; the last command, and this is the system
+                            ;; prompt of every later request
                             (let ((item (car recent-items)))
                               (format "\n\nPREVIOUS CONTEXT:\nLast command: %s\nLast result: %s\n\n"
-                                      (efrit-context-item-command item)
-                                      (efrit-context-item-result item)))))))
+                                      (efrit-truncate-string (format "%s" (efrit-context-item-command item))
+                                                             efrit-do-previous-context-max-chars)
+                                      (efrit-truncate-string (format "%s" (efrit-context-item-result item))
+                                                             efrit-do-previous-context-max-chars)))))))
         (retry-info (when retry-count
                       (let ((rich-context (condition-case err
                                               (efrit-do--build-error-context)

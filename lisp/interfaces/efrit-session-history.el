@@ -325,8 +325,10 @@ SORT-TYPE can be: date-desc (default), date-asc, duration, success-first."
   (efrit-progress-show-session session-id))
 
 ;;;###autoload
-(defun efrit-do-clear-history ()
-  "Interactively clear old sessions from history."
+(defun efrit-session-history-clear ()
+  "Interactively clear old sessions from history.
+This deletes session directories on disk.  `efrit-do-clear-history'
+in efrit-do clears the in-memory command ring."
   (interactive)
   (let* ((sessions (efrit-session-history--list-all-sessions))
          (count (length sessions))

@@ -107,32 +107,47 @@ Buffer is read-only and set up for real-time event display."
     (with-current-buffer buffer
       ;; Set up buffer-local variables
       (setq-local efrit-progress-session-id session-id)
-      (setq-local inhibit-read-only t)
       (setq-local truncate-lines t)
-      
+
       ;; Initialize buffer if empty
       (when (zerop (buffer-size))
-        (insert "Efrit Progress Buffer\n")
-        (insert "====================\n\n")
-        (insert (format "Session: %s\n" session-id))
-        (insert (format "Started: %s\n\n" (format-time-string "%Y-%m-%d %H:%M:%S")))
-        (insert "--- Events ---\n")
-        (insert "Press C-g to interrupt execution\n\n"))
-      
+        (let ((inhibit-read-only t))
+          (insert "Efrit Progress Buffer\n")
+          (insert "====================\n\n")
+          (insert (format "Session: %s\n" session-id))
+          (insert (format "Started: %s\n\n" (format-time-string "%Y-%m-%d %H:%M:%S")))
+          (insert "--- Events ---\n")
+          (insert "Press C-g to interrupt execution\n\n")))
+
       ;; Set up interrupt handler with local keymap
       (use-local-map efrit-progress-mode-map)
-      
-      ;; Make read-only by default (will be toggled during inserts)
+
+      ;; Read-only for the user; the inserts bind `inhibit-read-only'
       (setq-local buffer-read-only t)
       (setq-local mode-line-process " [Progress]")
-      
+      (add-hook 'kill-buffer-hook #'efrit-progress--forget-killed-buffer nil t)
+
       ;; Store reference
       (puthash session-id buffer efrit-progress-buffers))
     buffer))
 
+(defun efrit-progress--forget-killed-buffer ()
+  "Drop the registry entry of the progress buffer being killed, if it is still its session's."
+  (when-let* ((session-id (and (boundp 'efrit-progress-session-id) efrit-progress-session-id)))
+    (when (eq (gethash session-id efrit-progress-buffers) (current-buffer))
+      (remhash session-id efrit-progress-buffers))))
+
 (defun efrit-progress-get-buffer (session-id)
-  "Get existing progress buffer for SESSION-ID, or nil if not created."
-  (gethash session-id efrit-progress-buffers))
+  "Get existing progress buffer for SESSION-ID, or nil if not created.
+A buffer the user killed is forgotten here: the entry survived the
+kill and the next event selected a dead buffer, which took the loop's
+event sink down with it."
+  (let ((buffer (gethash session-id efrit-progress-buffers)))
+    (cond
+     ((null buffer) nil)
+     ((buffer-live-p buffer) buffer)
+     (t (remhash session-id efrit-progress-buffers)
+        nil))))
 
 (defun efrit-progress-insert-event (session-id event-type event-data)
   "Insert a formatted event into SESSION-ID's progress buffer.
@@ -183,12 +198,14 @@ Returns the number of characters inserted."
                     (goto-char (point-max))
                     (recenter -3)))))
             
-            ;; Check buffer size: archive when keeping history,
-            ;; otherwise trim the oldest half in place so the live
-            ;; session keeps recording
+            ;; Check buffer size: archive when keeping history (and
+            ;; start a fresh buffer, so the session keeps recording),
+            ;; otherwise trim the oldest half in place
             (when (> (buffer-size) efrit-progress-max-buffer-size)
               (if efrit-progress-keep-archived-buffers
-                  (efrit-progress-archive-buffer session-id)
+                  (progn
+                    (efrit-progress-archive-buffer session-id)
+                    (efrit-progress-create-buffer session-id))
                 (delete-region (point-min)
                                (max (point-min)
                                     (- (point-max)

@@ -324,7 +324,14 @@ loaded for the purpose."
 (defun efrit-prompt--wait-for-turn (me label)
   "Block until no other session's prompt is open; ME is this session's id.
 Called from a tool, so the wait is user-waiting time, and C-g here
-quits the waiting tool as it would at the prompt itself."
+quits the waiting tool as it would at the prompt itself.
+
+`sit-for' returns at once, without reading anything, while input is
+pending: this wait runs on top of the first prompt's command loop
+\(the second session's tool arrived through a timer), so a key pressed
+for the first menu stays unread and the loop would spin on it.  With
+input pending the poll yields to process output and timers instead,
+which is where a remote answer to the first prompt arrives."
   (let ((said nil))
     (while (and efrit-prompt--owner (not (equal efrit-prompt--owner me)))
       (unless said
@@ -334,7 +341,9 @@ quits the waiting tool as it would at the prompt itself."
                        (list (cons :text (format "⛨ %s waits for the other session's prompt to be answered" label))
                              (cons :face 'shadow) (cons :kind 'sandbox))))
       (efrit-with-user-waiting
-        (sit-for efrit-prompt-queue-poll-seconds)))))
+        (if (input-pending-p t)
+            (accept-process-output nil 0.05)
+          (sit-for efrit-prompt-queue-poll-seconds))))))
 
 ;;; Prompts answered from elsewhere
 ;;

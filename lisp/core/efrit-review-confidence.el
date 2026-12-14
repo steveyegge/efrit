@@ -165,17 +165,15 @@ requests come from running it."
           (delq nil
                 (mapcar (lambda (p)
                           (when (stringp p)
+                            ;; a relative path is the project's; an
+                            ;; absolute one is left where it points
                             (let ((abs (condition-case nil
-                                           (if (file-name-absolute-p (expand-file-name p))
-                                               (expand-file-name p (efrit-sandbox-project-root))
-                                             p)
+                                           (expand-file-name p (efrit-sandbox-project-root))
                                          (error p))))
                               (cons cap (efrit-sandbox--canonical-target cap abs)))))
                         paths))))))))
 
 ;;;; Facts and score
-
-(defvar efrit-review-confidence--granted-repos-cache nil)
 
 (defun efrit-review-confidence--granted-repo-p (path)
   "Non-nil when PATH lies inside a repository the user granted in any past session."
@@ -353,15 +351,17 @@ score over its would-ask requests, or nil when nothing would ask."
 
 (defun efrit-review-confidence-remember-grant (use confidence scope)
   "Record that the reviewer vouched for USE's requests at CONFIDENCE with SCOPE.
-SCOPE is `once' or `session'; `project' is lowered to `session'.
-The sandbox finds these in the turn state before it prompts.  At an
-approval level that does not let the reviewer vouch (manual), nothing
-is recorded and the user is asked as before."
+SCOPE is `once' or `session'; anything else, `project' or a missing
+grant, is `once': a vouch that does not say how far it goes is good
+for this request alone.  The sandbox finds these in the turn state
+before it prompts.  At an approval level that does not let the
+reviewer vouch (manual), nothing is recorded and the user is asked as
+before."
   (when (and efrit-review-auto-grant-threshold
              (numberp confidence)
              (>= confidence efrit-review-auto-grant-threshold)
              (or (not (efrit-approval--session)) (efrit-approval-vouch-p)))
-    (let ((scope (if (memq scope '(once session)) scope 'session))
+    (let ((scope (if (eq scope 'session) 'session 'once))
           (ceiling (efrit-review-confidence-ceiling use)))
       (when (and ceiling (>= ceiling efrit-review-auto-grant-threshold))
         (dolist (req (ignore-errors (efrit-review-confidence-requests use)))

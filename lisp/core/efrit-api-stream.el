@@ -27,18 +27,20 @@
 ;;   remaining tool_use deltas are dropped and the callback gets an
 ;;   `interrupted' error;
 ;; - treats a stall (no data for `efrit-api-stream-stall-seconds')
-;;   as degraded success when partial content exists
-;;   (minuet's rule): the caller receives what arrived with
-;;   stop_reason "end_turn" and a :partial marker, rather than nothing.
+;;   as degraded success when partial text exists (minuet's rule):
+;;   the caller receives the text that arrived with stop_reason
+;;   "end_turn" and a :partial marker, rather than nothing; a tool
+;;   call cut in half is dropped, never run with what arrived.
 ;;
 ;; `efrit-api-request-transforms' and `efrit-api-extra-body' apply
 ;; here exactly as in the url-retrieve path.  The curl program is
 ;; `efrit-api-stream-curl-program'; tests point it at a script that
 ;; emits a canned stream.
 ;;
-;; Credentials never appear on the command line: headers are passed
-;; through a temp config file read with `curl --config', which is
-;; deleted when the process exits.
+;; Credentials never appear on the command line: the URL and the
+;; headers are passed through a temp config file read with
+;; `curl --config' (`efrit-http-write-curl-config'), which is deleted
+;; when the process exits.
 
 ;;; Code:
 
@@ -47,6 +49,7 @@
 (require 'json)
 (require 'efrit-common)
 (require 'efrit-api)
+(require 'efrit-http)            ; efrit-http-write-curl-config
 (require 'efrit-chat-response)   ; efrit-response-usage in the sentinel
 (require 'efrit-log)
 
@@ -89,7 +92,6 @@ When nil (or curl is missing) the url-retrieve path is used."
   (json-acc nil)         ; alist INDEX -> accumulated input_json string
   message                ; hash from message_start (usage, model, id)
   stop-reason usage
-  (status-line nil) (http-status nil)
   (finished nil) (partial nil) (cancelled nil)
   (error-body "")
   (started nil)           ; float-time the request left, for the log
@@ -100,6 +102,27 @@ When nil (or curl is missing) the url-retrieve path is used."
   "List of in-flight `efrit-api-stream' structs.")
 
 ;;; SSE parsing
+
+(defun efrit-api-stream--tool-input (name json)
+  "The input hash of tool_use NAME from its accumulated JSON text.
+Empty text is an empty object.  Text that does not parse becomes an
+object holding only the parse error under `efrit-tool-use-bad-input-key':
+a call whose arguments never arrived must not run with empty ones.
+The loop reads the mark with `efrit-tool-use-bad-input' and answers
+the call with an error result instead of running it."
+  (condition-case err
+      (if (string-empty-p json)
+          (make-hash-table :test 'equal)
+        (json-parse-string json :object-type 'hash-table :array-type 'array))
+    (error
+     (efrit-log 'warn "tool_use %s: input JSON did not parse (%s); the call will not run"
+                name (error-message-string err))
+     (let ((input (make-hash-table :test 'equal)))
+       (puthash efrit-tool-use-bad-input-key
+                (format "the input JSON of this tool call did not parse (%s; %d characters received)"
+                        (error-message-string err) (length json))
+                input)
+       input))))
 
 (defun efrit-api-stream--handle-event (st event data)
   "Fold one SSE EVENT with parsed DATA (hash) into ST."
@@ -147,17 +170,9 @@ When nil (or curl is missing) the url-retrieve path is used."
             (blk (cdr (assoc idx (efrit-api-stream-blocks st))))
             (acc (assoc idx (efrit-api-stream-json-acc st))))
        (when (and blk acc)
-         (puthash "input"
-                  (condition-case nil
-                      (if (string-empty-p (cdr acc))
-                          (make-hash-table :test 'equal)
-                        (json-parse-string (cdr acc) :object-type 'hash-table
-                                           :array-type 'array))
-                    (error
-                     (efrit-log 'warn "tool_use %s: unparsable input JSON, passing empty"
-                                (gethash "name" blk))
-                     (make-hash-table :test 'equal)))
-                  blk))))
+         (puthash "input" (efrit-api-stream--tool-input (gethash "name" blk) (cdr acc)) blk)
+         ;; what stays in json-acc is a tool_use block whose stop never came
+         (setf (efrit-api-stream-json-acc st) (delq acc (efrit-api-stream-json-acc st))))))
     ("message_delta"
      (when-let* ((d (gethash "delta" data)))
        (when-let* ((sr (gethash "stop_reason" d)))
@@ -210,9 +225,9 @@ When nil (or curl is missing) the url-retrieve path is used."
                 (make-hash-table :test 'equal)))
         (blocks (sort (copy-sequence (efrit-api-stream-blocks st))
                       (lambda (a b) (< (car a) (car b))))))
-    ;; A cancelled stream keeps only its text: a tool call cut in half
-    ;; cannot run, and the API would want a result for it
-    (when (efrit-api-stream-cancelled st)
+    ;; A cancelled or cut stream keeps only its text: a tool call cut
+    ;; in half cannot run, and the API would want a result for it
+    (when (or (efrit-api-stream-cancelled st) (efrit-api-stream-partial st))
       (setq blocks (cl-remove-if-not (lambda (b) (equal (gethash "type" (cdr b)) "text")) blocks)))
     ;; A thinking block with no text or no signature (the stream cut
     ;; before its signature, or the model sent an empty one) cannot go
@@ -221,19 +236,19 @@ When nil (or curl is missing) the url-retrieve path is used."
       (when (> dead 0)
         (efrit-log 'debug "stream: dropped %d thinking block(s) without text or signature" dead)
         (setq blocks (cl-remove-if (lambda (b) (efrit-content-dead-thinking-p (cdr b))) blocks))))
-    ;; tool_use blocks that never got content_block_stop: finalize input
-    (dolist (b blocks)
-      (let ((blk (cdr b)))
-        (when (and (equal (gethash "type" blk) "tool_use")
-                   (not (gethash "input" blk)))
-          (puthash "input" (make-hash-table :test 'equal) blk))))
+    ;; tool_use blocks that never got content_block_stop still carry the
+    ;; empty input of content_block_start: finalize from what arrived
+    (dolist (acc (efrit-api-stream-json-acc st))
+      (when-let* ((blk (cdr (assoc (car acc) blocks))))
+        (puthash "input" (efrit-api-stream--tool-input (gethash "name" blk) (cdr acc)) blk)))
     (puthash "content" (vconcat (mapcar #'cdr blocks)) resp)
-    (puthash "stop_reason" (or (efrit-api-stream-stop-reason st)
-                               ;; partial: pretend a clean end so the loop
-                               ;; renders what we have
-                               (if (cl-some (lambda (b) (equal (gethash "type" (cdr b)) "tool_use"))
-                                            blocks)
-                                   "tool_use" "end_turn"))
+    (puthash "stop_reason"
+             (cond
+              ;; what arrived is an answer to render, never a tool round
+              ((or (efrit-api-stream-cancelled st) (efrit-api-stream-partial st)) "end_turn")
+              ((efrit-api-stream-stop-reason st))
+              ((cl-some (lambda (b) (equal (gethash "type" (cdr b)) "tool_use")) blocks) "tool_use")
+              (t "end_turn"))
              resp)
     (when (efrit-api-stream-usage st)
       (puthash "usage" (efrit-api-stream-usage st) resp))
@@ -292,25 +307,26 @@ When nil (or curl is missing) the url-retrieve path is used."
           (efrit-api--log-response response (efrit-api-stream-started st)
                                    (nth 3 (efrit-api-stream-context st)))
           (funcall cb response nil)))
-       ;; curl 28 = operation timed out; anything else non-zero is transport
-       ((and (/= exit 0) have-content)
+       ;; The stream ended before message_stop: curl 28 = no data for
+       ;; the stall period, another non-zero exit = transport, exit 0 =
+       ;; the server closed early.  Text that arrived is delivered as a
+       ;; degraded answer; a tool call cut in half is not (the response
+       ;; drops it), so a stream holding nothing else fails, and the
+       ;; loop may send the request again
+       ((efrit-api-stream--text-blocks-p st)
         (setf (efrit-api-stream-partial st) t)
         (efrit-log 'warn "stream ended early (curl exit %d); delivering partial content" exit)
         (funcall cb (efrit-api-stream-response st) nil))
        ((/= exit 0)
         (funcall cb nil (efrit-api-stream--fail
-                         st (format "curl exit %d%s%s" exit
+                         st (format "curl exit %d%s" exit
                                     (pcase exit (28 (format " (no data for %ds)" efrit-api-stream-stall-seconds))
                                            (6 " (could not resolve host)")
                                            (7 " (connection refused)") (35 " (TLS handshake failed)")
-                                           (56 " (connection reset)") (_ ""))
-                                    (if (efrit-api-stream-http-status st)
-                                        (format ", HTTP %s" (efrit-api-stream-http-status st))
-                                      "")))))
-       ;; exit 0 but no message_stop: server closed early
+                                           (56 " (connection reset)") (_ ""))))))
        (have-content
-        (setf (efrit-api-stream-partial st) t)
-        (funcall cb (efrit-api-stream-response st) nil))
+        (funcall cb nil (efrit-api-stream--fail
+                         st "stream ended before a complete answer arrived (no message_stop)")))
        (t (funcall cb nil (efrit-api-stream--fail
                            st (if (string-empty-p (efrit-api-stream-buffer st))
                                   "Empty response from endpoint"
@@ -340,16 +356,6 @@ to execute and no result to pair with."
                 (or (gethash "message" err) body)))
     (error (format "API Error: %s" (string-trim body)))))
 
-(defun efrit-api-stream--write-config (headers)
-  "Write HEADERS to a private temp file in curl config syntax; return its path."
-  (let ((file (make-temp-file "efrit-curl-" nil ".cfg")))
-    (with-temp-file file
-      (dolist (h headers)
-        (insert (format "header = %s\n"
-                        (prin1-to-string (format "%s: %s" (car h) (cdr h)))))))
-    (set-file-modes file #o600)
-    file))
-
 (defun efrit-api-stream-request (request-data callback &optional on-text)
   "Stream REQUEST-DATA to the Messages API.
 CALLBACK is (lambda (RESPONSE ERROR)) with the assembled response
@@ -363,7 +369,8 @@ Returns the `efrit-api-stream' handle, for `efrit-api-stream-cancel'."
                (efrit-api-apply-extra-body
                 (append request-data '(("stream" . t))))))
          (body-file (make-temp-file "efrit-body-" nil ".json"))
-         (config (efrit-api-stream--write-config
+         (config (efrit-http-write-curl-config
+                  "efrit-curl-" (plist-get req :url)
                   (cons '("accept" . "text/event-stream") (plist-get req :headers))))
          (st (efrit-api-stream--make :callback callback :on-text on-text
                                      :config-file config
@@ -375,41 +382,49 @@ Returns the `efrit-api-stream' handle, for `efrit-api-stream-cancel'."
                                                     (alist-get "model" request-data nil nil #'equal)
                                                     "curl (streaming)"
                                                     efrit-api-request-purpose))))
-    (with-temp-file body-file
-      (set-buffer-multibyte nil)
-      (insert (efrit-api-encode-request (plist-get req :body))))
-    (set-file-modes body-file #o600)
-    (let* ((default-directory (if (file-directory-p default-directory)
-                                  default-directory
-                                temporary-file-directory))
-           (proc
-           ;; curl inherits `default-directory'; a caller whose buffer
-           ;; sits in a directory that no longer exists (a deleted
-           ;; project) must not fail the request
-           (make-process
-            :name "efrit-stream"
-            :buffer nil
-            :command (list efrit-api-stream-curl-program
-                           "--silent" "--show-error" "--no-buffer"
-                           "--fail-with-body"
-                           ;; Abort only when nothing arrives for the
-                           ;; stall period, never a live stream
-                           "--speed-time" (number-to-string efrit-api-stream-stall-seconds)
-                           "--speed-limit" "1"
-                           "--config" config
-                           "--data-binary" (concat "@" body-file)
-                           "--request" "POST"
-                           (plist-get req :url))
-            :connection-type 'pipe
-            :coding 'utf-8-unix
-            :noquery t
-            :filter (lambda (p c) (efrit-api-stream--filter st p c))
-            :sentinel (lambda (p e)
-                        (ignore-errors (delete-file body-file))
-                        (efrit-api-stream--sentinel st p e)))))
-      (setf (efrit-api-stream-process st) proc)
-      (push st efrit-api-stream--active)
-      st)))
+    ;; Until curl runs, nothing else deletes the files; the config
+    ;; holds the key, so a failure before or in `make-process' (curl
+    ;; missing, fork failure) must not leave it behind
+    (condition-case err
+        (progn
+          (with-temp-file body-file
+            (set-buffer-multibyte nil)
+            (insert (efrit-api-encode-request (plist-get req :body))))
+          (set-file-modes body-file #o600)
+          (let* ((default-directory (if (file-directory-p default-directory)
+                                        default-directory
+                                      temporary-file-directory))
+                 (proc
+                  ;; curl inherits `default-directory'; a caller whose buffer
+                  ;; sits in a directory that no longer exists (a deleted
+                  ;; project) must not fail the request
+                  (make-process
+                   :name "efrit-stream"
+                   :buffer nil
+                   :command (list efrit-api-stream-curl-program
+                                  "--silent" "--show-error" "--no-buffer"
+                                  "--fail-with-body"
+                                  ;; Abort only when nothing arrives for the
+                                  ;; stall period, never a live stream
+                                  "--speed-time" (number-to-string efrit-api-stream-stall-seconds)
+                                  "--speed-limit" "1"
+                                  "--config" config
+                                  "--data-binary" (concat "@" body-file)
+                                  "--request" "POST")
+                   :connection-type 'pipe
+                   :coding 'utf-8-unix
+                   :noquery t
+                   :filter (lambda (p c) (efrit-api-stream--filter st p c))
+                   :sentinel (lambda (p e)
+                               (ignore-errors (delete-file body-file))
+                               (efrit-api-stream--sentinel st p e)))))
+            (setf (efrit-api-stream-process st) proc)
+            (push st efrit-api-stream--active)
+            st))
+      (error
+       (ignore-errors (delete-file body-file))
+       (efrit-api-stream--cleanup st)
+       (signal (car err) (cdr err))))))
 
 (defun efrit-api-stream-active-p (session-id)
   "Non-nil when a request of SESSION-ID is in flight."
@@ -417,14 +432,15 @@ Returns the `efrit-api-stream' handle, for `efrit-api-stream-cancel'."
            efrit-api-stream--active))
 
 (defun efrit-api-stream-cancel (&optional st)
-  "Cancel stream ST, or every active stream when nil.
-ST may also be a session id: then the streams of that session.
-The callback receives error \"interrupted\", or the partial answer."
+  "Cancel stream ST; its callback receives error \"interrupted\", or the partial answer.
+ST may also be a session id (a string): then the streams of that
+session; or `all': every active stream.  nil cancels nothing: a
+caller without a session must not end other sessions' requests."
   (dolist (s (cond
               ((efrit-api-stream-p st) (list st))
               ((stringp st) (cl-remove-if-not (lambda (x) (equal (efrit-api-stream-session-id x) st))
                                               efrit-api-stream--active))
-              (t (copy-sequence efrit-api-stream--active))))
+              ((eq st 'all) (copy-sequence efrit-api-stream--active))))
     (setf (efrit-api-stream-cancelled s) t)
     (when-let* ((p (efrit-api-stream-process s)))
       (when (process-live-p p)

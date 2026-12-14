@@ -45,6 +45,7 @@
 (require 'url)
 (require 'efrit-log)
 (require 'efrit-events)
+(require 'efrit-api)             ; efrit-api-display-url
 
 (declare-function efrit-common-get-base-url "efrit-common")
 
@@ -83,11 +84,25 @@ the endpoint down after the first retry pause ended the whole
 process, no retry, no question, the turn hung until the user cancelled
 \(2026-12-09 live drive, step 3 part 2).")
 
+(defconst efrit-reconnect--transient-error-types
+  '("overloaded_error" "rate_limit_error" "api_error" "timeout_error"
+    ;; a gateway dropped the upstream stream before the final event
+    "provider_connection_failed")
+  "API error types (the error object's `type') that mean the request may be repeated.
+Both transports report such an error as \"API Error (TYPE): message\".")
+
+(defconst efrit-reconnect--permanent-error-types
+  '("invalid_request_error" "authentication_error" "permission_error"
+    "not_found_error" "request_too_large" "billing_error")
+  "API error types that would come back the same: do not retry.")
+
 (defconst efrit-reconnect--transport-regexps
   '("connection stalled" "No response within" "No response from the endpoint" "timed out" "timeout"
     "Name or service not known" "Could not resolve" "DNS" "connection refused"
     "Connection reset" "connection broken" "Network is unreachable" "Temporary failure"
     "failed to connect" "exited abnormally" "curl: (\\(?:6\\|7\\|28\\|35\\|52\\|55\\|56\\))"
+    ;; the streaming transport's wording of the same curl exits
+    "curl exit \\(?:6\\|7\\|28\\|35\\|52\\|55\\|56\\)\\b"
     "HTTP error: (error http 5[0-9][0-9])" "\"type\": *\"overloaded_error\""
     "\\b5[0-9][0-9]\\b.*\\(?:Bad Gateway\\|Service Unavailable\\|Gateway Time-out\\|Internal Server Error\\)"
     "Bad Gateway" "Service Unavailable" "Gateway Time-?out" "\\b429\\b" "\\b529\\b"
@@ -97,18 +112,40 @@ process, no retry, no question, the turn hung until the user cancelled
     "connection ended" "stream ended"
     ;; a well-formed answer with nothing in it (efrit-loop, 0.33.0)
     "\\`empty response")
-  "Error texts that mean the request never got a real answer and may be repeated.")
+  "Error texts that mean the request never got a real answer and may be repeated.
+Consulted when the text names no API error type.")
 
 (defconst efrit-reconnect--permanent-regexps
   '("\\b40[013]\\b" "invalid_request_error" "authentication_error" "permission_error"
     "not_found_error" "content filtering" "Output blocked" "interrupted")
   "Error texts that would come back the same: do not retry.")
 
+(defun efrit-reconnect--error-part (error-text)
+  "ERROR-TEXT without the request line `efrit-api-describe-failure' puts first.
+That line carries the purpose, the URL and the model; the classifier
+must see none of them: \"(session …, 400 messages)\" read as an HTTP
+400, and a model name or path can match anything."
+  (if (string-match "\\`[^\n]* → [^\n]* (model [^\n]*, via [^\n]*) failed\\.\n" error-text)
+      (substring error-text (match-end 0))
+    error-text))
+
+(defun efrit-reconnect--error-type (error-text)
+  "The API error type ERROR-TEXT names, as in \"API Error (TYPE): …\", or nil."
+  (and (string-match "API Error (\\([a-z_]+\\))" error-text)
+       (match-string 1 error-text)))
+
 (defun efrit-reconnect-transient-p (error-text)
-  "Non-nil when ERROR-TEXT describes a transport failure worth retrying."
-  (and (stringp error-text)
-       (not (cl-some (lambda (re) (string-match-p re error-text)) efrit-reconnect--permanent-regexps))
-       (cl-some (lambda (re) (string-match-p re error-text)) efrit-reconnect--transport-regexps)))
+  "Non-nil when ERROR-TEXT describes a transport failure worth retrying.
+An API error type in the text decides; without one, the wording does."
+  (when (stringp error-text)
+    (save-match-data
+      (let* ((text (efrit-reconnect--error-part error-text))
+             (type (efrit-reconnect--error-type text)))
+        (cond
+         ((member type efrit-reconnect--permanent-error-types) nil)
+         ((member type efrit-reconnect--transient-error-types) t)
+         (t (and (not (cl-some (lambda (re) (string-match-p re text)) efrit-reconnect--permanent-regexps))
+                 (cl-some (lambda (re) (string-match-p re text)) efrit-reconnect--transport-regexps))))))))
 
 (defun efrit-reconnect-backoff (attempt)
   "Seconds to wait before retry number ATTEMPT (1-based)."
@@ -139,7 +176,8 @@ Tests and the drive replace it.")
                           ;; answered; only a connection-level error means no
                           (up (or (null err)
                                   (and (consp err) (eq (cadr err) 'http)))))
-                     (efrit-log 'info "reconnect: probe %s -> %s" url (if up "answers" (format "%S" err)))
+                     (efrit-log 'info "reconnect: probe %s -> %s" (efrit-api-display-url url)
+                                (if up "answers" (format "%S" err)))
                      (let ((kill-buffer-query-functions nil))
                        (ignore-errors (kill-buffer (current-buffer))))
                      (funcall callback up))))
@@ -154,7 +192,8 @@ Tests and the drive replace it.")
                                    (set-process-query-on-exit-flag p nil)
                                    (delete-process p))
                                  (let ((kill-buffer-query-functions nil)) (kill-buffer buffer)))
-                               (efrit-log 'info "reconnect: probe %s -> no answer in %ds" url efrit-reconnect-probe-timeout)
+                               (efrit-log 'info "reconnect: probe %s -> no answer in %ds"
+                                          (efrit-api-display-url url) efrit-reconnect-probe-timeout)
                                (funcall callback nil))))))
     (error
      (efrit-log 'warn "reconnect: probe could not start: %s" (error-message-string err))

@@ -139,7 +139,9 @@ Otherwise the live model/caching checks run only with a prefix arg."
 
 (defun efrit-doctor--check-install ()
   (efrit-doctor--layer "Installation"
-    (let* ((lib (locate-library "efrit"))
+    ;; the loaded copy, not the first on load-path: with a shadowing
+    ;; install (warned about below) the two differ
+    (let* ((lib (or (symbol-file 'efrit 'provide) (locate-library "efrit")))
            (dir (and lib (file-name-directory lib))))
       (if (not lib)
           (efrit-doctor--fail "efrit.el not on load-path"
@@ -293,12 +295,13 @@ Otherwise the live model/caching checks run only with a prefix arg."
                              (cons 'gnutls-x509pki
                                    (gnutls-boot-parameters :type 'gnutls-x509pki
                                                            :hostname host))))
-                   (proc (make-network-process
-                          :name "efrit-doctor-probe" :host host :service port
-                          :nowait nil :tls-parameters tls)))
-              (delete-process proc)
-              (efrit-doctor--ok (format "%s to %s:%d succeeds" (if tls "TCP/TLS" "TCP")
-                                        host port))
+                   (why (efrit-doctor--probe-connect host port tls)))
+              (if why
+                  (efrit-doctor--fail (format "Cannot connect to %s:%d" host port)
+                                      (format "%s\nCheck VPN/proxy (url-proxy-services, HTTPS_PROXY) and that the host name is right."
+                                              why))
+                (efrit-doctor--ok (format "%s to %s:%d succeeds" (if tls "TCP/TLS" "TCP")
+                                          host port)))
               (when (and (equal (url-type u) "https") (not tls))
                 (efrit-doctor--warn "This Emacs has no GnuTLS"
                                     "https requests will fall back to an external tls program or fail; check (gnutls-available-p).")))
@@ -306,6 +309,32 @@ Otherwise the live model/caching checks run only with a prefix arg."
            (efrit-doctor--fail (format "Cannot connect to %s:%d" host port)
                                (format "%s\nCheck VPN/proxy (url-proxy-services, HTTPS_PROXY) and that the host name is right."
                                        (error-message-string err)))))))))
+
+(defconst efrit-doctor--probe-seconds 5
+  "Seconds the endpoint probe waits for the connection before it gives up.")
+
+(defun efrit-doctor--probe-connect (host port tls)
+  "Connect to HOST:PORT (with TLS parameters TLS) without blocking Emacs.
+Returns nil when the connection opened, else a string saying why not.
+A blocking connect sits in the OS for its own timeout (over a minute)
+when a firewall drops the packets, which is the usual reason the
+doctor is run; the asynchronous connect is given
+`efrit-doctor--probe-seconds' and then abandoned."
+  (let* ((event nil)
+         (proc (make-network-process
+                :name "efrit-doctor-probe" :host host :service port
+                :nowait t :noquery t :tls-parameters tls
+                :sentinel (lambda (_proc text) (setq event (string-trim text)))))
+         (deadline (+ (float-time) efrit-doctor--probe-seconds)))
+    (unwind-protect
+        (progn
+          (while (and (eq (process-status proc) 'connect) (< (float-time) deadline))
+            (accept-process-output nil 0.1))
+          (pcase (process-status proc)
+            ('open nil)
+            ('connect (format "no answer within %d seconds" efrit-doctor--probe-seconds))
+            (status (or event (format "%s" status)))))
+      (delete-process proc))))
 
 ;;; 5+6. Live request
 
@@ -873,7 +902,7 @@ plain `diff -u' and logs it once; this says so up front."
                     (if live "with live API check" "static checks only (C-u for live check)")))
     ;; Which doctor is this?  Stale .elc and half-reloaded sessions are
     ;; the most common reason a fix "isn't there".
-    (let* ((src (or (locate-library "efrit-doctor") "?"))
+    (let* ((src (or (symbol-file 'efrit-doctor 'provide) (locate-library "efrit-doctor") "?"))
            (el (and (string-suffix-p ".elc" src) (substring src 0 -1))))
       (insert (propertize
                (format "doctor source: %s (%s)%s\n\n"

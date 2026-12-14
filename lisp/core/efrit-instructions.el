@@ -63,6 +63,7 @@
 (require 'efrit-log)
 (require 'efrit-tool-utils)   ; efrit-tool--get-project-root
 (declare-function efrit-show-popup "efrit-ui-helpers")
+(declare-function efrit-sandbox--always-denied-name-p "efrit-sandbox" (target))
 
 (defgroup efrit-instructions nil
   "Loading of project instruction files (AGENTS.md, CLAUDE.md)."
@@ -176,13 +177,39 @@ remote-rooted session could start (2026-11-11)."
                names)))))
 
 (defun efrit-instructions--readable-file-p (path)
-  "Non-nil when PATH is a readable file, not a directory."
-  (and (file-readable-p path) (not (file-directory-p path))))
+  "Non-nil when PATH is a readable regular file: not a directory, device or FIFO."
+  (and (file-readable-p path) (file-regular-p path)))
+
+(defun efrit-instructions--under-p (path root)
+  "Non-nil when what PATH names lies under directory ROOT, symlinks resolved.
+An instruction file comes with the checkout, so a committed symlink
+out of the tree (CLAUDE.md -> ../../.netrc) must not be followed."
+  (let ((root (file-name-as-directory (file-truename root)))
+        (true (file-truename path)))
+    (and (> (length true) (length root))
+         (string-prefix-p root true))))
+
+(defun efrit-instructions--importable-p (path within)
+  "Non-nil when PATH may be spliced in as an @import.
+PATH must be a readable regular file, must not match the sandbox's
+`efrit-sandbox-always-deny' (as named or as resolved), and must lie
+under WITHIN when WITHIN is non-nil (only user files import freely).
+A sandbox that cannot be loaded refuses: the check fails closed.
+Called from inside `replace-regexp-in-string', so the match data is kept."
+  (save-match-data
+    (and (efrit-instructions--readable-file-p path)
+         (require 'efrit-sandbox nil t)
+         (fboundp 'efrit-sandbox--always-denied-name-p)
+         (not (efrit-sandbox--always-denied-name-p path))
+         (or (null within) (efrit-instructions--under-p path within)))))
 
 (defun efrit-instructions--first-in (dir names &optional listing)
   "The first of NAMES that is a readable file in DIR, as an absolute path, or nil.
-LISTING is DIR's `efrit-instructions--listing' when the caller has it."
-  (cl-some (lambda (path) (and (efrit-instructions--readable-file-p path) path))
+A file that resolves outside DIR (a symlink) does not count.  LISTING
+is DIR's `efrit-instructions--listing' when the caller has it."
+  (cl-some (lambda (path) (and (efrit-instructions--readable-file-p path)
+                               (efrit-instructions--under-p path dir)
+                               path))
            (efrit-instructions--candidate-paths dir names listing)))
 
 (defun efrit-instructions--ancestors (root)
@@ -223,7 +250,8 @@ for `efrit-instructions-remote-cache-seconds'."
       (when-let* ((path (efrit-instructions--first-in root efrit-instructions-files listing)))
         (push (cons path 'project) found))
       (dolist (path (efrit-instructions--candidate-paths root efrit-instructions-local-files listing))
-        (when (efrit-instructions--readable-file-p path)
+        (when (and (efrit-instructions--readable-file-p path)
+                   (efrit-instructions--under-p path root))
           (push (cons path 'local) found))))
     ;; A user file that is also an ancestor (project under ~) would
     ;; appear twice; keep the first occurrence.
@@ -237,7 +265,9 @@ for `efrit-instructions-remote-cache-seconds'."
       (let* ((size (file-attribute-size (file-attributes path)))
              (cut (and size (> size efrit-instructions-max-file-size))))
         (with-temp-buffer
-          (insert-file-contents path nil 0 (and cut efrit-instructions-max-file-size))
+          ;; the end is always given: a file whose reported size lies
+          ;; (a device, a growing file) still reads no more than the cap
+          (insert-file-contents path nil 0 efrit-instructions-max-file-size)
           (when cut
             (goto-char (point-max))
             (insert "\n" efrit-instructions-truncation-note "\n"))
@@ -246,10 +276,14 @@ for `efrit-instructions-remote-cache-seconds'."
      (efrit-log 'warn "instructions: cannot read %s: %s" path (error-message-string err))
      nil)))
 
-(defun efrit-instructions--expand-imports (text base-dir depth seen)
+(defun efrit-instructions--expand-imports (text base-dir depth seen &optional within)
   "Replace @PATH lines in TEXT with the named file's content.
 Paths resolve against BASE-DIR.  DEPTH counts down; SEEN is the list of
-files already on the import path, for cycle detection."
+files already on the import path, for cycle detection.  WITHIN is the
+directory every import must stay under (nil for a user file); an
+import outside it, or on the sandbox's always-deny list, is refused
+inline.  A checkout's CLAUDE.md must not read ~/.authinfo into the
+system prompt."
   (if (<= depth 0)
       text
     (replace-regexp-in-string
@@ -261,24 +295,33 @@ files already on the import path, for cycle detection."
          (cond
           ((member path seen)
            (format "[import skipped: %s is already being imported]" label))
-          ((not (and (file-readable-p path) (not (file-directory-p path))))
+          ((not (file-exists-p path))
            (format "[import not found: %s]" label))
+          ((not (efrit-instructions--importable-p path within))
+           (format "[import refused: %s is outside the instruction root or protected]" label))
           (t
            (let ((body (efrit-instructions--read-file path)))
              (if (null body)
                  (format "[import unreadable: %s]" label)
                (concat (format "<!-- imported from %s -->\n" label)
                        (efrit-instructions--expand-imports
-                        body (file-name-directory path) (1- depth) (cons path seen))
+                        body (file-name-directory path) (1- depth) (cons path seen) within)
                        (format "\n<!-- end of %s -->" label))))))))
      text t t)))
 
-(defun efrit-instructions--section (path layer)
-  "One labelled section for PATH at LAYER, or nil if unreadable."
+(defun efrit-instructions--section (path layer &optional root)
+  "One labelled section for PATH at LAYER, or nil if unreadable.
+ROOT is the project root; imports of a `project' or `local' file stay
+under it, those of an `ancestor' file under that file's directory,
+and a `user' file imports freely."
   (when-let* ((body (efrit-instructions--read-file path)))
     (let ((expanded (efrit-instructions--expand-imports
                      body (file-name-directory path)
-                     efrit-instructions-max-import-depth (list path))))
+                     efrit-instructions-max-import-depth (list path)
+                     (pcase layer
+                       ('user nil)
+                       ('ancestor (file-name-directory path))
+                       (_ (or root (file-name-directory path)))))))
       (format "### %s (%s)\n\n%s\n"
               (abbreviate-file-name path)
               (pcase layer
@@ -317,7 +360,7 @@ model that later sections take precedence."
     (if (and entry (nth 3 entry))
         (car (nth 3 entry))
       (let* ((located (efrit-instructions-locate root))
-             (sections (delq nil (mapcar (lambda (e) (efrit-instructions--section (car e) (cdr e)))
+             (sections (delq nil (mapcar (lambda (e) (efrit-instructions--section (car e) (cdr e) root))
                                          located)))
              (text (when sections
                      (concat

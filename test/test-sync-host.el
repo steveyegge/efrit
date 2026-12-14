@@ -23,6 +23,7 @@ directory and the peer connects to it as \"local\"."
   (declare (indent 0))
   `(let* ((efrit-data-directory (make-temp-file "efrit-sh-" t))
           (efrit-sync-auth--devices nil) (efrit-sync-auth--devices-loaded nil)
+          (efrit-sync-auth--hosts nil) (efrit-sync-auth--hosts-loaded nil)
           (efrit-sync-auth--pairings nil)
           (efrit-sync-host--peers nil) (efrit-sync-peer--links nil)
           (efrit-sync-host--logs (make-hash-table :test 'equal))

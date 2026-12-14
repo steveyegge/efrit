@@ -126,6 +126,23 @@ decoded key blob, as OpenSSH prints it."
          (hash (secure-hash 'sha256 bytes nil nil t)))
     (concat "SHA256:" (string-trim-right (base64-encode-string hash t) "="))))
 
+(defconst efrit-sync-auth-key-line-max 512
+  "Longest public key line a peer may present: an ed25519 line is 80 bytes plus a comment.")
+
+(defun efrit-sync-auth-key-line-p (line)
+  "Non-nil when LINE is one ed25519 public key line: type, base64 blob, optional comment.
+What a peer sends in `hello' ends up in the allowed_signers file that
+`ssh-keygen -Y verify' reads as policy, one key per line: a second
+line inside the string would be a second key for the same identity."
+  (and (stringp line)
+       (<= (length line) efrit-sync-auth-key-line-max)
+       (string-match-p "\\`ssh-ed25519 [A-Za-z0-9+/=]+\\( [^\n]*\\)?\\'" line)
+       t))
+
+(defun efrit-sync-auth-key-tokens (public-key-line)
+  "PUBLIC-KEY-LINE without its comment: the type and the blob."
+  (string-join (seq-take (split-string public-key-line " " t) 2) " "))
+
 (defun efrit-sync-auth-device-id ()
   "This device's id: the fingerprint of its key."
   (efrit-sync-auth-fingerprint (efrit-sync-auth-ensure-key)))
@@ -233,13 +250,15 @@ string keys id, key, label, identity, scopes (list), paired, last-seen, revoked.
 (defun efrit-sync-auth-add-device (public-key-line label scopes &optional identity)
   "Record a device by PUBLIC-KEY-LINE with LABEL and SCOPES; returns its record.
 IDENTITY defaults to `user-login-name'.  An existing record for the
-same key is replaced (re-pairing after a revoke)."
+same key is replaced (re-pairing after a revoke).  Only the key's type
+and blob are kept: the comment is the peer's text, and the record's
+key is written into allowed_signers files."
   (let* ((id (efrit-sync-auth-fingerprint public-key-line))
          (scopes (cl-remove-if-not (lambda (s) (member s efrit-sync-scopes)) scopes))
          ;; built with `list', not a backquote: a quoted tail is one
          ;; constant shared by every call, and `setf' on `revoked' then
          ;; marked every later record revoked at birth
-         (record (list (cons 'id id) (cons 'key public-key-line) (cons 'label label)
+         (record (list (cons 'id id) (cons 'key (efrit-sync-auth-key-tokens public-key-line)) (cons 'label label)
                        (cons 'identity (or identity (user-login-name)))
                        (cons 'scopes (vconcat scopes))
                        (cons 'paired (format-time-string "%FT%T%z"))
@@ -379,6 +398,13 @@ device) or `failed' (close after sending REPLY, a bye)."
                 (efrit-log 'warn "efrit-sync: handshake refused (%s)" reason)
                 (cons (efrit-sync-wire-frame "bye" "reason" reason) 'failed)))
       (pcase (efrit-sync-handshake-state hs)
+        ;; the device gave up (a challenge it would not sign): it closes
+        ;; its socket right after, and a reply written into that is a
+        ;; SIGPIPE in a batch Emacs; nothing to say to it anyway
+        ((guard (equal type "bye"))
+         (setf (efrit-sync-handshake-state hs) 'failed)
+         (efrit-log 'info "efrit-sync: device left during the handshake (%s)" (efrit-sync-wire-get frame "reason"))
+         (cons nil 'failed))
         ('hello
          (cond
           ((not (equal type "hello")) (bye "expected-hello"))
@@ -388,7 +414,7 @@ device) or `failed' (close after sending REPLY, a bye)."
            (let ((device (efrit-sync-wire-get frame "device"))
                  (key (efrit-sync-wire-get frame "key"))
                  (nonce (efrit-sync-wire-get frame "nonce")))
-             (if (not (and (stringp device) (stringp key) (stringp nonce)
+             (if (not (and (stringp device) (efrit-sync-auth-key-line-p key) (stringp nonce)
                            (equal device (ignore-errors (efrit-sync-auth-fingerprint key)))))
                  (bye "bad-hello")
                (setf (efrit-sync-handshake-device-id hs) device
@@ -450,11 +476,66 @@ device) or `failed' (close after sending REPLY, a bye)."
 
 ;;;; The device (client) side
 
+;; Known hosts.  The signed transcript binds the host id the challenge
+;; names, so a host the device is paired with could relay the device's
+;; hello to a second host, hand back that host's challenge, and replay
+;; the signature there.  The device therefore remembers the host id
+;; each link name welcomed it with (sync/hosts.json) and refuses a
+;; later challenge from that link that names another host.
+
+(defvar efrit-sync-auth--hosts nil
+  "Alist link name → host id, loaded from hosts.json.")
+
+(defvar efrit-sync-auth--hosts-loaded nil
+  "The hosts.json the cache was read from; another data directory reads again.")
+
+(defun efrit-sync-auth--hosts-file () (efrit-sync-auth--file "hosts.json"))
+
+(defun efrit-sync-auth--hosts ()
+  (let ((file (efrit-sync-auth--hosts-file)))
+    (unless (equal efrit-sync-auth--hosts-loaded file)
+      (setq efrit-sync-auth--hosts-loaded file
+            efrit-sync-auth--hosts
+            (when (file-readable-p file)
+              (condition-case err
+                  (with-temp-buffer
+                    (insert-file-contents file)
+                    (mapcar (lambda (c) (cons (symbol-name (car c)) (cdr c)))
+                            (json-parse-buffer :object-type 'alist)))
+                (error (efrit-log 'warn "efrit-sync: hosts.json unreadable: %s" (error-message-string err)) nil)))))
+    efrit-sync-auth--hosts))
+
+(defun efrit-sync-auth--save-hosts ()
+  (with-file-modes #o600
+    (with-temp-file (efrit-sync-auth--hosts-file)
+      (insert (json-serialize (mapcar (lambda (c) (cons (intern (car c)) (cdr c))) efrit-sync-auth--hosts))))))
+
+(defun efrit-sync-auth-known-host (name)
+  "The host id the link called NAME welcomed this device with before, or nil."
+  (cdr (assoc name (efrit-sync-auth--hosts))))
+
+(defun efrit-sync-auth-remember-host (name host-id)
+  "Record HOST-ID as the host behind the link called NAME (file 0600)."
+  (efrit-sync-auth--hosts)
+  (setq efrit-sync-auth--hosts
+        (cons (cons name host-id)
+              (cl-remove-if (lambda (c) (equal (car c) name)) efrit-sync-auth--hosts)))
+  (efrit-sync-auth--save-hosts)
+  host-id)
+
+(defun efrit-sync-auth-forget-host (name)
+  "Forget which host id the link called NAME belongs to (the host made a new key on purpose)."
+  (interactive (list (completing-read "Forget the host behind: " (mapcar #'car (efrit-sync-auth--hosts)) nil t)))
+  (efrit-sync-auth--hosts)
+  (setq efrit-sync-auth--hosts (cl-remove-if (lambda (c) (equal (car c) name)) efrit-sync-auth--hosts))
+  (efrit-sync-auth--save-hosts))
+
 (cl-defstruct (efrit-sync-client-handshake (:constructor efrit-sync-client-handshake--make))
   "The device's side of one connection's handshake."
   (state 'start)        ; start → hello-sent → done | failed
   peer-nonce pairing-code label host-id scopes identity
-  key)                  ; the public key line sent in hello
+  key                   ; the public key line sent in hello
+  expected-host-id)     ; the host id this link welcomed us with before, or nil
 
 (defun efrit-sync-auth-client-handshake (&optional pairing-code label)
   "A fresh device handshake; with PAIRING-CODE it pairs in the same exchange."
@@ -493,12 +574,20 @@ HS holds the host id, the granted scopes and the identity."
         (t
          (let* ((host-nonce (ignore-errors (base64-decode-string (efrit-sync-wire-get frame "nonce"))))
                 (host-id (efrit-sync-wire-get frame "host"))
+                (expected (efrit-sync-client-handshake-expected-host-id hs))
                 ;; the key hello presented: the pairing proof covers
                 ;; the key the host will record
                 (key (efrit-sync-client-handshake-key hs)))
-           (if (not (and host-nonce (stringp host-id)))
-               (progn (setf (efrit-sync-client-handshake-state hs) 'failed)
-                      (cons (efrit-sync-wire-frame "bye" "reason" "bad-challenge") 'failed))
+           (cond
+            ((not (and host-nonce (stringp host-id)))
+             (setf (efrit-sync-client-handshake-state hs) 'failed)
+             (cons (efrit-sync-wire-frame "bye" "reason" "bad-challenge") 'failed))
+            ;; a challenge for another host: nothing is signed for it
+            ((and expected (not (equal host-id expected)))
+             (setf (efrit-sync-client-handshake-state hs) 'failed)
+             (efrit-log 'warn "efrit-sync: the challenge names host %s, this link belongs to %s" host-id expected)
+             (cons (efrit-sync-wire-frame "bye" "reason" "expected-host") 'failed))
+            (t
              (setf (efrit-sync-client-handshake-host-id hs) host-id
                    (efrit-sync-client-handshake-state hs) 'auth-sent)
              (let ((sig (funcall efrit-sync-auth-sign-function
@@ -508,9 +597,15 @@ HS holds the host id, the granted scopes and the identity."
                             "sig" sig
                             "label" (efrit-sync-client-handshake-label hs)
                             (and code (list "pair" (efrit-sync-pairing-hmac code host-id key host-nonce))))
-                     'continue)))))))
+                     'continue))))))))
       ('auth-sent
        (cond
+        ;; the welcome must come from the host the challenge named
+        ((and (equal type "welcome")
+              (let ((host (efrit-sync-wire-get frame "host")))
+                (and (stringp host) (not (equal host (efrit-sync-client-handshake-host-id hs))))))
+         (setf (efrit-sync-client-handshake-state hs) 'failed)
+         (cons (efrit-sync-wire-frame "bye" "reason" "expected-host") 'failed))
         ((equal type "welcome")
          (setf (efrit-sync-client-handshake-state hs) 'done
                (efrit-sync-client-handshake-scopes hs) (append (efrit-sync-wire-get frame "scopes") nil)

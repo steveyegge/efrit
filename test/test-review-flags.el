@@ -132,8 +132,10 @@ computes nothing file-like gets no such flag."
   "An edit_file on a Lisp file shows the reviewer the whole top-level form
 the replacement leaves, named, with the loaded functions that call it.
 An old text found twice (without replace_all) shows nothing: edit_file
-will refuse it.  A non-Lisp file shows nothing."
-  (let ((file (make-temp-file "efrit-rf-" nil ".el"))
+will refuse it.  A non-Lisp file shows nothing.  The sandbox is off
+here: what the review may read at all is test-adversarial-A."
+  (let ((efrit-sandbox-enabled nil)
+        (file (make-temp-file "efrit-rf-" nil ".el"))
         (txt (make-temp-file "efrit-rf-" nil ".txt")))
     (unwind-protect
         (progn

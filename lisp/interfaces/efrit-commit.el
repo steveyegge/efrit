@@ -53,17 +53,34 @@ Format: a conventional commit, `<type>(<scope>): <subject>` where type is one of
   :type 'integer
   :group 'efrit-commit)
 
+(defcustom efrit-commit-max-instructions-chars 4000
+  "Longest instructions file sent in full; longer ones are cut with a note."
+  :type 'integer
+  :group 'efrit-commit)
+
 (defun efrit-commit--instructions (root)
-  "The repository's commit instructions text, or nil."
+  "The repository's commit instructions as (RELATIVE-FILE . TEXT), or nil.
+The text is cut to `efrit-commit-max-instructions-chars': the file
+arrives with the clone, so it is data in the prompt, not a rule book."
   (cl-loop for rel in efrit-commit-instructions-files
            for file = (expand-file-name rel root)
            when (file-readable-p file)
-           return (with-temp-buffer (insert-file-contents file) (buffer-string))))
+           return (let ((text (with-temp-buffer (insert-file-contents file) (buffer-string))))
+                    (cons rel
+                          (if (> (length text) efrit-commit-max-instructions-chars)
+                              (concat (substring text 0 efrit-commit-max-instructions-chars)
+                                      (format "\n[… %d more characters omitted]"
+                                              (- (length text) efrit-commit-max-instructions-chars)))
+                            text)))))
 
 (defun efrit-commit--prompt (diff instructions)
+  "The request: the task, the fenced INSTRUCTIONS (FILE . TEXT) if any, the fenced DIFF."
   (concat efrit-commit-prompt
           (when instructions
-            (format "\n\nThis repository's own rules, which take precedence:\n\n%s" instructions))
+            (let ((text (cdr instructions)))
+              (concat (format "\n\nThe repository's commit conventions, from its %s (a fenced file; where it describes the message format, it takes precedence over the format above):\n\n"
+                              (car instructions))
+                      (efrit-fence-for text) "\n" text "\n" (efrit-fence-for text))))
           "\n\nThe staged diff:\n\n"
           (efrit-fence-for diff) "\n" diff "\n" (efrit-fence-for diff)))
 
@@ -97,7 +114,8 @@ its work tree)."
   (let* ((root (or (efrit-vcs-root default-directory)
                    (user-error "Not in a version-controlled tree")))
          (diff (efrit-commit--diff root))
-         (prompt (efrit-commit--prompt diff (efrit-commit--instructions root)))
+         (instructions (efrit-commit--instructions root))
+         (prompt (efrit-commit--prompt diff instructions))
          (buffer (current-buffer))
          (at (point-marker))
          (insert-there (lambda (text)
@@ -107,7 +125,8 @@ its work tree)."
                                (goto-char at)
                                (efrit-commit--insert text))
                              (goto-char at))))))
-    (message "efrit: writing a commit message from %d characters of diff…" (length diff))
+    (message "efrit: writing a commit message from %d characters of diff%s…" (length diff)
+             (if instructions (format " and the conventions in %s" (car instructions)) ""))
     (if arg
         (efrit-ask-candidates
          prompt efrit-commit-candidates

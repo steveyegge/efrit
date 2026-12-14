@@ -43,15 +43,17 @@ When nil, uses ASCII alternatives for better TTY compatibility."
 (defvar efrit-dashboard-refresh-timer nil
   "Timer for auto-refreshing the dashboard.")
 
+;; built with `list': the counters are updated in place, and a quoted
+;; literal would be the constant inside the compiled file
 (defvar efrit-dashboard-session-state
-  '((start-time . nil)
-    (commands-executed . 0)
-    (todos-completed . 0)
-    (todos-active . 0)
-    (buffers-created . ())
-    (files-modified . ())
-    (api-calls . 0)
-    (last-activity . nil))
+  (list (cons 'start-time nil)
+        (cons 'commands-executed 0)
+        (cons 'todos-completed 0)
+        (cons 'todos-active 0)
+        (cons 'buffers-created nil)
+        (cons 'files-modified nil)
+        (cons 'api-calls 0)
+        (cons 'last-activity nil))
   "Current session state for dashboard display.")
 
 ;;; Dashboard Mode
@@ -168,8 +170,10 @@ When nil, uses ASCII alternatives for better TTY compatibility."
   ;; Get TODOs from current session if available
   (let* ((todos-file (expand-file-name "todos.json"
                                        (expand-file-name "context" efrit-data-directory)))
+         ;; `:malformed' (the reader said so in the echo area) shows as no TODOs
          (todos (when (file-exists-p todos-file)
-                  (efrit-dashboard-read-json-file todos-file))))
+                  (let ((read (efrit-dashboard-read-json-file todos-file)))
+                    (and (listp read) read)))))
 
     (if todos
         (progn
@@ -318,12 +322,15 @@ or :malformed if JSON parsing fails."
   (let ((todos-file (expand-file-name "todos.json"
                                      (expand-file-name "context" efrit-data-directory))))
     (when (file-exists-p todos-file)
-      (let* ((todos (efrit-dashboard-read-json-file todos-file))
-             (active-todos (seq-filter (lambda (todo)
-                                        (not (string= (cdr (assoc 'status todo)) "completed")))
-                                      todos)))
-        (with-temp-file todos-file
-          (insert (json-encode active-todos)))))
+      (let ((todos (efrit-dashboard-read-json-file todos-file)))
+        ;; a malformed file is left as it is: writing an empty list over
+        ;; it would destroy what the user could still repair
+        (when (listp todos)
+          (let ((active-todos (seq-filter (lambda (todo)
+                                            (not (string= (cdr (assoc 'status todo)) "completed")))
+                                          todos)))
+            (with-temp-file todos-file
+              (insert (json-encode active-todos)))))))
     (efrit-dashboard-refresh)
     (message "Cleared completed TODOs")))
 

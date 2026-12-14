@@ -174,11 +174,19 @@ Status is one of pending, running, done, cached, skipped.")
     (let* ((row (efrit-package-review-ui--row name))
            (version (plist-get row :version))
            (cached (and (not force) (efrit-package-review-ui--cached name version))))
-      (if cached
-          (efrit-package-review-ui--set name :status 'cached :verdict cached)
+      (cond
+       ;; the review in flight is left alone: resetting its row and
+       ;; queueing it again would start a second chain over the queue.
+       ;; A `running' row with no review in flight (a reload) is stale
+       ;; and is queued like any other
+       ((and (eq (plist-get row :status) 'running)
+             (efrit-package-review-ui--running-p)))
+       (cached
+        (efrit-package-review-ui--set name :status 'cached :verdict cached))
+       (t
         (efrit-package-review-ui--set name :status 'pending :verdict nil)
         (unless (memq name efrit-package-review-ui--queue)
-          (setq efrit-package-review-ui--queue (append efrit-package-review-ui--queue (list name)))))))
+          (setq efrit-package-review-ui--queue (append efrit-package-review-ui--queue (list name))))))))
   (efrit-package-review-ui--redraw)
   ;; a review is in flight only while its row says so; a `current'
   ;; left behind by a callback that failed (or a reload) must not
@@ -389,14 +397,20 @@ Status is one of pending, running, done, cached, skipped.")
   (describe-keymap 'efrit-package-review-ui-mode-map))
 
 (defun efrit-package-review-ui--sync-rows ()
-  "Add a row for each installed package not yet listed; drop removed ones."
+  "Add a row for each installed package not yet listed; drop removed ones.
+A package whose installed version changed since its row was made gets
+a fresh row: the old verdict judged another version, and the old
+desc's directory is gone after an upgrade."
   (let ((installed (efrit-package-review-ui--installed)))
     (dolist (p installed)
-      (unless (efrit-package-review-ui--row (car p))
-        (setf (alist-get (car p) efrit-package-review-ui--rows)
-              (list :desc (cdr p)
-                    :version (package-version-join (package-desc-version (cdr p)))
-                    :status 'pending))))
+      (let ((version (package-version-join (package-desc-version (cdr p))))
+            (row (efrit-package-review-ui--row (car p))))
+        (unless (and row (or (equal (plist-get row :version) version)
+                             (eq (plist-get row :status) 'running)))
+          (setf (alist-get (car p) efrit-package-review-ui--rows)
+                (list :desc (cdr p)
+                      :version version
+                      :status 'pending)))))
     (setq efrit-package-review-ui--rows
           (sort (cl-remove-if-not (lambda (row) (assq (car row) installed)) efrit-package-review-ui--rows)
                 (lambda (a b) (string< (symbol-name (car a)) (symbol-name (car b))))))))

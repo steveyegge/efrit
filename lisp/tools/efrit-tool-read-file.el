@@ -64,6 +64,15 @@
 
 ;;; Encoding Detection
 
+(defun efrit-tool-read-file--coding-system (name)
+  "The coding system NAME (a string, any case) names; `utf-8' when it names none.
+NAME comes from the model or from a file's cookie: a name that is no
+coding system (\"UTF-8\" spelled by the model, \"whatever\" from a
+README) used to be interned and bound as `coding-system-for-read',
+and the read failed with \"Invalid coding system\"."
+  (let ((coding (and (stringp name) (intern-soft (downcase name)))))
+    (if (and coding (coding-system-p coding)) coding 'utf-8)))
+
 (defun efrit-tool-read-file--detect-encoding (path)
   "Detect encoding of file at PATH.
 Returns the coding system to use."
@@ -71,9 +80,11 @@ Returns the coding system to use."
     (insert-file-contents-literally path nil 0 1024)
     (goto-char (point-min))
     (cond
-     ;; Check for Emacs-style coding cookie
-     ((re-search-forward "-\\*-.*coding: *\\([^ \t;]+\\)" nil t)
-      (intern (match-string 1)))
+     ;; An Emacs-style coding cookie: `coding:' as a variable of the
+     ;; -*- line, so a word that ends in it (`encoding: whatever')
+     ;; does not match
+     ((re-search-forward "-\\*-\\(?:.*[ \t;]\\)?coding: *\\([^ \t;]+?\\)\\(?:[ \t;]\\|-\\*-\\|$\\)" nil t)
+      (efrit-tool-read-file--coding-system (match-string 1)))
      ;; Check UTF-8 BOM
      ((looking-at "\xef\xbb\xbf")
       'utf-8-with-signature)
@@ -89,9 +100,11 @@ Returns the coding system to use."
 
 (defun efrit-tool-read-file--read-lines (path start end encoding max-size)
   "Read lines START to END from file at PATH.
-ENCODING is the coding system to use.
-MAX-SIZE limits total bytes read.
-Returns a plist with :content, :lines-read, :total-lines, :truncated."
+ENCODING is the coding system to use.  START alone reads to the end
+of the file, END alone from its first line.
+MAX-SIZE caps the content returned, with or without a range.
+Returns a plist with :content, :lines-read, :total-lines (nil when the
+file was not read whole), :truncated."
   (let* ((coding-system-for-read encoding)
          ;; A visiting buffer's text (unsaved edits included) is what
          ;; the user sees and what edit_file will operate on; read
@@ -111,27 +124,33 @@ Returns a plist with :content, :lines-read, :total-lines, :truncated."
     (with-temp-buffer
       (condition-case err
           (progn
-            (if (and start end)
-                ;; Line range specified - read efficiently
-                (progn
+            (if (or start end)
+                ;; A line range: from START (default the first line) to
+                ;; END (default the last), never more than MAX-SIZE
+                ;; characters of it
+                (let ((start (max 1 (or start 1))))
                   (insert-source)
                   (setq total-lines (count-lines (point-min) (point-max)))
                   (goto-char (point-min))
                   (forward-line (1- start))
-                  (let ((range-start (point)))
-                    (forward-line (- end start -1))
-                    (setq content (buffer-substring-no-properties range-start (point)))
-                    (setq lines-read (format "%d-%d" start (min end total-lines)))))
-              ;; No range - read with size limit
+                  (let* ((range-start (point))
+                         (range-end (if end
+                                        (progn (forward-line (- (max end start) start -1)) (point))
+                                      (point-max)))
+                         (capped-end (min range-end (+ range-start max-size))))
+                    (setq truncated (< capped-end range-end))
+                    (setq content (buffer-substring-no-properties range-start capped-end))
+                    (setq lines-read (format "%d-%d" start
+                                             (if (> capped-end range-start)
+                                                 (line-number-at-pos (1- capped-end))
+                                               start)))))
+              ;; No range: the first MAX-SIZE bytes.  A file over the cap
+              ;; is not read a second time to count its lines: the
+              ;; count is unknown then
               (if (> (file-attribute-size (file-attributes path)) max-size)
                   (progn
                     (insert-source 0 max-size)
-                    (setq truncated t)
-                    ;; Count total lines in file
-                    (setq total-lines
-                          (with-temp-buffer
-                            (insert-source)
-                            (count-lines (point-min) (point-max)))))
+                    (setq truncated t))
                 (insert-source)
                 (setq total-lines (count-lines (point-min) (point-max))))
               (setq content (buffer-string))
@@ -161,8 +180,11 @@ Returns a standard tool response with file contents."
            (start-line (alist-get 'start_line args))
            (end-line (alist-get 'end_line args))
            (encoding-override (alist-get 'encoding args))
-           (max-size (or (alist-get 'max_size args)
-                         efrit-tool-read-file-max-size))
+           ;; the model's max_size can lower the cap, never raise it
+           (max-size (let ((asked (alist-get 'max_size args)))
+                       (if (natnump asked)
+                           (max 1 (min asked efrit-tool-read-file-max-size))
+                         efrit-tool-read-file-max-size)))
            (warnings '()))
 
       ;; Validate path is provided
@@ -204,14 +226,14 @@ Returns a standard tool response with file contents."
 
           ;; Text file - read contents
           (let* ((encoding (if encoding-override
-                               (intern encoding-override)
+                               (efrit-tool-read-file--coding-system encoding-override)
                              (efrit-tool-read-file--detect-encoding path)))
                  (read-result (efrit-tool-read-file--read-lines
                                path start-line end-line encoding max-size))
                  (attrs (file-attributes path)))
 
             (when (plist-get read-result :truncated)
-              (push (format "File truncated at %dKB. Use start_line/end_line for specific sections."
+              (push (format "Content truncated at %dKB. Use start_line/end_line for specific sections."
                             (/ max-size 1000))
                     warnings))
             (when (plist-get read-result :unsaved)
@@ -226,7 +248,7 @@ Returns a standard tool response with file contents."
                (size . ,(file-attribute-size attrs))
                (mtime . ,(efrit-tool-format-time
                           (file-attribute-modification-time attrs)))
-               (total_lines . ,(plist-get read-result :total-lines))
+               (total_lines . ,(or (plist-get read-result :total-lines) :json-null))
                (lines_returned . ,(plist-get read-result :lines-read))
                (truncated . ,(if (plist-get read-result :truncated) t :json-false))
                (from_live_buffer . ,(if (plist-get read-result :from-buffer) t :json-false)))

@@ -4,6 +4,7 @@
 
 (require 'ert)
 (require 'cl-lib)
+(require 'xref)
 (require 'efrit-markdown)
 (defvar efrit-project-root)
 
@@ -219,14 +220,24 @@ unfinished table is held back while streaming."
 (ert-deftest test-markdown-images ()
   "![alt](src): the alt stays as text carrying the source; on a graphic
 display a local file is drawn over it and +/-/= scale it; a missing
-file or a text display shows the alt only; remote sources are fetched."
+file or a text display shows the alt only; a remote source is a link
+under the default `local', and fetched only with `efrit-markdown-images' t."
   (let* ((dir (make-temp-file "efrit-md-img-" t))
          (png (expand-file-name "pic.png" dir))
          (default-directory dir)
+         (efrit-markdown-image-cache-directory (expand-file-name "cache" dir))
          (fetched nil))
     (unwind-protect
         (progn
           (with-temp-file png (insert "not really a png"))
+          ;; t: the old behaviour, remote images fetched as the text renders
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                    ((symbol-function 'url-retrieve)
+                     (lambda (url &rest _) (setq fetched url) nil)))
+            (let ((efrit-markdown-images t))
+              (efrit-markdown-render-string "![r](https://example.invalid/auto.png)")
+              (should (equal "https://example.invalid/auto.png" fetched))
+              (setq fetched nil)))
           ;; text display: alt only
           (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) nil)))
             (let ((s (efrit-markdown-render-string "see ![the pic](pic.png).")))
@@ -248,7 +259,15 @@ file or a text display shows the alt only; remote sources are fetched."
                 (should (equal png (plist-get (cdr img) :file)))
                 (should (= efrit-markdown-image-max-width (plist-get (cdr img) :max-width))))
               (should-not (get-text-property 10 'display))
-              (should (equal "https://example.invalid/i.png" fetched))
+              ;; the remote image: no request went out; the label is a
+              ;; link whose target names the image, and RET fetches it
+              (should-not fetched)
+              (should (equal '(image "https://example.invalid/i.png")
+                             (get-text-property 26 'efrit-markdown-target)))
+              (save-excursion
+                (goto-char 26)
+                (efrit-markdown-follow-link)
+                (should (equal "https://example.invalid/i.png" fetched)))
               ;; scaling at point sets the width outright (a cap would
               ;; never enlarge a small picture), reset caps again
               (goto-char 4)
@@ -265,8 +284,7 @@ file or a text display shows the alt only; remote sources are fetched."
           ;; data: URL lands in the cache
           (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
                     ((symbol-function 'create-image) (lambda (file &rest _) (list 'image :file file))))
-            (let* ((efrit-markdown-image-cache-directory (expand-file-name "cache" dir))
-                   (s (efrit-markdown-render-string
+            (let* ((s (efrit-markdown-render-string
                        (concat "![d](data:image/png;base64," (base64-encode-string "xyz") ")"))))
               (should (file-exists-p (plist-get (cdr (get-text-property 1 'display s)) :file))))))
       (delete-directory dir t))))

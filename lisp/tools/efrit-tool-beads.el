@@ -15,64 +15,80 @@
 
 (require 'json)
 (require 'efrit-log)
+(require 'efrit-tool-utils)
+
+(declare-function efrit-sandbox-check "efrit-sandbox" (cap target &optional tool detail))
+(defvar efrit-sandbox-enabled)
 
 (defvar efrit-tool-beads-workspace nil
   "Workspace root for beads commands. If nil, uses current default-directory.")
 
-(defun efrit-tool-beads--build-command (command &optional args positional-args)
-  "Build a beads CLI command string.
+(defconst efrit-tool-beads-program "bd"
+  "The beads command-line program.")
+
+(defun efrit-tool-beads--build-argv (command &optional args positional-args)
+  "Build the argument vector of a beads CLI call, `bd' first.
 COMMAND is the beads command (ready, create, list, etc).
-ARGS is an optional hash table of flag arguments.
-POSITIONAL-ARGS is an optional list of positional arguments (e.g., issue IDs).
-Returns the command string to execute."
-  (let ((cmd (format "bd %s" (shell-quote-argument command))))
-    ;; Add positional arguments first (e.g., issue IDs)
-    (when positional-args
-      (dolist (arg positional-args)
-        (setq cmd (concat cmd " " (shell-quote-argument arg)))))
-    ;; Add flag arguments
+ARGS is an optional hash table of flag arguments, each written as one
+--KEY=VALUE word so a value is never read as a flag.
+POSITIONAL-ARGS is an optional list of positional arguments (issue
+IDs, from the model); they come after `--', so an ID that starts with
+a dash cannot become an option.  No shell is involved: the list goes
+to the program as given."
+  (let ((flags '()))
     (when args
       (maphash
        (lambda (key value)
-         ;; Skip nil values
          (unless (null value)
-           ;; Format the argument based on type
-           (let ((arg-str 
-                  (cond
-                   ((eq value t) (format "--%s" key))  ; Boolean flag
-                   ((stringp value) (format "--%s %s" key (shell-quote-argument value)))
-                   ((numberp value) (format "--%s %d" key value))
-                   ((listp value) (mapconcat (lambda (v) (format "--%s %s" key (shell-quote-argument v))) value " "))
-                   (t (format "--%s %s" key (shell-quote-argument (format "%S" value)))))))
-             (setq cmd (concat cmd " " arg-str)))))
+           (cond
+            ((eq value t) (push (format "--%s" key) flags))
+            ((stringp value) (push (format "--%s=%s" key value) flags))
+            ((numberp value) (push (format "--%s=%s" key value) flags))
+            ((listp value) (dolist (v value) (push (format "--%s=%s" key v) flags)))
+            (t (push (format "--%s=%S" key value) flags)))))
        args))
-    cmd))
+    (append (list efrit-tool-beads-program command)
+            (nreverse flags)
+            (and positional-args
+                 (cons "--" (mapcar (lambda (a) (format "%s" a)) positional-args))))))
 
 (defun efrit-tool-beads--execute (command &optional args positional-args)
   "Execute a beads command and return the result.
 COMMAND is the beads command name (ready, create, list, etc).
 ARGS is an optional hash table of flag arguments.
 POSITIONAL-ARGS is an optional list of positional arguments (e.g., issue IDs).
-Returns (result . success) where result is the output and success is t/nil."
-  (let* ((cmd (efrit-tool-beads--build-command command args positional-args))
-         (workspace (or efrit-tool-beads-workspace default-directory)))
+Returns (result . success) where result is the output and success is t/nil.
+
+The program runs without a shell, in the workspace, under the
+sandbox's shell capability with the whole command line shown, as
+run_program does.  A refusal signals `efrit-sandbox-denied'."
+  (let* ((argv (efrit-tool-beads--build-argv command args positional-args))
+         (default-directory (file-name-as-directory
+                             (expand-file-name (or efrit-tool-beads-workspace default-directory))))
+         (line (mapconcat #'shell-quote-argument argv " ")))
+    (when (bound-and-true-p efrit-sandbox-enabled)
+      (require 'efrit-sandbox)
+      (efrit-sandbox-check 'shell line "beads" line))
     (condition-case err
-        (let ((output (shell-command-to-string
-                       (format "cd %s && %s 2>&1"
-                               (shell-quote-argument workspace)
-                               cmd))))
-          ;; Try to parse as JSON if it looks like it
-          (let ((trimmed (string-trim output)))
-            (if (or (string-prefix-p "{" trimmed)
-                    (string-prefix-p "[" trimmed))
-                (condition-case json-err
-                    (cons (json-read-from-string output) t)
-                  ;; raw output is still useful; say why it is raw
-                  (error
-                   (efrit-log 'warn "beads %s: output looked like JSON but did not parse (%s)"
-                              command (error-message-string json-err))
-                   (cons output t)))
-              (cons output t))))
+        (let* ((exit-code nil)
+               (output (with-temp-buffer
+                         (setq exit-code (apply #'efrit-tool-call-process (car argv) nil t nil (cdr argv)))
+                         (buffer-string))))
+          (if (not (and (integerp exit-code) (zerop exit-code)))
+              (cons (format "bd exited with %s: %s" exit-code (string-trim output)) nil)
+            ;; Try to parse as JSON if it looks like it
+            (let ((trimmed (string-trim output)))
+              (if (or (string-prefix-p "{" trimmed)
+                      (string-prefix-p "[" trimmed))
+                  (condition-case json-err
+                      (cons (json-read-from-string output) t)
+                    ;; raw output is still useful; say why it is raw
+                    (error
+                     (efrit-log 'warn "beads %s: output looked like JSON but did not parse (%s)"
+                                command (error-message-string json-err))
+                     (cons output t)))
+                (cons output t)))))
+      (efrit-sandbox-denied (signal (car err) (cdr err)))
       (error
        (let ((err-msg (error-message-string err)))
          (cons (format "Error executing beads command: %s" err-msg) nil))))))

@@ -29,6 +29,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'thingatpt)   ; word-at-point is not autoloaded; the filler may call it
 (require 'efrit-prompts)
 (require 'efrit-ui-helpers)
 (require 'efrit-agent-input)
@@ -84,14 +85,18 @@ Returns a string to append, or nil."
 
 (defun efrit-scope--ask-placeholder (name prompt default values)
   "Ask the user for placeholder NAME with PROMPT; DEFAULT is a key of
-VALUES, a symbol naming a function of no arguments, or literal text."
+VALUES, one of `efrit-prompts-placeholder-functions', or literal text.
+A template comes from the prompt file or from the model's suggestion,
+so no other function name is ever called."
   (let ((default-value
          (cond
           ((or (null default) (string-empty-p default)) nil)
           ((assq (intern default) values)
            (let ((v (cdr (assq (intern default) values))))
              (format "%s" (if (functionp v) (funcall v) v))))
-          ((fboundp (intern default)) (ignore-errors (format "%s" (funcall (intern default)))))
+          ((memq (intern default) efrit-prompts-placeholder-functions)
+           (let ((v (ignore-errors (funcall (intern default)))))
+             (if v (format "%s" v) "")))
           (t default))))
     (read-string (format "%s%s: " (or prompt name)
                          (if (and default-value (not (string-empty-p default-value)))
@@ -105,12 +110,12 @@ called with no arguments.  Unknown keys are left as they are.
 
 `{{{?name|Prompt|default}}}' asks the user (once per name per fill):
 the answer replaces every occurrence.  DEFAULT is a value key
-\(`symbol-at-point'), a function name, or literal text; `|Prompt'
-and `|default' are optional (after ai-code-interface's refactoring
-parameters, 2026-09-28)."
+\(`symbol-at-point'), one of `efrit-prompts-placeholder-functions',
+or literal text; `|Prompt' and `|default' are optional (after
+ai-code-interface's refactoring parameters, 2026-09-28)."
   (let ((asked nil))
     (replace-regexp-in-string
-     "{{{\\([:?]\\)\\([a-z-]+\\)\\(?:|\\([^|}]*\\)\\)?\\(?:|\\([^}]*\\)\\)?}}}"
+     efrit-prompts-placeholder-regexp
      (lambda (m)
        (let* ((kind (match-string 1 m))
               (name (match-string 2 m))
@@ -255,10 +260,15 @@ in `efrit-scope-question-prompts' runs as a question: read-only turn."
                               kind (alist-get 'lines values) (alist-get 'file values)
                               (if question " (question: read-only turn)" ""))))
     (deactivate-mark)
-    (efrit-brief-question-turn question)
-    (unless (efrit-submit shown api)
-      (efrit-brief-question-turn nil)
-      (user-error "efrit is busy with another turn; try again when it is idle"))))
+    (let ((started nil))
+      (unwind-protect
+          (progn (efrit-brief-question-turn question)
+                 (setq started (efrit-submit shown api)))
+        ;; a started turn took the mark into its session; a busy session
+        ;; or a signal must not leave it armed for the next turn of any session
+        (efrit-brief-question-turn nil))
+      (unless started
+        (user-error "efrit is busy with another turn; try again when it is idle")))))
 
 ;;;; A library prompt in the agent buffer
 

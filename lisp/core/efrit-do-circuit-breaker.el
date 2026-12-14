@@ -33,25 +33,32 @@
 Returns (error-p . error-msg) where error-p is t if errors found."
   (when (stringp result)
     (cond
+     ;; The handlers' own spellings, at the start of the result (after
+     ;; the newline some handlers lead with), as the dispatcher's
+     ;; classifier reads them: the same text inside a file the model
+     ;; read is content, not a failed call
      ;; Syntax errors
-     ((string-match "\\[Syntax Error in \\([^:]+\\): \\(.+\\)\\]" result)
-      (cons t (format "Syntax error in %s: %s" 
-                      (match-string 1 result) 
+     ((string-match "\\`\n?\\[Syntax Error in \\([^:]+\\): \\(.+\\)\\]" result)
+      (cons t (format "Syntax error in %s: %s"
+                      (match-string 1 result)
                       (match-string 2 result))))
      ;; Runtime errors
-     ((string-match "\\[Error executing \\([^:]+\\): \\(.+\\)\\]" result)
+     ((string-match "\\`\n?\\[Error executing \\([^:]+\\): \\(.+\\)\\]" result)
       (cons t (format "Runtime error in %s: %s"
                       (match-string 1 result)
                       (match-string 2 result))))
      ;; Efrit-internal dispatch errors (ef-hn6)
-     ((string-match "\\[Efrit internal error: \\(.+\\)\\]" result)
+     ((string-match "\\`\n?\\[Efrit internal error: \\(.+\\)\\]" result)
       (cons t (format "Efrit internal error: %s" (match-string 1 result))))
      ;; API errors - match the specific format from efrit-do--process-api-response
      ;; Format: "API Error (type): message" - must have parenthesized type
-     ((string-match "^API Error ([^)]+):" result)
+     ((string-match "\\`API Error ([^)]+):" result)
       (cons t result))
-     ;; General errors - match at start of line to avoid false positives
-     ((string-match "^Error:" result)
+     ;; General errors: at the start of the result only.  "^" matches
+     ;; after every newline, so a successful read_file of a log with a
+     ;; line starting "Error:" counted as an error, five of them
+     ;; tripped the breaker for the turn
+     ((string-match "\\`Error[: ]" result)
       (cons t result))
      ;; No error detected
      (t (cons nil nil)))))
@@ -190,8 +197,13 @@ a call to any other tool clears it.")
 Each entry is (error-hash . error-message).")
 
 (require 'efrit-events)
-;; one session's runaway must not trip, or reset, another's breaker
+;; one session's runaway must not trip, or reset, another's breaker.
+;; The per-target table is session-local too, and the reset replaces
+;; it rather than clearing it: every session starts from the same
+;; table object, so `clrhash' there emptied every session's counts
+;;.
 (efrit-session-local 'efrit-do--session-tool-count 'efrit-do--circuit-breaker-tripped
+                     'efrit-do--tripped-tool 'efrit-do--target-counts
                      'efrit-do--last-tool-called 'efrit-do--tool-call-count
                      'efrit-do--last-tool-input 'efrit-do--identical-call-count
                      'efrit-do--last-error-hash 'efrit-do--same-error-count
@@ -298,7 +310,7 @@ tripped the breaker for the rest of the Emacs session."
   (setq efrit-do--session-tool-count 0)
   (setq efrit-do--circuit-breaker-tripped nil)
   (setq efrit-do--tripped-tool nil)
-  (clrhash efrit-do--target-counts)
+  (setq efrit-do--target-counts (make-hash-table :test 'equal))
   (setq efrit-do--last-tool-called nil)
   (setq efrit-do--tool-call-count 0)
   (setq efrit-do--last-tool-input nil)

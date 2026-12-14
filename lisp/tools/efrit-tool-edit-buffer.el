@@ -16,6 +16,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'efrit-common)   ; efrit-major-mode-p
 (require 'efrit-sandbox)
 (require 'efrit-buffer-watch)
 
@@ -87,13 +88,17 @@ Returns a string describing what was created."
               ;; Insert content
               (when content
                 (insert content))
-              ;; Set major mode if provided
+              ;; Set major mode if provided: a real major mode only.
+              ;; The name is the model's; `eval-buffer' or
+              ;; `kill-emacs' is `fboundp' too and would run with the
+              ;; model's content as the current buffer
               (when mode
                 (let ((mode-symbol (if (stringp mode)
                                        (intern (format "%s" mode))
                                      mode)))
-                  (when (fboundp mode-symbol)
-                    (funcall mode-symbol))))
+                  (if (efrit-major-mode-p mode-symbol)
+                      (funcall mode-symbol)
+                    (efrit-log 'warn "create_buffer: %s is not a major mode; ignored" mode))))
               ;; A report buffer behaves like a popup: `q' closes it.
               ;; The major mode keeps its own keys; only q is added.
               (efrit-tool--make-report-quittable)

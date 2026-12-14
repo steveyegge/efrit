@@ -23,7 +23,9 @@
 ;;
 ;; Like the sandbox store: data, not code, validated on load, written
 ;; 0600, and never model-writable (`.efrit/' is in
-;; `efrit-sandbox-always-deny').
+;; `efrit-sandbox-always-deny').  A file is honoured only in a project
+;; this machine registered (`efrit-settings-trusted-p'); one that came
+;; with a checkout is ignored until `efrit-settings-trust-project'.
 ;;
 ;; The registry, <efrit-data-directory>/projects.json, lists every
 ;; project root that ever got a grant or a setting, so the permissions
@@ -73,9 +75,20 @@
       (make-hash-table :test 'equal)))
 
 (defun efrit-settings-load (root)
-  "Read ROOT's settings file into the cache; return the sections table."
-  (let ((root (file-name-as-directory root)))
-    (puthash root (efrit-settings--read (efrit-settings-file root)) efrit-settings--cache)))
+  "Read ROOT's settings file into the cache; return the sections table.
+In a root this Emacs never registered the file is not honoured
+\(`efrit-settings-trusted-p'): the table is empty, and a setting
+saved here starts the file over with efrit's own sections."
+  (let* ((root (file-name-as-directory root))
+         (sections (efrit-settings--read (efrit-settings-file root))))
+    (when (and (> (hash-table-count sections) 0)
+               (not (efrit-settings-trusted-p root)))
+      (let (names)
+        (maphash (lambda (k _) (push k names)) sections)
+        (efrit-log 'warn "settings: %s was not saved by efrit on this machine; its sections (%s) are ignored until `efrit-settings-trust-project' registers %s, and a setting saved here drops them"
+                   (efrit-settings-file root) (mapconcat #'identity (nreverse names) ", ") root))
+      (setq sections (make-hash-table :test 'equal)))
+    (puthash root sections efrit-settings--cache)))
 
 (defun efrit-settings--sections (root)
   "The cached sections table for ROOT, loading it on first use."
@@ -125,18 +138,31 @@ parser reads them (json.el's `json-encode' would write \"false\")."
    (t value)))
 
 (defun efrit-settings-write-json (file obj)
-  "Write OBJ as JSON to FILE (mode 0600), UTF-8, no prompt.
+  "Write OBJ as JSON to FILE (mode 0600), UTF-8, no prompt, in one step.
 `json-serialize' returns a unibyte string of UTF-8 bytes; inserted
 into an ordinary (multibyte) buffer those bytes become raw-byte
 characters that no coding system can encode, and `with-temp-file'
 stops to ask which one to use.  The first verdict with an em dash in
-it hit that prompt.  So the buffer is unibyte and written as is."
+it hit that prompt.  So the buffer is unibyte and written as is.
+
+The bytes go to a temporary file next to FILE, which then takes
+FILE's place by rename: another Emacs reading the same file (timers
+and notes share theirs over a synced home) sees the old content or
+the new, never a truncated file in between."
   (make-directory (file-name-directory file) t)
-  (with-file-modes #o600
-    (with-temp-file file
-      (set-buffer-multibyte nil)
-      (setq buffer-file-coding-system 'no-conversion)
-      (insert (json-serialize obj) "\n")))
+  (let ((temp (make-temp-file (concat file ".") nil ".tmp")))
+    (condition-case err
+        (progn
+          (with-file-modes #o600
+            (with-temp-file temp
+              (set-buffer-multibyte nil)
+              (setq buffer-file-coding-system 'no-conversion)
+              (insert (json-serialize obj) "\n")))
+          (set-file-modes temp #o600)
+          (rename-file temp file t))
+      (error
+       (ignore-errors (delete-file temp))
+       (signal (car err) (cdr err)))))
   file)
 
 (defun efrit-settings--write (root sections)
@@ -175,22 +201,51 @@ file with a typo falls back to the default instead of half-applying."
   "Path of the project registry."
   (expand-file-name efrit-settings-registry-file-name efrit-data-directory))
 
+(defun efrit-settings--registry-roots ()
+  "The roots in the registry file as recorded, most recent first; nil on any problem."
+  (let ((file (efrit-settings-registry-file)))
+    (and (file-readable-p file)
+         (condition-case err
+             (let ((obj (with-temp-buffer
+                          (insert-file-contents file)
+                          (json-parse-buffer :object-type 'hash-table :array-type 'list))))
+               (and (hash-table-p obj)
+                    (cl-remove-if-not #'stringp (gethash "projects" obj))))
+           (error
+            (efrit-log 'warn "settings registry %s: unreadable (%s)" file (error-message-string err))
+            nil)))))
+
 (defun efrit-settings-known-projects ()
   "Project roots recorded in the registry, most recent first.
 Roots whose directory no longer exists are dropped from the result
-but kept in the file until the next write."
-  (let ((file (efrit-settings-registry-file)))
-    (cl-remove-if-not
-     (lambda (r) (and (stringp r) (file-directory-p r)))
-     (and (file-readable-p file)
-          (condition-case err
-              (let ((obj (with-temp-buffer
-                           (insert-file-contents file)
-                           (json-parse-buffer :object-type 'hash-table :array-type 'list))))
-                (and (hash-table-p obj) (gethash "projects" obj)))
-            (error
-             (efrit-log 'warn "settings registry %s: unreadable (%s)" file (error-message-string err))
-             nil))))))
+but kept in the file until the next write.  A remote root is kept
+without a look: `file-directory-p' on it opens the connection, and a
+host that is down would hold every grant until TRAMP gives up."
+  (cl-remove-if-not
+   (lambda (r) (or (file-remote-p r) (file-directory-p r)))
+   (efrit-settings--registry-roots)))
+
+(defun efrit-settings-trusted-p (root)
+  "Non-nil when ROOT's settings file is honoured: ROOT is in the project registry.
+The registry holds the roots where efrit on this machine saved a
+setting or a grant.  A file that came with a checkout is in no
+registry here, and it is the repository author's data, like
+`.dir-locals.el': it could turn the reviewer off and widen the
+sandbox's default grants for whoever opens the checkout."
+  (and (member (file-name-as-directory (expand-file-name root))
+               (efrit-settings--registry-roots))
+       t))
+
+(defun efrit-settings-trust-project (root)
+  "Honour ROOT's settings file from now on: register ROOT and read the file again.
+Read the file before this: the review and sandbox sections decide
+what runs without a prompt in that project."
+  (interactive (list (read-directory-name
+                      "Trust the settings file of project: "
+                      (or (ignore-errors (efrit-settings-project-root)) default-directory))))
+  (efrit-settings-register-project root)
+  (efrit-settings-forget root)
+  (efrit-settings--sections root))
 
 (defun efrit-settings-register-project (root)
   "Record ROOT in the project registry (moved to the front if present)."

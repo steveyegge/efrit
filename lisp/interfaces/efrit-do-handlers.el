@@ -108,7 +108,7 @@
 (declare-function efrit-tool-read-buffer "efrit-tool-edit-buffer")
 (declare-function efrit-tool-buffer-info "efrit-tool-edit-buffer")
 ;; Other tools with dynamic require
-(declare-function efrit-tool-get-diagnostics "efrit-tool-diagnostics")
+(declare-function efrit-tool-get-diagnostics "efrit-tool-get-diagnostics")
 (declare-function efrit-tool-xref-references "efrit-tool-navigate")
 (declare-function efrit-tool-xref-apropos "efrit-tool-navigate")
 (declare-function efrit-tool-imenu-symbols "efrit-tool-navigate")
@@ -338,15 +338,18 @@ Returns error string if invalid, nil if valid."
   "Extract fields from TOOL-INPUT according to FIELD-SPECS.
 FIELD-SPECS is a list of (json-key . transform-fn) or just json-key strings.
 Returns an alist with SYMBOL keys suitable for passing to tool functions.
-Nil values and nil results from transforms are filtered out."
+A field absent from TOOL-INPUT is left out.  A field present with nil
+is kept: the dispatcher hands a boolean the model set to false over as
+nil (`efrit-do--normalize-tool-input'), and a tool whose default is
+true must see (FIELD . nil), not a missing FIELD."
   (delq nil
         (mapcar (lambda (spec)
                   (let* ((key (if (consp spec) (car spec) spec))
                          (transform (if (consp spec) (cdr spec) #'identity))
-                         (val (gethash key tool-input))
+                         (val (gethash key tool-input 'absent))
                          ;; Convert string keys to symbols for alist-get compatibility
                          (sym-key (if (stringp key) (intern key) key)))
-                    (when val
+                    (unless (eq val 'absent)
                       (cons sym-key (funcall transform val)))))
                 field-specs)))
 
@@ -583,17 +586,23 @@ Claude sends without validation or state machine logic."
                   (format "\nCurrent task: %s" (efrit-do-todo-item-content current-task))
                 "")))))
 
-(defun efrit-do--handle-buffer-create (tool-input input-str)
+(defun efrit-do--handle-buffer-create (tool-input)
   "Handle buffer_create tool to create or update a buffer with content.
 TOOL-INPUT is a hash table with name, content, and optional mode fields.
-INPUT-STR is fallback content if not specified in tool-input."
+A mode that is not a major mode of this Emacs is not entered; the
+result says so."
   (let* ((input (efrit-buffer-create-input-create tool-input))
          (name (efrit-buffer-create-input-get-name input))
-         (content (or (efrit-buffer-create-input-get-content input) input-str))
-         (mode (efrit-buffer-create-input-get-mode input)))
+         (content (efrit-buffer-create-input-get-content input))
+         (mode (efrit-buffer-create-input-get-mode input))
+         (mode-asked (and (hash-table-p tool-input) (gethash "mode" tool-input))))
     (condition-case err
         (let ((result (efrit-tools-create-buffer name content mode)))
-          (format "\n[%s]" result))
+          (format "\n[%s]%s" result
+                  (if (and mode-asked (not mode))
+                      (format "\n[mode %s ignored: not a major mode in this Emacs]" mode-asked)
+                    "")))
+      (efrit-sandbox-denied (signal (car err) (cdr err)))
       (error
        (format "\n[Error creating buffer: %s]" (error-message-string err))))))
 
@@ -647,6 +656,7 @@ INPUT-STR is fallback content if not in tool-input."
     (condition-case err
         (let ((result (efrit-tools-display-in-buffer buffer-name content height)))
           (format "\n[%s]" result))
+      (efrit-sandbox-denied (signal (car err) (cdr err)))
       (error
       (format "\n[Error displaying in buffer: %s]" (error-message-string err))))))
 
@@ -670,53 +680,33 @@ Includes safety limits to prevent hanging on large directories."
        ((or (null extension) (string-empty-p extension))
         "\n[Error: glob_files requires 'extension' field (e.g., 'el' or 'py,js' or '*')]")
 
-       ;; Reject dangerous patterns that could hang Emacs
-       ((and recursive
-             (member (expand-file-name pattern)
-                     (list (expand-file-name "~")
-                           (expand-file-name "/")
-                           (expand-file-name "~/"))))
-        (format "\n[Error: Recursive search from '%s' not allowed - too broad. Please specify a more specific directory.]" pattern))
-
        (t
         (condition-case err
-            (let* ((expanded-pattern (expand-file-name pattern))
+            ;; the directory is a read like any other path tool's: under
+            ;; the project root without a prompt, outside it with one
+            (let* ((expanded-pattern (efrit-resolve-path-simple pattern 'read "glob_files"))
                    (extensions (if (string= extension "*")
-                                  '("")
-                                (split-string extension ",")))
-                   (all-files '())
-                   (file-limit efrit-do-glob-files-max-results)
-                   (limit-reached nil))
+                                   nil
+                                 (mapcar #'string-trim (split-string extension ","))))
+                   (file-limit efrit-do-glob-files-max-results))
+              ;; Reject dangerous patterns that could hang Emacs
+              (when (and recursive
+                         (member (file-name-as-directory expanded-pattern)
+                                 (list (expand-file-name "~/") "/")))
+                (error "Recursive search from '%s' not allowed - too broad. Please specify a more specific directory" pattern))
 
               ;; Verify directory exists
               (unless (file-directory-p expanded-pattern)
                 (error "Directory not found: %s" expanded-pattern))
 
-              (catch 'limit-reached
-                (dolist (ext extensions)
-                  (let* ((ext-clean (string-trim ext))
-                         (files (if (string= ext-clean "")
-                                   (if recursive
-                                       (directory-files-recursively expanded-pattern ".*")
-                                     (directory-files expanded-pattern t "^[^.]"))
-                                 (if recursive
-                                     (directory-files-recursively
-                                      expanded-pattern
-                                      (format "\\.%s$" (regexp-quote ext-clean)))
-                                   (file-expand-wildcards
-                                    (format "%s/*.%s" expanded-pattern ext-clean))))))
-                    (setq all-files (append all-files files))
-                    ;; Check limit
-                    (when (> (length all-files) file-limit)
-                      (setq limit-reached t)
-                      (setq all-files (seq-take all-files file-limit))
-                      (throw 'limit-reached t)))))
-
-              (let ((file-count (length all-files))
-                    (preview (if (> (length all-files) 10)
-                                (append (seq-take all-files 8)
-                                       (list (format "... and %d more files" (- (length all-files) 8))))
-                              all-files)))
+              (let* ((walk (efrit-do--glob-walk expanded-pattern extensions recursive file-limit))
+                     (all-files (car walk))
+                     (limit-reached (cdr walk))
+                     (file-count (length all-files))
+                     (preview (if (> (length all-files) 10)
+                                  (append (seq-take all-files 8)
+                                          (list (format "... and %d more files" (- (length all-files) 8))))
+                                all-files)))
                 (format "\n[Found %d files%s in %s:\n%s]"
                         file-count
                         (if limit-reached
@@ -724,8 +714,35 @@ Includes safety limits to prevent hanging on large directories."
                           "")
                         pattern
                         (mapconcat #'identity preview "\n"))))
+          (efrit-sandbox-denied (signal (car err) (cdr err)))
           (error
            (format "\n[Error finding files: %s]" (error-message-string err))))))))))
+
+(defun efrit-do--glob-walk (directory extensions recursive limit)
+  "Files under DIRECTORY with one of EXTENSIONS (nil: any), at most LIMIT.
+Hidden entries are skipped; with RECURSIVE, subdirectories are entered
+\(symlinked ones are not).  Returns (FILES . MORE-P): MORE-P says the
+walk stopped at LIMIT, so a home-sized tree costs LIMIT entries, not a
+full traversal before the cut."
+  (let ((queue (list directory))
+        (files nil)
+        (count 0)
+        (more nil))
+    (while (and queue (not more))
+      (dolist (entry (condition-case nil
+                         (directory-files (pop queue) t "\\`[^.]" t)
+                       (file-error nil)))
+        (unless more
+          (cond
+           ((file-directory-p entry)
+            (when (and recursive (not (file-symlink-p entry)))
+              (setq queue (append queue (list entry)))))
+           ((or (null extensions)
+                (member (file-name-extension entry) extensions))
+            (if (< count limit)
+                (progn (push entry files) (setq count (1+ count)))
+              (setq more t)))))))
+    (cons (nreverse files) more)))
 
 (defun efrit-do--waiting-for-user-marker (question options &optional multi)
   "Format the [WAITING-FOR-USER] tool result for QUESTION with OPTIONS.
@@ -832,12 +849,17 @@ Returns JSON-encoded list of checkpoint metadata."
   :label "Delete Result")
 
 (defun efrit-do--convert-changes-array (changes)
-  "Convert CHANGES array from hash tables to alists for tool functions."
+  "Convert CHANGES array from hash tables to alists for tool functions.
+A content sent as JSON null (a new file, a deletion) is nil, as the
+preview tests it; the parser hands it over as `:null'."
   (mapcar (lambda (change)
             (if (hash-table-p change)
-                `((file . ,(gethash "file" change))
-                  (old_content . ,(gethash "old_content" change))
-                  (new_content . ,(gethash "new_content" change)))
+                (let ((content (lambda (key)
+                                 (let ((value (gethash key change)))
+                                   (if (eq value :null) nil value)))))
+                  `((file . ,(gethash "file" change))
+                    (old_content . ,(funcall content "old_content"))
+                    (new_content . ,(funcall content "new_content"))))
               change))
           (efrit-do--vector-to-list changes)))
 
@@ -1166,8 +1188,10 @@ Returns the image as base64-encoded data that Claude can analyze visually."
                    (path (alist-get 'path metadata))
                    (size (alist-get 'size metadata))
                    (mime (alist-get 'mime_type metadata)))
-              (format "\n[Read Image Result]\n{\"success\":true,\"path\":\"%s\",\"size\":%d,\"mime_type\":\"%s\",\"note\":\"Image data loaded. Claude can now analyze this image visually.\"}"
-                      path size mime))
+              (efrit-do--format-tool-result
+               `((success . t) (path . ,path) (size . ,size) (mime_type . ,mime)
+                 (note . "Image data loaded. Claude can now analyze this image visually."))
+               "Read Image Result"))
           (efrit-do--format-tool-result result "Read Image Result")))))
 
 (efrit-define-simple-tool-handler efrit-do--handle-format-file "format_file"

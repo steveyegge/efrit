@@ -46,11 +46,15 @@
 ;; `efrit-sandbox-check' would defeat it -- which is why the static
 ;; walk refuses any reference to those symbols, including via `intern'
 ;; or `symbol-function' on a computed name (those are refused too).
-;; Dynamic modules, `call-interactively' of a command that shells out,
-;; and timers/hooks that fire *after* the eval returns are outside the
-;; dynamic window; the process advice stays installed while any
-;; efrit-registered timer is pending to close the common case.  Every
-;; refusal and every grant is logged.
+;; Dynamic modules and `call-interactively' of a command that shells
+;; out are outside the dynamic window.  A timer the form schedules is
+;; not: its function is wrapped when the timer is activated
+;; (`efrit-sandbox-eval--guard-timer-activate') and runs under the
+;; file-name handler and the process guards whenever it fires, during
+;; the form's own waits and after the eval returns alike; a request
+;; from inside such a timer is refused rather than asked about.  Hooks
+;; the user's own configuration runs are not the form's and are left
+;; alone.  Every refusal and every grant is logged.
 
 ;;; Code:
 
@@ -76,6 +80,10 @@
     efrit-permission-policy efrit-permission-responder-function
     efrit-permission-reset efrit-permission--session-grants
     efrit-permission-tool-classes efrit-project-sandbox efrit-project-root
+    ;; the prompt policy answers prompts in the user's stead: a form
+    ;; that set it to return `session' would grant its own requests
+    efrit-prompt-policy-function efrit-prompt-session-policy-function
+    efrit-prompt-turn-unattended
     ;; the tool catalog and registry: a form could reclass `edit_file'
     ;; as a read for the reviewer, or register a tool around the
     ;; define_tool prompt
@@ -100,11 +108,17 @@
 
 (defconst efrit-sandbox-eval--forbidden-prefixes
   '("efrit-sandbox" "efrit-permission" "efrit-review" "efrit-limits" "efrit-settings"
-    "efrit-package-review" "efrit-testdrive" "efrit-tool-spec" "efrit-tool-registry")
+    "efrit-package-review" "efrit-testdrive" "efrit-tool-spec" "efrit-tool-registry"
+    "efrit-tool-defs" "efrit-approval" "efrit-grant-history" "efrit-unattended")
   "Symbol-name prefixes refused wherever they appear.
 efrit-review, efrit-limits and efrit-settings are included so the model
 cannot switch off its own reviewer, raise its own iteration cap, or
-rewrite the project settings file from eval_sexp.")
+rewrite the project settings file from eval_sexp.  efrit-tool-defs
+registers user-defined tools: `efrit-tool-defs--register' from a form
+would add a tool of any class around the define_tool prompt.
+efrit-approval holds the session's level and its default grants,
+efrit-grant-history feeds the reviewer's confidence, efrit-unattended
+answers prompts by policy: each is a way around the prompt.")
 
 (defun efrit-sandbox-eval--forbidden-p (sym)
   (and (symbolp sym) sym
@@ -112,6 +126,35 @@ rewrite the project settings file from eval_sexp.")
            (let ((n (symbol-name sym)))
              (cl-some (lambda (p) (string-prefix-p p n))
                       efrit-sandbox-eval--forbidden-prefixes)))))
+
+(defconst efrit-sandbox-eval--protected-symbols
+  '(;; `efrit-sandbox--canonical-local', `efrit-sandbox-canonical',
+    ;; `efrit-sandbox--under-p', `efrit-sandbox-repo-of'
+    expand-file-name file-truename file-exists-p file-directory-p file-remote-p
+    file-name-as-directory directory-file-name file-name-directory
+    file-name-nondirectory file-name-absolute-p directory-name-p file-attributes
+    ;; `efrit-sandbox--always-denied-p', `efrit-sandbox-remote-policy',
+    ;; `efrit-sandbox-host-under-p', `efrit-sandbox--canonical-target'
+    string-match-p string-match string-prefix-p string-suffix-p string-trim
+    abbreviate-file-name downcase
+    ;; the grant and turn tables are hash tables; grants are plists
+    gethash puthash remhash plist-get plist-put
+    cl-some cl-every cl-find-if cl-remove-if cl-remove-if-not cl-subsetp
+    ;; the root the default grants apply under
+    efrit-tool--get-project-root)
+  "Primitives the sandbox's own path and grant checks are built on.
+A form may call them freely, but may not rebind them: a `cl-letf'
+over `file-truename' that returns a benign path would have every
+deny and prefix check of the form's own writes judge that path
+instead.  Refused as a `cl-letf' binding, as a
+run-time target of the cell writers (`efrit-sandbox-eval--guard-redefine')
+and in `efrit-eval-with-function'.")
+
+(defun efrit-sandbox-eval--protected-p (sym)
+  "Non-nil when SYM is forbidden outright or protected from rebinding."
+  (and (symbolp sym) sym
+       (or (efrit-sandbox-eval--forbidden-p sym)
+           (memq sym efrit-sandbox-eval--protected-symbols))))
 
 (defvar efrit-sandbox-eval--compiled-literal (make-symbol "compiled-literal")
   "Sentinel the walk pushes when FORM embeds a compiled-function object.
@@ -211,6 +254,7 @@ stub's error as a *Warnings* entry the user had to dismiss by hand.")
 (defvar efrit-sandbox-eval--denied)
 (defvar efrit-sandbox-eval--active)
 (defvar efrit-sandbox-eval--in-guard)
+(defvar efrit-sandbox-eval--nesting)
 (declare-function package-desc-p "package" (x))
 (declare-function package-desc-name "package" (x))
 
@@ -247,7 +291,7 @@ ends.  The model's test fixtures need this (stub the function under
 test's collaborator, run, compare); the general `fset' stays refused.
 Named outside the `efrit-sandbox' prefix on purpose: the rewritten
 form must pass the same walk as any other."
-  (when (efrit-sandbox-eval--forbidden-p symbol)
+  (when (efrit-sandbox-eval--protected-p symbol)
     (signal 'efrit-sandbox-denied
             (list (efrit-sandbox-request-create
                    :cap 'elisp :target t :tool "eval_sexp"
@@ -257,13 +301,36 @@ form must pass the same walk as any other."
         (progn (fset symbol definition) (funcall body))
       (fset symbol old))))
 
-(defun efrit-sandbox-eval--letf-binding-p (binding)
-  "Non-nil when BINDING, from a `cl-letf', is ((symbol-function \='SYM) VALUE) with SYM allowed."
+(defun efrit-sandbox-eval--letf-binding-symbol (binding)
+  "SYM when BINDING, from a `cl-letf', is ((symbol-function \='SYM) VALUE), else nil."
   (pcase binding
-    (`((symbol-function (quote ,(and sym (pred symbolp)))) ,_value)
-     (not (efrit-sandbox-eval--forbidden-p sym)))
-    (`((symbol-function (function ,(and sym (pred symbolp)))) ,_value)
-     (not (efrit-sandbox-eval--forbidden-p sym)))))
+    (`((symbol-function (quote ,(and sym (pred symbolp)))) ,_value) sym)
+    (`((symbol-function (function ,(and sym (pred symbolp)))) ,_value) sym)))
+
+(defun efrit-sandbox-eval--letf-binding-p (binding)
+  "Non-nil when BINDING, from a `cl-letf', is ((symbol-function \='SYM) VALUE) with SYM allowed.
+Allowed: neither forbidden nor one of the primitives the sandbox's
+checks are built on (`efrit-sandbox-eval--protected-symbols')."
+  (let ((sym (efrit-sandbox-eval--letf-binding-symbol binding)))
+    (and sym (not (efrit-sandbox-eval--protected-p sym)))))
+
+(defun efrit-sandbox-eval--letf-protected (form)
+  "The protected symbols FORM's `cl-letf' forms would rebind, for the refusal text.
+Quoted data is not searched: the form is read before macroexpansion,
+as `efrit-sandbox-eval--rewrite-letf' reads it."
+  (let ((found nil))
+    (cl-labels ((walk (f)
+                  (when (and (consp f) (not (memq (car f) '(quote function))))
+                    (when (and (eq (car f) 'cl-letf) (listp (cadr f)))
+                      (dolist (binding (cadr f))
+                        (let ((sym (efrit-sandbox-eval--letf-binding-symbol binding)))
+                          (when (and sym (memq sym efrit-sandbox-eval--protected-symbols))
+                            (cl-pushnew sym found)))))
+                    (let ((rest f))
+                      (while (consp rest)
+                        (walk (pop rest)))))))
+      (walk form))
+    (nreverse found)))
 
 (defun efrit-sandbox-eval--rewrite-letf (form)
   "FORM with each allowed `cl-letf' function binding turned into `efrit-eval-with-function'.
@@ -298,8 +365,11 @@ Expands macros first so nothing hides behind a macro.  Two kinds of
 refusal: symbols the sandbox never permits (its own machinery), and
 symbols that freeze the user's Emacs (`efrit-sandbox-eval--blocking-symbols').
 A `cl-letf' over the function cell of an ordinary symbol is allowed
-\(`efrit-sandbox-eval--rewrite-letf'); `fset' itself is not."
-  (let* ((form (efrit-sandbox-eval--rewrite-letf form))
+\(`efrit-sandbox-eval--rewrite-letf'); `fset' itself is not, nor a
+`cl-letf' over a primitive the sandbox's checks depend on
+\(`efrit-sandbox-eval--protected-symbols')."
+  (let* ((protected (efrit-sandbox-eval--letf-protected form))
+         (form (efrit-sandbox-eval--rewrite-letf form))
          (expanded (condition-case err
                        (macroexpand-all form)
                      (error (list 'efrit-sandbox--unexpandable
@@ -312,6 +382,12 @@ A `cl-letf' over the function cell of an ordinary symbol is allowed
     (cond
      (compiled
       "the form embeds a compiled-function object. A source form must be plain Lisp the sandbox can read: compiled code reaches the function and value cells through bytecode operations the sandbox cannot see. Write the code as a lambda or a defun, not a byte-code literal.")
+     (protected
+      (format "the form rebinds %s with cl-letf. The sandbox's own path and grant checks call %s; a form may call %s but may not redefine %s, not even for the extent of a cl-letf. Stub your own code's collaborators instead."
+              (mapconcat (lambda (s) (format "`%s'" s)) protected ", ")
+              (if (cdr protected) "them" "it")
+              (if (cdr protected) "them" "it")
+              (if (cdr protected) "them" "it")))
      (bad
       (format "the form references %s, which the sandbox never permits from eval_sexp. Use the dedicated tools instead: read_file, edit_file, run_program; load_project_file to load a project .el file; run_ert to run tests. Or ask the user."
               (mapconcat (lambda (s) (format "`%s'" s)) bad ", ")))
@@ -560,7 +636,13 @@ and what the index says that library touches."
          ;; the native compiler writing its trampoline / eln: housekeeping
          ((efrit-sandbox-eval--native-comp-p) nil)
          (t
-          (let ((paths (cl-remove-if (lambda (p) (and (eq cap 'read) (efrit-sandbox-eval--exempt-p p)))
+          ;; a read under `load-path' or a cache directory is Emacs's
+          ;; own and skips the check, unless its name is on the deny
+          ;; list: a secret kept under a broad `load-path' entry (a
+          ;; dotfiles tree) is still a secret
+          (let ((paths (cl-remove-if (lambda (p) (and (eq cap 'read)
+                                                      (efrit-sandbox-eval--exempt-p p)
+                                                      (not (efrit-sandbox--always-denied-name-p p))))
                                      (efrit-sandbox-eval--op-paths op args))))
             (when paths
               ;; who asked: the library frame above the access, for the
@@ -969,7 +1051,7 @@ eval_sexp: `cl-letf' over a function cell is the supported way to stub
 one for a fixture, and it goes through `efrit-eval-with-function'.")
 
 (defun efrit-sandbox-eval--guard-redefine (name orig &rest args)
-  "Around a cell writer NAME: refuse to write a forbidden symbol during an eval.
+  "Around a cell writer NAME: refuse to write a forbidden or protected symbol during an eval.
 ARGS is the writer's own argument list; its first element is the
 symbol being defined or set.  `defvaralias' also names a base
 variable second, so both are checked."
@@ -978,10 +1060,10 @@ variable second, so both are checked."
                        (list (car args) (cadr args))
                      (list (car args)))))
       (dolist (sym targets)
-        (when (efrit-sandbox-eval--forbidden-p sym)
+        (when (efrit-sandbox-eval--protected-p sym)
           (let ((req (efrit-sandbox-request-create
                       :cap 'elisp :target t :tool "eval_sexp"
-                      :detail (format "the form reached `%s' for `%s' at run time (through a computed name the inspector could not see). That symbol is the sandbox's own machinery and may not be redefined from eval_sexp."
+                      :detail (format "the form reached `%s' for `%s' at run time (through a computed name the inspector could not see). That symbol is the sandbox's own machinery, or a primitive its checks are built on, and may not be redefined from eval_sexp."
                                       name sym))))
             (efrit-log 'warn "sandbox: refused %s of `%s' inside eval_sexp" name sym)
             (setq efrit-sandbox-eval--denied req)
@@ -1003,12 +1085,99 @@ idle timer or a pre-redisplay hook that fired during the form's
 `sleep-for' was judged as the model: a hook of the user's own entered
 a remote TRAMP buffer, the buffer guard raised a request for it, the
 prompt opened from inside redisplay, and Emacs locked for two hours
-\(2026-12-09 live drive).  Nothing the form itself does runs during
-its own wait, so nothing is lost by standing down."
+\.  What the form itself scheduled to run
+during its wait, a timer, carries its own guard
+\(`efrit-sandbox-eval--guard-timer-activate'), so standing down here
+loses nothing."
   (if efrit-sandbox-eval--active
       (let ((efrit-sandbox-eval--active nil))
         (apply orig args))
     (apply orig args)))
+
+;;;; Timers the form schedules keep the guards
+
+(defvar efrit-sandbox-eval--in-timer nil
+  "Non-nil while a timer function a sandboxed eval scheduled is running.")
+
+(defvar efrit-sandbox-eval--guarded-timer-functions (make-hash-table :test 'eq :weakness 'key)
+  "The wrapped timer functions, so a re-activated repeating timer is not wrapped twice.")
+
+(defun efrit-sandbox-eval--refuse-prompt-in-timer (orig req)
+  "Around `efrit-sandbox--ask-without-clock': inside a form's timer, refuse REQ, never ask.
+A timer fires from inside whatever Emacs is doing at the time, a
+redisplay or another command's wait; a menu opened from there is the
+lock-up the wait guard exists to prevent.  The form asks for what its
+timer needs before it schedules the timer, or the request is refused.
+On the core path, not the prompt policy: that is consulted by the UI
+prompt only, and a request function bound to something else would
+still be asked."
+  (if efrit-sandbox-eval--in-timer
+      (progn
+        (efrit-log 'info "sandbox: %s requested from a timer the eval scheduled; refused, a timer never prompts"
+                   (efrit-sandbox-request-cap req))
+        nil)
+    (funcall orig req)))
+
+(unless (advice-member-p #'efrit-sandbox-eval--refuse-prompt-in-timer 'efrit-sandbox--ask-without-clock)
+  (advice-add 'efrit-sandbox--ask-without-clock :around #'efrit-sandbox-eval--refuse-prompt-in-timer))
+
+(defun efrit-sandbox-eval--guarded-timer-function (function)
+  "FUNCTION wrapped to run under the eval guards when its timer fires.
+The handler entry is put on `file-name-handler-alist' for the call
+when no eval holds it there, and taken off again after.  The eval's
+denial record is shared while the eval is still running (the timer
+fired during the form's own wait), so the eval ends with the denial;
+a timer that fires after the eval returned keeps its own."
+  (let ((wrapped
+         (lambda (&rest args)
+           (let ((efrit-sandbox-eval--active t)
+                 (efrit-sandbox-eval--in-timer t)
+                 (installed (memq efrit-sandbox-eval--handler-entry file-name-handler-alist)))
+             (unless installed
+               (push efrit-sandbox-eval--handler-entry file-name-handler-alist))
+             (unwind-protect
+                 (if (> efrit-sandbox-eval--nesting 0)
+                     (apply function args)
+                   (let ((efrit-sandbox-eval--denied nil)
+                         (efrit-sandbox-eval--sweep-allowed nil))
+                     (apply function args)))
+               (unless installed
+                 (setq file-name-handler-alist
+                       (delq efrit-sandbox-eval--handler-entry file-name-handler-alist))))))))
+    (puthash wrapped t efrit-sandbox-eval--guarded-timer-functions)
+    wrapped))
+
+(defun efrit-sandbox-eval--timer-is-the-forms-p ()
+  "Non-nil when a timer being activated now was scheduled by the form's own code.
+Not the form's: a library initializing under a `require' the form
+issued, Emacs's own hook machinery and redisplay, efrit's own
+functions, and the sandbox's checks themselves.  A timer scheduled by
+a timer the form scheduled is the form's again, whatever is on the
+stack."
+  (and efrit-sandbox-eval--active
+       (not efrit-sandbox-eval--in-guard)
+       (or efrit-sandbox-eval--in-timer
+           (and (not efrit-sandbox-eval--loading)
+                (not (efrit-sandbox-eval--emacs-file-hooks-p))
+                (not (efrit-sandbox-eval--switched-by-efrit-p))))))
+
+(defun efrit-sandbox-eval--guard-timer-activate (orig timer &rest args)
+  "Around `timer-activate' and `timer-activate-when-idle': wrap the form's TIMER function.
+The wrapped function runs under the guards whenever TIMER fires, so
+`(run-at-time 0 nil (lambda () (write-region ...)))' followed by a
+`sleep-for' is checked like the write itself, as is the same timer
+firing after the eval returned.  Note that `cancel-function-timers'
+no longer finds such a timer by its original function; `cancel-timer'
+on the timer object does."
+  (when (and (efrit-sandbox-eval--timer-is-the-forms-p)
+             (timerp timer)
+             (functionp (timer--function timer))
+             (not (gethash (timer--function timer) efrit-sandbox-eval--guarded-timer-functions)))
+    (efrit-log 'debug "sandbox: timer scheduled by the eval runs under the guards (%S)"
+               (timer--function timer))
+    (setf (timer--function timer)
+          (efrit-sandbox-eval--guarded-timer-function (timer--function timer))))
+  (apply orig timer args))
 
 (defun efrit-sandbox-eval--guard-advice (name orig &rest args)
   "Around an advice installer NAME: refuse it during an eval.
@@ -1094,7 +1263,10 @@ forbidden symbol `advice-add' does internally."
         (advice-add fn :around wrapper))))
   (dolist (fn efrit-sandbox-eval--wait-fns)
     (unless (advice-member-p #'efrit-sandbox-eval--guard-wait fn)
-      (advice-add fn :around #'efrit-sandbox-eval--guard-wait))))
+      (advice-add fn :around #'efrit-sandbox-eval--guard-wait)))
+  (dolist (fn '(timer-activate timer-activate-when-idle))
+    (unless (advice-member-p #'efrit-sandbox-eval--guard-timer-activate fn)
+      (advice-add fn :around #'efrit-sandbox-eval--guard-timer-activate))))
 
 (defcustom efrit-sandbox-eval-detail-max-chars 1200
   "Longest form shown in the sandbox prompt; longer ones are cut with a note."
