@@ -347,7 +347,74 @@ block whose content_block_stop never came is finalized the same way."
                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"in"))
     (efrit-api-stream--consume st "dex\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n")
     (should (equal (efrit-api-stream-buffer st) ""))
+    ;; the delta is queued until the block stops or the blocks are read
+    (efrit-api-stream--settle st)
     (should (equal (gethash "text" (cdr (assoc 0 (efrit-api-stream-blocks st)))) "hi"))))
+
+(ert-deftest test-stream-deltas-join-once-per-block ()
+  "Text, thinking, signature and input_json deltas are collected per block
+and joined once: a block read before its stop (through the response) is
+complete, two interleaved blocks keep their own pieces, and the final
+shape is the one the non-streaming parser produces."
+  (let ((st (efrit-api-stream--make :callback #'ignore)))
+    (test-stream--feed
+     st
+     '("message_start" . (("type" . "message_start") ("message" . (("id" . "msg_j") ("role" . "assistant")))))
+     '("content_block_start" . (("type" . "content_block_start") ("index" . 0)
+                                ("content_block" . (("type" . "thinking") ("thinking" . "")))))
+     '("content_block_start" . (("type" . "content_block_start") ("index" . 1)
+                                ("content_block" . (("type" . "text") ("text" . "")))))
+     '("content_block_start" . (("type" . "content_block_start") ("index" . 2)
+                                ("content_block" . (("type" . "tool_use") ("id" . "toolu_j") ("name" . "write_file")
+                                                    ("input" . #s(hash-table)))))))
+    (dotimes (i 50)
+      (test-stream--feed
+       st
+       `("content_block_delta" . (("type" . "content_block_delta") ("index" . 0)
+                                  ("delta" . (("type" . "thinking_delta") ("thinking" . ,(format "t%d " i))))))
+       `("content_block_delta" . (("type" . "content_block_delta") ("index" . 1)
+                                  ("delta" . (("type" . "text_delta") ("text" . ,(format "x%d " i))))))))
+    ;; read before any stop: every piece so far is in the text block
+    ;; (the thinking block has no signature yet, so the response
+    ;; leaves it out; its pieces stay in the block itself)
+    (let* ((content (gethash "content" (efrit-api-stream-response st)))
+           (text (cl-find "text" (append content nil) :key (lambda (b) (gethash "type" b)) :test #'equal)))
+      (should text)
+      (should (equal (gethash "text" text)
+                     (mapconcat (lambda (i) (format "x%d " i)) (number-sequence 0 49) "")))
+      (should (string-suffix-p "t49 " (gethash "thinking" (cdr (assoc 0 (efrit-api-stream-blocks st)))))))
+    ;; more deltas after the read, then the stops
+    (test-stream--feed
+     st
+     '("content_block_delta" . (("type" . "content_block_delta") ("index" . 1)
+                                ("delta" . (("type" . "text_delta") ("text" . "end")))))
+     '("content_block_delta" . (("type" . "content_block_delta") ("index" . 0)
+                                ("delta" . (("type" . "signature_delta") ("signature" . "sig-")))))
+     '("content_block_delta" . (("type" . "content_block_delta") ("index" . 0)
+                                ("delta" . (("type" . "signature_delta") ("signature" . "part")))))
+     '("content_block_stop" . (("type" . "content_block_stop") ("index" . 0)))
+     '("content_block_stop" . (("type" . "content_block_stop") ("index" . 1))))
+    (dolist (piece '("{\"path\": \"/tmp/x\", " "\"content\": \"" "abc" "def" "\"}"))
+      (test-stream--feed
+       st
+       `("content_block_delta" . (("type" . "content_block_delta") ("index" . 2)
+                                  ("delta" . (("type" . "input_json_delta") ("partial_json" . ,piece)))))))
+    (test-stream--feed
+     st
+     '("content_block_stop" . (("type" . "content_block_stop") ("index" . 2)))
+     '("message_delta" . (("type" . "message_delta") ("delta" . (("stop_reason" . "tool_use"))) ("usage" . (("output_tokens" . 9)))))
+     '("message_stop" . (("type" . "message_stop"))))
+    (let* ((content (gethash "content" (efrit-api-stream-response st)))
+           (thinking (aref content 0)) (text (aref content 1)) (tool (aref content 2)))
+      (should (= 3 (length content)))
+      (should (equal (gethash "text" text)
+                     (concat (mapconcat (lambda (i) (format "x%d " i)) (number-sequence 0 49) "") "end")))
+      (should (equal (gethash "thinking" thinking)
+                     (mapconcat (lambda (i) (format "t%d " i)) (number-sequence 0 49) "")))
+      (should (equal (gethash "signature" thinking) "sig-part"))
+      (should (equal (gethash "path" (gethash "input" tool)) "/tmp/x"))
+      (should (equal (gethash "content" (gethash "input" tool)) "abcdef"))
+      (should-not (efrit-api-stream-pending st)))))
 
 (provide 'test-api-stream)
 ;;; test-api-stream.el ends here

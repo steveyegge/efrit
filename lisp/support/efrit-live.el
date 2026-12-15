@@ -645,7 +645,7 @@ live, step 1.2d), and nothing defers."
     (let ((timers (efrit-timers-list (efrit-live-session-id))))
       (efrit-live-check timers "no live timer on the session")
       (efrit-live-publish "1.4-timer" (plist-get (car timers) :id))
-      (cons 'PASS (format "timer #%d at %s" (plist-get (car timers) :id)
+      (cons 'PASS (format "timer #%s at %s" (plist-get (car timers) :id)
                           (format-time-string "%T" (plist-get (car timers) :at)))))))
 
 (efrit-live-defstep "1.4b" solo "timers: the timer fires into a new turn with the unattended note, then a user turn asks as usual"
@@ -860,8 +860,10 @@ and every note filed under the scratch root in the user's notes.json
 (declare-function efrit-sync-host-mode "efrit-sync-host")
 (declare-function efrit-sync-host-socket-path "efrit-sync-host")
 (declare-function efrit-sync-host-peers "efrit-sync-host")
+(declare-function efrit-sync-peer-record "efrit-sync-host" (peer))
 (declare-function efrit-sync-pairing-new "efrit-sync-auth" (scopes &optional identity))
-(declare-function efrit-sync-auth-devices "efrit-sync-auth")
+(declare-function efrit-sync-auth-device "efrit-sync-auth" (id))
+(declare-function efrit-sync-auth-device-scopes "efrit-sync-auth" (record))
 (declare-function efrit-sync-auth-revoke-device "efrit-sync-auth" (id))
 (declare-function efrit-sync-auth-device-id "efrit-sync-auth")
 (declare-function efrit-sync-tls-pairing-code "efrit-sync-tls" (code host))
@@ -899,7 +901,16 @@ and every note filed under the scratch root in the user's notes.json
 
 (defvar efrit-live--link nil "The peer steps' link to the host.")
 (defvar efrit-live--peer-buffer nil "The peer steps' session buffer.")
-(defvar efrit-live--paired-devices nil "Device ids this Emacs paired as a host during the run, to revoke at the end.")
+(defvar efrit-live--paired-devices nil
+  "Alist (DEVICE-ID . IDENTITY) of the devices this Emacs paired as a host during the run.
+`2.3-host' adds the peer that paired with the run's code; `2.10-host'
+revokes each one whose record still carries IDENTITY.")
+
+(defvar efrit-live--pairing-identity nil
+  "The identity the newest pairing code of this run was issued for.
+The identity rides on the code to the device record and so to the
+host's peer record: `2.3-host' tells the run's peer from the user's
+other devices by it, and nothing else about a peer is exact.")
 
 (defconst efrit-live-shared-buffer-name "efrit-live-shared.txt")
 
@@ -919,26 +930,62 @@ and every note filed under the scratch root in the user's notes.json
 
 (defun efrit-live-pairing-code (&optional scopes identity)
   "A fresh pairing code with SCOPES (default all but host:admin) for IDENTITY; printed for the orchestrator.
-With a TLS listener, the TLS form that also names the address and pins the certificate."
+IDENTITY defaults to one minted for this code (`efrit-live-' and the
+time), never the user's own: the device that pairs with the code is
+recorded under it, which is how `2.3-host' finds that device among
+the user's others and how `2.10-host' revokes only it.  With a TLS
+listener, the TLS form that also names the address and pins the
+certificate."
   (require 'efrit-sync-host) (require 'efrit-sync-auth)
   (unless efrit-sync-host-mode (efrit-sync-host-mode 1))
   (let* ((scopes (or scopes (remove "host:admin" (bound-and-true-p efrit-sync-scopes))))
+         (identity (or identity (format "efrit-live-%s" (format-time-string "%Y%m%dT%H%M%S"))))
          (code (efrit-sync-pairing-new scopes identity)))
+    (setq efrit-live--pairing-identity identity)
     (if (and (bound-and-true-p efrit-sync-tls-bind) (require 'efrit-sync-tls nil t))
         (efrit-sync-tls-pairing-code code nil)
       code)))
+
+(defun efrit-live-paired-peers ()
+  "The connected peers whose device record carries this run's pairing identity."
+  (and efrit-live--pairing-identity
+       (cl-remove-if-not (lambda (peer)
+                           (equal (alist-get 'identity (efrit-sync-peer-record peer))
+                                  efrit-live--pairing-identity))
+                         (efrit-sync-host-peers))))
+
+(defun efrit-live--peer-names ()
+  "The connected peers as \"LABEL (IDENTITY)\" for a note; \"none\" without any."
+  (if (efrit-sync-host-peers)
+      (mapconcat (lambda (peer)
+                   (let ((record (efrit-sync-peer-record peer)))
+                     (format "%s (%s)" (alist-get 'label record) (alist-get 'identity record))))
+                 (efrit-sync-host-peers) ", ")
+    "none"))
 
 (efrit-live-defstep "2.2-host" host "pair: a one-time code (printed; the orchestrator carries it to the peer)"
   (let ((code (efrit-live-pairing-code)))
     (efrit-live-publish "pairing-code" code)
     (cons 'PASS code)))
 
-(efrit-live-defstep "2.3-host" host "the peer connected: one device present with the default scopes"
+(efrit-live-defstep "2.3-host" host "the peer connected: the device that paired with this run's code, with the default scopes"
   (require 'efrit-sync-host) (require 'efrit-sync-auth)
-  (efrit-live-wait (lambda () (efrit-sync-host-peers)) efrit-live-timeout "a connected peer")
-  (let ((dev (car (last (efrit-sync-auth-devices)))))
-    (push (alist-get 'id dev) efrit-live--paired-devices)
-    (cons 'PASS (format "%s with %s" (alist-get 'label dev) (string-join (alist-get 'scopes dev) " ")))))
+  (efrit-live-check efrit-live--pairing-identity "no pairing code was issued here; run 2.2-host or 3.1-host first")
+  ;; the user's other devices (a phone, a second Emacs) may be connected
+  ;; too, and may have paired after the peer: only the record's identity
+  ;; says which one took this run's code, so no match is a FAIL, not the
+  ;; newest device
+  (let ((peers (condition-case nil
+                   (efrit-live-wait #'efrit-live-paired-peers efrit-live-timeout "the run's peer")
+                 (efrit-live-fail nil))))
+    (efrit-live-check peers "no connected peer paired with this run's code (identity %s) within %ds; connected: %s"
+                      efrit-live--pairing-identity efrit-live-timeout (efrit-live--peer-names))
+    (dolist (peer peers)
+      (cl-pushnew (cons (alist-get 'id (efrit-sync-peer-record peer)) efrit-live--pairing-identity)
+                  efrit-live--paired-devices :test #'equal))
+    (let ((record (efrit-sync-peer-record (car peers))))
+      (cons 'PASS (format "%s (%s) with %s" (alist-get 'label record) (alist-get 'id record)
+                          (string-join (efrit-sync-auth-device-scopes record) " "))))))
 
 (efrit-live-defstep "2.4-host" host "a session the peer can subscribe to: the scratch agent's id (printed)"
   (let ((id (efrit-live-session-id)))
@@ -977,11 +1024,19 @@ With a TLS listener, the TLS form that also names the address and pins the certi
 
 (efrit-live-defstep "2.10-host" host "revoke the devices paired during this run"
   (require 'efrit-sync-auth)
-  (let ((n 0))
-    (dolist (id efrit-live--paired-devices)
-      (when (efrit-sync-auth-revoke-device id) (cl-incf n)))
+  (let ((revoked nil) (kept nil))
+    (pcase-dolist (`(,id . ,identity) efrit-live--paired-devices)
+      ;; a device re-paired since 2.3-host under another identity is
+      ;; the user's again, not the run's
+      (if (equal (alist-get 'identity (efrit-sync-auth-device id)) identity)
+          (when (efrit-sync-auth-revoke-device id) (push id revoked))
+        (push id kept)))
     (setq efrit-live--paired-devices nil)
-    (cons 'PASS (format "%d revoked" n))))
+    (cons 'PASS (format "%d revoked%s" (length revoked)
+                        (if kept
+                            (format "; %d left alone, re-paired under another identity: %s"
+                                    (length kept) (string-join kept " "))
+                          "")))))
 
 (efrit-live-defstep "2.12-host" host "reconnect: host-mode off and on; the peer step checks it came back"
   (require 'efrit-sync-host)

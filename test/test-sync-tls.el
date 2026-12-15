@@ -7,7 +7,8 @@
 ;; code that carries the endpoint and the certificate prefix, the
 ;; fingerprint computed from PEM (against openssl's own), the pin
 ;; store and its decisions, the socat command line and the refusal to
-;; bind every interface, and the peer-side fingerprint check with
+;; bind every interface, and the peer-side fingerprint check with the
+;; socket a pipe process and `gnutls-negotiate' and
 ;; `gnutls-peer-status' stubbed.
 
 ;;; Code:
@@ -158,34 +159,53 @@ own TLS client is not available in this build."
         (efrit-sync-host-mode -1)
         (should-not efrit-sync-tls--listener)))))
 
+(defun test-tls--open (host port prefix)
+  "Run `efrit-sync-tls-open' to its outcome with the socket's `open' event fed by hand.
+Returns (PROCESS . OUTCOME): OUTCOME is (open . PROCESS) or (fail . ERR)."
+  (let ((outcome nil))
+    (let ((process (efrit-sync-tls-open host port :prefix prefix
+                                        :on-open (lambda (p) (setq outcome (cons 'open p)))
+                                        :on-fail (lambda (err) (setq outcome (cons 'fail err))))))
+      (should-not outcome)
+      (funcall (process-sentinel process) process "open\n")
+      (cons process outcome))))
+
 (ert-deftest test-sync-tls-open-checks-the-pin-with-the-peer-certificate ()
   "`efrit-sync-tls-open' reads the peer certificate from `gnutls-peer-status',
 pins it on the first connection with the code's prefix, and closes the
-connection when the certificate is not the pinned one."
+connection when the certificate is not the pinned one.  The socket is
+a pipe process; its `open' event is fed by hand."
   (test-tls--isolated
     (let* ((pem (concat "-----BEGIN CERTIFICATE-----\n" (base64-encode-string "fake der bytes 1") "\n-----END CERTIFICATE-----\n"))
            (pem2 (concat "-----BEGIN CERTIFICATE-----\n" (base64-encode-string "fake der bytes 2") "\n-----END CERTIFICATE-----\n"))
            (fp (secure-hash 'sha256 "fake der bytes 1"))
-           (served pem) (deleted nil))
+           (served pem) (deleted nil)
+           (real-delete-process (symbol-function 'delete-process)))
       (cl-letf (((symbol-function 'gnutls-available-p) (lambda () t))
-                ((symbol-function 'open-network-stream)
-                 (lambda (&rest _) (start-process "fake-tls" nil "sleep" "30")))
+                ((symbol-function 'make-network-process)
+                 (lambda (&rest args)
+                   (make-pipe-process :name (plist-get args :name) :noquery t :sentinel (plist-get args :sentinel))))
+                ((symbol-function 'gnutls-negotiate) (lambda (&rest args) (plist-get args :process)))
                 ((symbol-function 'gnutls-peer-status)
                  (lambda (_p) (list :certificate (list :pem served))))
                 ((symbol-function 'delete-process)
-                 (lambda (p) (setq deleted t) (kill-process p))))
-        (let ((p (efrit-sync-tls-open "box" 7865 (substring fp 0 16))))
+                 (lambda (p) (setq deleted t) (funcall real-delete-process p))))
+        (pcase-let ((`(,p . ,outcome) (test-tls--open "box" 7865 (substring fp 0 16))))
+          (should (equal outcome (cons 'open p)))
           (should (process-live-p p))
           (should (equal fp (efrit-sync-tls-pin "box:7865")))
-          (kill-process p))
+          (funcall real-delete-process p))
         ;; same certificate again: fine, no prefix needed
-        (let ((p (efrit-sync-tls-open "box" 7865)))
-          (should (process-live-p p))
-          (kill-process p))
+        (pcase-let ((`(,p . ,outcome) (test-tls--open "box" 7865 nil)))
+          (should (equal outcome (cons 'open p)))
+          (funcall real-delete-process p))
         ;; another certificate: refused and the process closed
         (setq served pem2 deleted nil)
-        (should-error (efrit-sync-tls-open "box" 7865) :type 'efrit-sync-protocol-error)
-        (should deleted)))))
+        (pcase-let ((`(,_p . ,outcome) (test-tls--open "box" 7865 nil)))
+          (should (eq 'fail (car outcome)))
+          (should (eq 'efrit-sync-protocol-error (car (cdr outcome))))
+          (should (eq 'certificate-changed (cadr (cdr outcome))))
+          (should deleted))))))
 
 (provide 'test-sync-tls)
 ;;; test-sync-tls.el ends here

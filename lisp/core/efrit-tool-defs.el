@@ -33,6 +33,7 @@
 (require 'json)
 (require 'efrit-log)
 (require 'efrit-config)
+(require 'efrit-events)         ; efrit-publish, efrit-subscribe
 (require 'efrit-tool-registry)
 (require 'efrit-settings)
 (require 'efrit-sandbox)
@@ -77,8 +78,6 @@ routine worth a tool.")
 (declare-function efrit-tools--increment-rate-limit "efrit-tools" (tool-name))
 (defvar efrit-tools-sexp-evaluation-enabled)
 (declare-function efrit-do--handle-shell-exec "efrit-do-handlers" (input-str))
-(declare-function efrit-publish "efrit-events" (type &optional data))
-(defvar efrit-current-session-id)
 
 ;;;; Files
 
@@ -561,7 +560,25 @@ Counted per project, once per session, in `efrit-tool-defs-history-file'."
   :type 'integer
   :group 'efrit-tool-defs)
 
+(defcustom efrit-tool-defs-history-max-roots 20
+  "Most projects remembered across sessions; the least recently seen go.
+Every project efrit ever ran a tool in gets a table in the history
+file, and the whole file is written at each save."
+  :type 'integer
+  :group 'efrit-tool-defs)
+
+(defcustom efrit-tool-defs-history-idle-seconds 30
+  "Seconds of idle time after which a changed history is written.
+The write normally happens when a turn ends; the idle timer covers a
+turn that never publishes its end (an error inside the loop, a C-g).
+nil leaves only the turn end and the Emacs exit."
+  :type '(choice (const nil) integer)
+  :group 'efrit-tool-defs)
+
 (defconst efrit-tool-defs-history-file-name "tool-patterns.json")
+
+(defconst efrit-tool-defs-history-max-sessions 50
+  "Most session ids one sequence remembers.")
 
 (defun efrit-tool-defs-history-file ()
   "Where the cross-session sequence counts live: in the data directory, by project."
@@ -570,28 +587,150 @@ Counted per project, once per session, in `efrit-tool-defs-history-file'."
 (defvar efrit-tool-defs--history nil
   "The parsed history: ROOT -> (SEQUENCE-KEY -> (:sessions LIST :last TIME :noted BOOL)), or nil until read.")
 
+(defvar efrit-tool-defs--history-dirty nil
+  "Non-nil when the history changed in memory since it was last written.")
+
+(defvar efrit-tool-defs--history-idle-timer nil
+  "The one-shot idle timer that writes a changed history, or nil.")
+
+(defun efrit-tool-defs--history-read ()
+  "The history table in the file, or nil when the file is absent or broken.
+A project or a sequence whose value is not an object is dropped, so
+one odd line in the file does not stop every later save."
+  (let ((file (efrit-tool-defs-history-file)))
+    (and (file-readable-p file)
+         (condition-case err
+             (with-temp-buffer
+               (insert-file-contents file)
+               (let ((obj (json-parse-buffer :object-type 'hash-table :array-type 'list)))
+                 (when (hash-table-p obj)
+                   (maphash (lambda (root per-root)
+                              (if (not (hash-table-p per-root))
+                                  (remhash root obj)
+                                (maphash (lambda (key entry)
+                                           (unless (hash-table-p entry) (remhash key per-root)))
+                                         per-root)))
+                            obj)
+                   obj)))
+           (error (efrit-log 'warn "tool patterns %s: unreadable (%s), starting empty"
+                             file (error-message-string err))
+                  nil)))))
+
 (defun efrit-tool-defs--history ()
   "The history table, read from disk on first use."
   (or efrit-tool-defs--history
       (setq efrit-tool-defs--history
-            (let ((file (efrit-tool-defs-history-file)))
-              (or (and (file-readable-p file)
-                       (condition-case err
-                           (with-temp-buffer
-                             (insert-file-contents file)
-                             (let ((obj (json-parse-buffer :object-type 'hash-table :array-type 'list)))
-                               (and (hash-table-p obj) obj)))
-                         (error (efrit-log 'warn "tool patterns %s: unreadable (%s), starting empty"
-                                           file (error-message-string err))
-                                nil)))
-                  (make-hash-table :test 'equal))))))
+            (or (efrit-tool-defs--history-read) (make-hash-table :test 'equal)))))
 
-(defun efrit-tool-defs--history-save ()
-  "Write the history to disk (mode 0600, through `efrit-settings-write-json')."
-  (when efrit-tool-defs--history
+(defun efrit-tool-defs--history-mark-dirty ()
+  "Note that the history changed; arrange for one write at the turn's end.
+The write also runs when Emacs exits and, as a fallback for a turn
+whose end is never published, after `efrit-tool-defs-history-idle-seconds'
+of idle time.  Recording writes nothing itself: a fresh session's
+first turn adds a new (sequence, session) pair at almost every call,
+and each used to rewrite the whole file from inside tool dispatch."
+  (unless efrit-tool-defs--history-dirty
+    (setq efrit-tool-defs--history-dirty t)
+    (efrit-subscribe 'turn-complete #'efrit-tool-defs--history-on-turn-complete)
+    (add-hook 'kill-emacs-hook #'efrit-tool-defs-history-save)
+    (when (and efrit-tool-defs-history-idle-seconds
+               (not (timerp efrit-tool-defs--history-idle-timer)))
+      (setq efrit-tool-defs--history-idle-timer
+            (run-with-idle-timer efrit-tool-defs-history-idle-seconds nil
+                                 #'efrit-tool-defs--history-on-idle)))))
+
+(defun efrit-tool-defs--history-on-turn-complete (_event)
+  "Write the history at the end of a turn, when it changed."
+  (efrit-tool-defs-history-save))
+
+(defun efrit-tool-defs--history-on-idle ()
+  "The idle timer fired: write the history when it changed."
+  (setq efrit-tool-defs--history-idle-timer nil)
+  (efrit-tool-defs-history-save))
+
+(defun efrit-tool-defs--history-merge-entry (ours theirs)
+  "Fold THEIRS, another writer's entry for the same sequence, into OURS.
+The session lists are joined (ours first), `last' is the later of the
+two, and `noted' holds when either side noted the sequence."
+  (let ((sessions (gethash "sessions" ours))
+        (their-sessions (gethash "sessions" theirs)))
+    (when (listp their-sessions)
+      (dolist (id their-sessions)
+        (unless (member id sessions) (setq sessions (append sessions (list id)))))
+      (puthash "sessions" (seq-take sessions efrit-tool-defs-history-max-sessions) ours)))
+  (let ((theirs-last (efrit-tool-defs--history-entry-last theirs)))
+    (when (string< (efrit-tool-defs--history-entry-last ours) theirs-last)
+      (puthash "last" theirs-last ours)))
+  (when (eq t (gethash "noted" theirs)) (puthash "noted" t ours))
+  ours)
+
+(defun efrit-tool-defs--history-merge (ours theirs)
+  "Fold THEIRS (a history table read from the file) into OURS, in place.
+Two Emacsen sharing the data directory each read the table once and
+each would otherwise write back the whole of its own copy, dropping
+what the other recorded since."
+  (maphash (lambda (root their-per-root)
+             (when (hash-table-p their-per-root)
+               (let ((per-root (or (gethash root ours)
+                                   (puthash root (make-hash-table :test 'equal) ours))))
+                 (maphash (lambda (key their-entry)
+                            (when (hash-table-p their-entry)
+                              (let ((entry (gethash key per-root)))
+                                (if entry
+                                    (efrit-tool-defs--history-merge-entry entry their-entry)
+                                  (puthash key their-entry per-root)))))
+                          their-per-root))))
+           theirs)
+  ours)
+
+(defun efrit-tool-defs--history-entry-last (entry)
+  "ENTRY's `last' time as a string, \"\" when it has none or it is not a string."
+  (let ((last (and (hash-table-p entry) (gethash "last" entry))))
+    (if (stringp last) last "")))
+
+(defun efrit-tool-defs--history-root-last (per-root)
+  "The newest `last' among PER-ROOT's entries, or \"\" when it has none."
+  (let ((newest ""))
+    (maphash (lambda (_key entry)
+               (let ((last (efrit-tool-defs--history-entry-last entry)))
+                 (when (string< newest last) (setq newest last))))
+             per-root)
+    newest))
+
+(defun efrit-tool-defs--history-trim (table)
+  "Drop the least recently seen sequences and projects of TABLE past the caps."
+  (maphash (lambda (_root per-root)
+             (while (> (hash-table-count per-root) efrit-tool-defs-history-max-sequences)
+               (remhash (car (sort (hash-table-keys per-root)
+                                   (lambda (a b) (string< (efrit-tool-defs--history-entry-last (gethash a per-root))
+                                                          (efrit-tool-defs--history-entry-last (gethash b per-root))))))
+                        per-root)))
+           table)
+  (while (> (hash-table-count table) efrit-tool-defs-history-max-roots)
+    (remhash (car (sort (hash-table-keys table)
+                        (lambda (a b) (string< (efrit-tool-defs--history-root-last (gethash a table))
+                                               (efrit-tool-defs--history-root-last (gethash b table))))))
+             table))
+  table)
+
+(defun efrit-tool-defs-history-save ()
+  "Write the history when it changed since the last write.  Never signals.
+The file is read again first and what another Emacs wrote meanwhile
+is merged in (`efrit-tool-defs--history-merge'), then the caps are
+applied and the whole table is written in one rename
+\(`efrit-settings-write-json', mode 0600)."
+  (when (timerp efrit-tool-defs--history-idle-timer)
+    (cancel-timer efrit-tool-defs--history-idle-timer))
+  (setq efrit-tool-defs--history-idle-timer nil)
+  (when (and efrit-tool-defs--history-dirty efrit-tool-defs--history)
     (condition-case err
-        (efrit-settings-write-json (efrit-tool-defs-history-file)
-                                   (efrit-settings--serializable efrit-tool-defs--history))
+        (progn
+          (when-let* ((theirs (efrit-tool-defs--history-read)))
+            (efrit-tool-defs--history-merge efrit-tool-defs--history theirs))
+          (efrit-tool-defs--history-trim efrit-tool-defs--history)
+          (efrit-settings-write-json (efrit-tool-defs-history-file)
+                                     (efrit-settings--serializable efrit-tool-defs--history))
+          (setq efrit-tool-defs--history-dirty nil))
       (error (efrit-log 'warn "tool patterns: not saved: %s" (error-message-string err))))))
 
 (defun efrit-tool-defs--history-root ()
@@ -620,15 +759,10 @@ A session counts once per sequence.  Rotations are one sequence."
                              per-root)))
          (sessions (gethash "sessions" entry)))
     (unless (member session-id sessions)
-      (puthash "sessions" (seq-take (cons session-id sessions) 50) entry)
+      (puthash "sessions" (seq-take (cons session-id sessions) efrit-tool-defs-history-max-sessions) entry)
       (puthash "last" (format-time-string "%FT%TZ" nil t) entry)
-      ;; the least recently seen sequences go when the table is full
-      (when (> (hash-table-count per-root) efrit-tool-defs-history-max-sequences)
-        (let ((oldest (car (sort (hash-table-keys per-root)
-                                 (lambda (a b) (string< (or (gethash "last" (gethash a per-root)) "")
-                                                        (or (gethash "last" (gethash b per-root)) "")))))))
-          (remhash oldest per-root)))
-      (efrit-tool-defs--history-save))
+      (efrit-tool-defs--history-trim table)
+      (efrit-tool-defs--history-mark-dirty))
     entry))
 
 (defun efrit-tool-defs--history-noted-p (entry)
@@ -636,7 +770,7 @@ A session counts once per sequence.  Rotations are one sequence."
 
 (defun efrit-tool-defs--history-mark-noted (entry)
   (puthash "noted" t entry)
-  (efrit-tool-defs--history-save))
+  (efrit-tool-defs--history-mark-dirty))
 
 (defun efrit-tool-defs-history-reset (seq)
   "Forget that SEQ was noted, so a removed tool's routine can be proposed again."
@@ -644,7 +778,7 @@ A session counts once per sequence.  Rotations are one sequence."
     (dolist (r (efrit-tool-defs--rotations seq))
       (when-let* ((entry (gethash (efrit-tool-defs--history-key r) per-root)))
         (puthash "noted" :false entry)))
-    (efrit-tool-defs--history-save)))
+    (efrit-tool-defs--history-mark-dirty)))
 
 (defconst efrit-tool-defs--recent-max 40)
 
@@ -709,8 +843,7 @@ Returns the text for the tool result."
   (let* ((pattern (efrit-tool-defs--history-key seq))
          (text (format "you ran %s %s; define_tool can make that one call the user approves once (list_tools shows what exists)"
                        pattern why)))
-    (when (fboundp 'efrit-publish)
-      (efrit-publish 'note `((:session-id . ,id) (:text . ,(concat "⚙ " text)) (:kind . tool-defs))))
+    (efrit-publish 'note `((:session-id . ,id) (:text . ,(concat "⚙ " text)) (:kind . tool-defs)))
     (efrit-log 'info "tool definitions: repetition noted for %s: %s (%s)" id pattern why)
     (format "\n[note: %s]" text)))
 

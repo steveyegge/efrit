@@ -65,7 +65,7 @@ persists and accumulates conversation context.")
 (eieio-declare-slots command)
 (declare-function transient--emergency-exit "transient")
 (declare-function transient-active-prefix "transient")
-(declare-function efrit-agent--turn-starts "efrit-agent")
+(declare-function efrit-agent-turn-starts "efrit-agent-core" (&optional end))
 (declare-function efrit-repl-loop-resume-after-reconnect-answer "efrit-repl-loop")
 
 (defvar-local efrit-agent--question-menu-timer nil
@@ -1158,8 +1158,8 @@ shown -- the caller decides whether to wait (`efrit-subscribe' to
 
 (defun efrit-agent--timer-chain-of (text)
   "The chain depth the timer behind TEXT carries (0 for a timer the user set)."
-  (or (and (string-match "\\`\\[timer #\\([0-9]+\\)," text)
-           (let ((timer (efrit-timers-get (string-to-number (match-string 1 text)))))
+  (or (and (string-match "\\`\\[timer #\\([^],]+\\)," text)
+           (let ((timer (efrit-timers-get (match-string 1 text))))
              (and timer (plist-get timer :chain))))
       0))
 
@@ -1518,7 +1518,7 @@ of the exchange being replaced and the history mark it was rewound to.")
 
 (defun efrit-agent--last-exchange-bounds ()
   "The (START . END) of the last user line and everything after it, or nil."
-  (let ((starts (efrit-agent--turn-starts)))
+  (let ((starts (efrit-agent-turn-starts)))
     (when starts
       (cons (car (last starts))
             (if (and efrit-agent--conversation-end (marker-position efrit-agent--conversation-end))
@@ -1566,7 +1566,7 @@ turn leaves it in place.  Menu key `g'."
     (efrit-agent--add-user-message text)
     ;; The old exchange ends where the new user line begins; taken
     ;; after the add, since the conversation-end marker moves with it
-    (let ((new-start (car (last (efrit-agent--turn-starts)))))
+    (let ((new-start (car (last (efrit-agent-turn-starts)))))
       (setq efrit-agent--regenerate
             (list (copy-marker (car bounds)) (copy-marker new-start) mark)))
     (unless (efrit-agent--repl-send text)

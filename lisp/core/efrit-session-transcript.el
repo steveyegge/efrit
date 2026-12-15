@@ -52,11 +52,11 @@ Set to nil to disable automatic cleanup."
   :group 'efrit-session)
 
 ;;; Resume Variables
-;; These are set by efrit-resume-session and consumed by efrit-do
+;; These are set by efrit-do-resume-session and consumed by efrit-do
 
 (defvar efrit-do--resume-messages nil
   "Prior messages to inject when resuming a session.
-Set by `efrit-resume-session', consumed by `efrit-do'.")
+Set by `efrit-do-resume-session', consumed by `efrit-do'.")
 
 (defvar efrit-do--resume-continuation nil
   "The continuation prompt for a resumed session.")
@@ -284,10 +284,11 @@ Uses completing-read with annotations showing time ago and message count."
           (view-mode))
         (display-buffer (current-buffer))))))
 
-;;;###autoload
-(defun efrit-resume-session (session-id)
+(defun efrit-do-resume-session (session-id)
   "Resume a previous session by loading its messages into a new efrit-do call.
-SESSION-ID identifies the transcript to resume from."
+SESSION-ID identifies the transcript to resume from.  This is the
+efrit-do transcript browser's command; `efrit-resume-session' in
+efrit-agent.el resumes a saved agent session in a new agent buffer."
   (interactive
    (list (let* ((transcripts (efrit-transcript-list))
                 (candidates

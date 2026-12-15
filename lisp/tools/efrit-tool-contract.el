@@ -430,7 +430,7 @@ ones); or manual + node to read that node from the installed Info."
     (let ((term (alist-get 'term args))
           (kind (let ((k (alist-get 'kind args)))
                   (and (stringp k) (car (rassoc k efrit-emacs-index-kind-names)))))
-          (exact (let ((e (alist-get 'exact args))) (and e (not (eq e :json-false)))))
+          (exact (efrit-json-bool (alist-get 'exact args)))
           (manual (alist-get 'manual args))
           (node (alist-get 'node args)))
       (cond

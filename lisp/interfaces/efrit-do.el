@@ -206,7 +206,7 @@ the traditional progress buffer."
 
 (defun efrit-do--ensure-context-ring ()
   "Ensure the context system is initialized."
-  (efrit-context-init))
+  (efrit-session-ensure))
 
 (defun efrit-do--capture-context (command result)
   "Capture current context after executing COMMAND with RESULT."
@@ -246,16 +246,6 @@ the traditional progress buffer."
   (efrit-todo-clear)
   ;; Reset circuit breaker for new session
   (efrit-do--circuit-breaker-reset))
-
-;;; Context persistence
-
-(defun efrit-do--save-context ()
-  "Save context ring to file."
-  (efrit-context-ring-persist))
-
-(defun efrit-do--load-context ()
-  "Load context ring from file."
-  (efrit-context-ring-restore))
 
 ;;; Helper functions for improved error handling
 ;; Note: efrit-do--validate-elisp moved to efrit-do-handlers.el
@@ -1056,24 +1046,6 @@ This includes: history, context, results buffer, TODOs, and conversations."
      ((eq choice ?t) (efrit-do-clear-todos))
      ((eq choice ?a) (efrit-do-clear-all))
      ((eq choice ?q) (message "Reset cancelled")))))
-
-;;; Initialization
-
-(defun efrit-do--initialize ()
-  "Initialize the efrit-do context system."
-  (efrit-do--load-context)
-  (add-hook 'kill-emacs-hook #'efrit-do--save-context))
-
-(defun efrit-do--uninitialize ()
-  "Uninitialize the efrit-do context system."
-  (efrit-do--save-context)
-  (remove-hook 'kill-emacs-hook #'efrit-do--save-context))
-
-;; efrit-do is loaded lazily, long after init: a hook added then never
-;; runs, and the kill-emacs save was never installed
-(if after-init-time
-    (efrit-do--initialize)
-  (add-hook 'after-init-hook #'efrit-do--initialize))
 
 (provide 'efrit-do)
 

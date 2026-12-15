@@ -34,7 +34,10 @@
 ;;      on a question: keep waiting (probe every
 ;;      `efrit-reconnect-wait-poll-seconds', resume by itself), retry now,
 ;;      or abort.  No timeout answers it; unattended mode answers
-;;      "keep waiting".
+;;      "keep waiting".  While waiting, a request that keeps failing
+;;      with the endpoint answering its probe is given up after
+;;      `efrit-reconnect-waiting-max-failures' tries: the turn ends
+;;      with the error.
 ;;
 ;; Nothing here is streaming-specific: the loop's `api-call-fn' is
 ;; wrapped, and both transports report errors the same way.
@@ -69,6 +72,17 @@ nil: never ask, keep retrying with the last backoff."
 (defcustom efrit-reconnect-wait-poll-seconds 60
   "While the user (or unattended mode) chose to keep waiting: probe this often."
   :type 'number
+  :group 'efrit-reconnect)
+
+(defcustom efrit-reconnect-waiting-max-failures 10
+  "Failures in a row, while waiting with the endpoint up, after which the turn ends.
+The probe only says the host answers.  A request the endpoint rejects
+every time with a transient-looking error (a body it cannot handle, a
+500 on this history) would otherwise be re-sent forever, every
+`efrit-reconnect-wait-poll-seconds', the whole conversation each time;
+unattended mode answers \"keep waiting\" and never sees it.  A probe
+that finds the endpoint down starts the count over.  nil: no cap."
+  :type '(choice (const :tag "No cap" nil) integer)
   :group 'efrit-reconnect)
 
 (defcustom efrit-reconnect-probe-timeout 10
@@ -202,7 +216,9 @@ Tests and the drive replace it.")
 ;;;; Per-session state
 
 (defvar efrit-reconnect--state (make-hash-table :test #'equal)
-  "Session id -> plist (:attempts N :timer TIMER :waiting BOOL :retry THUNK).")
+  "Session id -> plist (:attempts N :timer TIMER :waiting BOOL :retry THUNK :ask THUNK
+:waiting-failures N).  :waiting-failures counts the requests that
+failed in a row while :waiting after a probe said the endpoint is up.")
 
 (defun efrit-reconnect--get (session-id key)
   (plist-get (gethash session-id efrit-reconnect--state) key))
@@ -233,7 +249,9 @@ Tests and the drive replace it.")
 RETRY is a thunk that sends the same request again.  ASK is a thunk
 that pauses the turn with the keep-waiting / retry / abort question.
 Returns non-nil when the failure was taken over (a retry or the
-question is scheduled); nil when the caller should treat it as final."
+question is scheduled); nil when the caller should treat it as final:
+a permanent error, or the `efrit-reconnect-waiting-max-failures' cap
+reached while waiting."
   (when (efrit-reconnect-transient-p error-text)
     (let* ((attempt (1+ (efrit-reconnect-attempts session-id)))
            (waiting (efrit-reconnect--get session-id :waiting)))
@@ -243,10 +261,23 @@ question is scheduled); nil when the caller should treat it as final."
       (efrit-publish 'reconnect-failure `((:session-id . ,session-id) (:attempt . ,attempt)
                                           (:error . ,error-text)))
       (cond
-       ;; the user said keep waiting: probe on the slow clock, never ask again
+       ;; the user said keep waiting: probe on the slow clock, never
+       ;; ask again.  A failure here follows a probe that said up, so
+       ;; it counts against the cap; a request the endpoint fails every
+       ;; time is final, not a wait
        (waiting
-        (efrit-reconnect--schedule-probe session-id efrit-reconnect-wait-poll-seconds t)
-        t)
+        (let ((failures (1+ (or (efrit-reconnect--get session-id :waiting-failures) 0))))
+          (efrit-reconnect--set session-id :waiting-failures failures)
+          (if (and efrit-reconnect-waiting-max-failures
+                   (>= failures efrit-reconnect-waiting-max-failures))
+              (progn
+                (efrit-reconnect--note session-id
+                                       (format "the endpoint answers but this request failed %d times in a row (%s); giving up on it"
+                                               failures (efrit-reconnect--short error-text))
+                                       'error)
+                nil)
+            (efrit-reconnect--schedule-probe session-id efrit-reconnect-wait-poll-seconds t)
+            t)))
        ((and efrit-reconnect-max-retries (> attempt efrit-reconnect-max-retries))
         (efrit-reconnect--note session-id
                                (format "the connection failed %d times (%s); asking what to do"
@@ -287,6 +318,10 @@ and no question is asked."
                                (when-let* ((retry (efrit-reconnect--get session-id :retry)))
                                  (funcall retry)))
                               (slow
+                               ;; the endpoint is down, so the failures
+                               ;; before this were its outage, not this
+                               ;; request's: the cap starts over
+                               (efrit-reconnect--set session-id :waiting-failures 0)
                                (efrit-reconnect--note session-id
                                                       (format "still no answer from the endpoint; checking again in %ss"
                                                               efrit-reconnect-wait-poll-seconds) 'shadow)

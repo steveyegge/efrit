@@ -35,8 +35,11 @@
 ;; Several Emacsen may share one `notes.json' (one data directory over
 ;; a synced home): the file is read again before every write and
 ;; merged per project by id, so one Emacs's note does not drop the
-;; other's.  A file that does not parse is moved aside, never
-;; overwritten with an empty set.
+;; other's.  Ids are strings unique per writer (`efrit-shared-id-new'
+;; in efrit-timers.el, which shares the scheme), so two Emacsen never
+;; mint the same one; ids written as numbers by earlier versions load
+;; as strings of digits.  A file that does not parse is moved aside,
+;; never overwritten with an empty set.
 
 ;;; Code:
 
@@ -48,6 +51,7 @@
 (require 'efrit-events)
 (require 'efrit-settings)   ; efrit-settings-write-json
 (require 'efrit-tool-utils) ; efrit-tool--get-project-root
+(require 'efrit-timers)     ; efrit-shared-id-new and friends
 
 (defgroup efrit-notes nil
   "Conclusions a project keeps across sessions."
@@ -86,8 +90,11 @@ The prompt section would otherwise be one note long."
 (defconst efrit-notes-kinds '("fact" "decision" "rejected"))
 
 (defvar efrit-notes--store nil
-  "Project root -> list of notes (plists, oldest first), as loaded.")
+  "Project root -> list of notes (plists, oldest first), as loaded.
+A note: (:id STRING :kind K :title T :text X :refs (ID ...) :at ISO :by WHO).")
 (defvar efrit-notes--loaded nil)
+(defvar efrit-notes--id-counter 0
+  "The counter of the last note id this Emacs minted (see `efrit-shared-id-new').")
 (defvar efrit-notes--file-mtime nil "The file's modification time at the last read or write.")
 (defvar efrit-notes--removed nil
   "Alist ROOT -> ids this Emacs forgot since the last save; a merge must not bring them back.")
@@ -115,10 +122,17 @@ Emacs's notes.")
     (expand-file-name (or root (ignore-errors (efrit-tool--get-project-root)) default-directory)))))
 
 (defun efrit-notes--from-json (obj)
-  "A note plist from the hash table OBJ (arrays were parsed as lists)."
+  "A note plist from the hash table OBJ (arrays were parsed as lists).
+An id, or a ref, written as a number by an earlier version becomes
+its digits as a string: ids are strings, compared with `equal'."
   (let (out)
     (maphash (lambda (k v)
-               (setq out (plist-put out (intern (concat ":" k)) (if (eq v :null) nil v))))
+               (setq out (plist-put out (intern (concat ":" k))
+                                    (cond ((eq v :null) nil)
+                                          ((equal k "id") (efrit-shared-id-normalize v))
+                                          ((and (equal k "refs") (listp v))
+                                           (delq nil (mapcar #'efrit-shared-id-normalize v)))
+                                          (t v)))))
              obj)
     out))
 
@@ -187,7 +201,7 @@ as changed until it parses again, is written here, or is gone."
 A note in both is one note; one only in THEIRS (another Emacs wrote
 it) is kept unless REMOVED (ROOT -> ids) says this Emacs forgot it;
 one only in OURS is kept (it is new here).  Notes come out oldest
-first by id."
+first by their `:at' time, ours before theirs when equal."
   (let ((roots (delete-dups (append (mapcar #'car ours) (mapcar #'car theirs))))
         (out nil))
     (dolist (root roots)
@@ -196,11 +210,11 @@ first by id."
              (notes (copy-sequence mine)))
         (dolist (tm (cdr (assoc root theirs)))
           (let ((id (plist-get tm :id)))
-            (unless (or (memql id gone)
-                        (cl-find id notes :key (lambda (n) (plist-get n :id))))
-              (push tm notes))))
+            (unless (or (member id gone)
+                        (cl-find id notes :key (lambda (n) (plist-get n :id)) :test #'equal))
+              (setq notes (append notes (list tm))))))
         (when notes
-          (push (cons root (sort notes (lambda (a b) (< (or (plist-get a :id) 0) (or (plist-get b :id) 0)))))
+          (push (cons root (sort notes (lambda (a b) (string< (or (plist-get a :at) "") (or (plist-get b :at) "")))))
                 out))))
     (nreverse out)))
 
@@ -273,13 +287,23 @@ when the file parses again or has been moved aside."
 (defun efrit-notes-live (&optional root)
   "The notes of ROOT's project no later note replaces, oldest first."
   (let ((replaced (efrit-notes-replaced-ids root)))
-    (cl-remove-if (lambda (n) (memql (plist-get n :id) replaced)) (efrit-notes-all root))))
+    (cl-remove-if (lambda (n) (member (plist-get n :id) replaced)) (efrit-notes-all root))))
 
 (defun efrit-notes-get (id &optional root)
-  (cl-find id (efrit-notes-all root) :key (lambda (n) (plist-get n :id))))
+  "The note of ROOT's project whose id is ID (a string, or a number for an old plain id), or nil."
+  (let ((id (efrit-shared-id-normalize id)))
+    (and id (cl-find id (efrit-notes-all root) :key (lambda (n) (plist-get n :id)) :test #'equal))))
 
-(defun efrit-notes--next-id (root)
-  (1+ (apply #'max 0 (mapcar (lambda (n) (or (plist-get n :id) 0)) (efrit-notes-all root)))))
+(defun efrit-notes--next-id ()
+  "A fresh note id: this writer's prefix and a counter no note here carries.
+One counter for every project in the file: the prefix is what keeps
+two Emacsen apart, the counter only this Emacs's own notes."
+  (setq efrit-notes--id-counter
+        (1+ (max efrit-notes--id-counter
+                 (efrit-shared-id-floor
+                  (mapcan (lambda (cell) (mapcar (lambda (n) (plist-get n :id)) (cdr cell)))
+                          efrit-notes--store)))))
+  (efrit-shared-id-new efrit-notes--id-counter))
 
 ;;;; Writing
 
@@ -304,13 +328,13 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
     (when (> (length text) efrit-notes-max-chars)
       (error "A note's text is at most %d characters (this one has %d); keep the conclusion, not the transcript"
              efrit-notes-max-chars (length text)))
-    (setq refs (delete-dups (copy-sequence refs)))
+    (setq refs (delete-dups (delq nil (mapcar #'efrit-shared-id-normalize refs))))
     (when (> (length refs) efrit-notes-max-refs)
       (error "A note may replace at most %d earlier notes" efrit-notes-max-refs))
     (dolist (r refs)
       (unless (efrit-notes-get r root)
         (error "No note #%s to cite" r)))
-    (let ((note (list :id (efrit-notes--next-id root) :kind kind
+    (let ((note (list :id (efrit-notes--next-id) :kind kind
                       :title (string-trim title) :text (string-trim text)
                       :refs refs
                       :at (format-time-string "%Y-%m-%dT%H:%M:%S%z") :by by)))
@@ -319,50 +343,51 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
             (setcdr cell (append (cdr cell) (list note)))
           (push (cons root (list note)) efrit-notes--store)))
       (efrit-notes-save)
-      (efrit-log 'info "notes: #%d (%s) added for %s%s" (plist-get note :id) kind root
-                 (if refs (format ", replacing %s" (mapconcat #'number-to-string refs ", ")) ""))
+      (efrit-log 'info "notes: #%s (%s) added for %s%s" (plist-get note :id) kind root
+                 (if refs (format ", replacing %s" (mapconcat #'identity refs ", ")) ""))
       (efrit-publish 'note-added `((:id . ,(plist-get note :id)) (:kind . ,kind)
                                    (:title . ,(plist-get note :title)) (:refs . ,refs)))
       (efrit-publish 'note `((:kind . notes) (:face . shadow)
-                             (:text . ,(format "✎ note #%d (%s): %s%s" (plist-get note :id) kind (plist-get note :title)
-                                               (if refs (format " — replaces #%s" (mapconcat #'number-to-string refs ", #")) "")))))
+                             (:text . ,(format "✎ note #%s (%s): %s%s" (plist-get note :id) kind (plist-get note :title)
+                                               (if refs (format " — replaces #%s" (mapconcat #'identity refs ", #")) "")))))
       (when (called-interactively-p 'any)
-        (message "efrit: note #%d kept" (plist-get note :id)))
+        (message "efrit: note #%s kept" (plist-get note :id)))
       note)))
 
 (defun efrit-notes-forget (id &optional root)
   "Remove note ID from ROOT's project for good.  The user's command; the model cannot."
   (interactive
    (list (let* ((notes (efrit-notes-all))
-                (choices (mapcar (lambda (n) (cons (format "#%d %s" (plist-get n :id) (plist-get n :title)) (plist-get n :id)))
+                (choices (mapcar (lambda (n) (cons (format "#%s %s" (plist-get n :id) (plist-get n :title)) (plist-get n :id)))
                                  notes)))
            (unless choices (user-error "No notes for this project"))
            (cdr (assoc (completing-read "Forget note: " choices nil t) choices)))))
   (efrit-notes-load)
   (let* ((root (efrit-notes-root root))
+         (id (efrit-shared-id-normalize id))
          (cell (assoc root efrit-notes--store)))
-    (unless (and cell (efrit-notes-get id root))
+    (unless (and id cell (efrit-notes-get id root))
       (user-error "No note #%s in %s" id root))
     ;; the note goes, and so does every citation of it: a later note
     ;; that only merged it with others still replaces the others
     (setcdr cell (mapcar (lambda (n)
-                           (if (memql id (plist-get n :refs))
+                           (if (member id (plist-get n :refs))
                                (plist-put (copy-sequence n) :refs (remove id (plist-get n :refs)))
                              n))
-                         (cl-remove id (cdr cell) :key (lambda (n) (plist-get n :id)))))
+                         (cl-remove id (cdr cell) :key (lambda (n) (plist-get n :id)) :test #'equal)))
     (push id (alist-get root efrit-notes--removed nil nil #'equal))
     (efrit-notes-save)
-    (message "efrit: note #%d forgotten" id)))
+    (message "efrit: note #%s forgotten" id)))
 
 ;;;; Rendering
 
 (defun efrit-notes-format (note &optional long)
   "NOTE as a line (or a paragraph with LONG)."
-  (let ((head (format "#%d [%s] %s" (plist-get note :id) (plist-get note :kind) (plist-get note :title))))
+  (let ((head (format "#%s [%s] %s" (plist-get note :id) (plist-get note :kind) (plist-get note :title))))
     (if long
         (concat head
                 (if (plist-get note :refs)
-                    (format " (replaces #%s)" (mapconcat #'number-to-string (plist-get note :refs) ", #"))
+                    (format " (replaces #%s)" (mapconcat #'identity (plist-get note :refs) ", #"))
                   "")
                 "\n  " (replace-regexp-in-string "\n" "\n  " (plist-get note :text)))
       (concat head ": " (truncate-string-to-width
@@ -395,12 +420,12 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
 ;;;; The tools
 
 (defun efrit-notes--ids (value)
-  "VALUE (a vector, list, number or comma string of ids) as a list of integers."
+  "VALUE (a vector, list, number or comma string of ids) as a list of id strings."
   (cond ((null value) nil)
-        ((numberp value) (list (truncate value)))
-        ((stringp value) (mapcar #'string-to-number (split-string value "[#, \t]+" t)))
+        ((numberp value) (list (efrit-shared-id-normalize value)))
+        ((stringp value) (delq nil (mapcar #'efrit-shared-id-normalize (split-string value "[#, \t]+" t))))
         ((vectorp value) (efrit-notes--ids (append value nil)))
-        ((listp value) (mapcar (lambda (v) (if (numberp v) (truncate v) (string-to-number (format "%s" v)))) value))))
+        ((listp value) (delq nil (mapcar #'efrit-shared-id-normalize value)))))
 
 (defun efrit-notes-handle-note (input)
   "The note tool: title, text, kind, replaces."
@@ -408,7 +433,7 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
                                (or (cdr (assoc "kind" input)) "fact")
                                (efrit-notes--ids (cdr (assoc "replaces" input)))
                                "model")))
-    (format "Note #%d kept (%s). It is in the system prompt from the next request on." (plist-get note :id) (plist-get note :kind))))
+    (format "Note #%s kept (%s). It is in the system prompt from the next request on." (plist-get note :id) (plist-get note :kind))))
 
 (defun efrit-notes-handle-notes (input)
   "The notes tool: all (also replaced ones), kind, query."
@@ -427,7 +452,7 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
     (if (null notes) "No notes match."
       (mapconcat (lambda (n)
                    (concat (efrit-notes-format n t)
-                           (if (and all (memql (plist-get n :id) replaced)) "\n  (replaced by a later note)" "")))
+                           (if (and all (member (plist-get n :id) replaced)) "\n  (replaced by a later note)" "")))
                  (reverse notes) "\n\n"))))
 
 (declare-function efrit-register-tool "efrit-tool-registry")
@@ -445,7 +470,7 @@ for the user).  Returns the note.  Signals on an unknown kind or ref."
                                          ("properties" . (("title" . (("type" . "string") ("description" . "Short title")))
                                                           ("text" . (("type" . "string") ("description" . "The conclusion, with the reason")))
                                                           ("kind" . (("type" . "string") ("enum" . ["fact" "decision" "rejected"]) ("description" . "Default fact")))
-                                                          ("replaces" . (("type" . "array") ("items" . (("type" . "integer"))) ("description" . "Ids of notes this one corrects or merges")))))
+                                                          ("replaces" . (("type" . "array") ("items" . (("type" . "string"))) ("description" . "Ids of notes this one corrects or merges, as the notes show them (\"k3x9a-7\" for #k3x9a-7)")))))
                                          ("required" . ["title" "text"]))
                          :function #'efrit-notes-handle-note :class 'write :package 'efrit-notes)
     (efrit-register-tool "notes"
@@ -499,8 +524,9 @@ on failure and the message)."
                (condition-case e
                    (let* ((refs (efrit-notes--ids (alist-get 'replaces item)))
                           ;; each note replaced once, each existing and live
-                          (refs (cl-remove-if (lambda (r) (or (memql r used)
-                                                              (not (cl-find r live :key (lambda (n) (plist-get n :id))))))
+                          (refs (cl-remove-if (lambda (r) (or (member r used)
+                                                              (not (cl-find r live :key (lambda (n) (plist-get n :id))
+                                                                            :test #'equal))))
                                               refs))
                           (kinds (delete-dups (mapcar (lambda (r) (plist-get (efrit-notes-get r root) :kind)) refs)))
                           (kind (or (alist-get 'kind item) (car kinds))))
@@ -573,7 +599,7 @@ after changing the option."
                           (if all (format ", %d in all" (length (efrit-notes-all))) "")))
           (dolist (n (reverse notes))
             (insert (efrit-notes-format n t))
-            (when (memql (plist-get n :id) replaced) (insert "\n  (replaced by a later note)"))
+            (when (member (plist-get n :id) replaced) (insert "\n  (replaced by a later note)"))
             (insert (format "\n  %s by %s\n\n" (plist-get n :at) (or (plist-get n :by) "you"))))
           (insert "M-x efrit-notes-add, efrit-notes-forget, efrit-notes-consolidate.")
           (goto-char (point-min))

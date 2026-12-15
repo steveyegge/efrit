@@ -22,6 +22,7 @@
 
 (require 'efrit-tool-utils)
 (require 'efrit-common)
+(require 'efrit-tool-introspect)   ; the model-regexp guards of buffer_scan
 (require 'project)
 (require 'cl-lib)
 (require 'json)
@@ -216,14 +217,18 @@ Runs synchronously on the UI thread, so it is bounded (ef-b10b):
 VCS/build/dependency dirs are pruned, at most
 `efrit-tool-search-max-files' files are scanned, and the whole scan
 stops after `efrit-tool-search-max-seconds'.  Partial results carry
-a :warnings list telling Claude to narrow the scope."
+a :warnings list telling Claude to narrow the scope.  A regexp that
+nests a quantifier is refused, and the pattern is matched one line at
+a time unless it can match a newline (`efrit-tool-introspect-re-search'),
+so the time budget also ends a slow pattern between the lines of one
+file."
   (let* ((matches '())
          (files-searched 0)
          (match-count 0)
          (warnings '())
-         (start-time (current-time))
+         (deadline (+ (float-time) efrit-tool-search-max-seconds))
          (regex (if is-regex
-                    pattern
+                    (efrit-tool-introspect-check-regexp pattern)
                   (regexp-quote pattern)))
          (case-fold-search (not case-sensitive))
          ;; Get file list.  The git test must be about PATH, not the
@@ -260,14 +265,6 @@ a :warnings list telling Claude to narrow the scope."
     ;; Search each file
     (catch 'done
       (dolist (file files)
-        ;; Wall-clock budget: stop with partial results rather than
-        ;; freezing the UI
-        (when (> (float-time (time-since start-time))
-                 efrit-tool-search-max-seconds)
-          (push (format "Search stopped after %ds time budget (%d files scanned) - narrow the search with path or file_pattern, or install ripgrep"
-                        efrit-tool-search-max-seconds files-searched)
-                warnings)
-          (throw 'done nil))
         (when (and (file-regular-p file)
                    ;; a symlink to a file outside the search root is
                    ;; outside the grant the root's check gave (ripgrep
@@ -279,27 +276,40 @@ a :warnings list telling Claude to narrow the scope."
           (with-temp-buffer
             (insert-file-contents file)
             (goto-char (point-min))
-            (while (and (< match-count max-results)
-                        (re-search-forward regex nil t))
-              (let* ((line-num (line-number-at-pos (match-beginning 0)))
-                     (col (- (match-beginning 0) (line-beginning-position)))
-                     (line-content (buffer-substring-no-properties
-                                    (line-beginning-position)
-                                    (line-end-position)))
-                     (context-before (efrit-tool-search--get-context-lines
-                                      (- line-num context-lines) (1- line-num))))
-                (push `((file . ,file)
-                        (file_relative . ,(file-relative-name file path))
-                        (line . ,line-num)
-                        (column . ,(1+ col))
-                        (content . ,(efrit-tool-search--truncate-line
-                                     line-content
-                                     efrit-tool-search-max-line-length))
-                        (context_before . ,(vconcat context-before)))
-                      matches)
-                (setq match-count (1+ match-count))
-                (when (>= match-count max-results)
-                  (throw 'done nil))))))))
+            (let ((more t))
+              (while (and more (< match-count max-results)
+                          (efrit-tool-introspect-re-search regex nil deadline))
+                (let* ((line-num (line-number-at-pos (match-beginning 0)))
+                       (col (- (match-beginning 0) (line-beginning-position)))
+                       (line-content (buffer-substring-no-properties
+                                      (line-beginning-position)
+                                      (line-end-position)))
+                       (context-before (efrit-tool-search--get-context-lines
+                                        (- line-num context-lines) (1- line-num))))
+                  (push `((file . ,file)
+                          (file_relative . ,(file-relative-name file path))
+                          (line . ,line-num)
+                          (column . ,(1+ col))
+                          (content . ,(efrit-tool-search--truncate-line
+                                       line-content
+                                       efrit-tool-search-max-line-length))
+                          (context_before . ,(vconcat context-before)))
+                        matches)
+                  (setq match-count (1+ match-count))
+                  (when (>= match-count max-results)
+                    (throw 'done nil)))
+                ;; an empty match must still advance, or the same spot
+                ;; is reported until max-results is reached
+                (when (= (match-beginning 0) (match-end 0))
+                  (if (eobp) (setq more nil) (forward-char 1)))))))
+        ;; Wall-clock budget: stop with partial results rather than
+        ;; freezing the UI.  Inside a file the search helper gives up
+        ;; between lines at the same deadline.
+        (when (> (float-time) deadline)
+          (push (format "Search stopped after %ds time budget (%d files scanned) - narrow the search with path or file_pattern, or install ripgrep"
+                        efrit-tool-search-max-seconds files-searched)
+                warnings)
+          (throw 'done nil))))
     (list :matches (vconcat (nreverse matches))
           :files-searched files-searched
           :total-matches match-count

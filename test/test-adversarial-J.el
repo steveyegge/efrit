@@ -22,7 +22,6 @@
 (require 'efrit-commands)
 (require 'efrit-magit)
 (require 'efrit-transcript)
-(require 'efrit-session-history)
 (require 'efrit-rewrite)
 (require 'efrit-commit)
 (require 'efrit-candidates)
@@ -141,16 +140,13 @@ question mark off in the three senders."
 
 (ert-deftest test-adversarial-J-transcript-and-history-commands-are-renamed ()
   "The Dired command is `efrit-transcript-dired'; `efrit-transcript-list'
-belongs to efrit-session-transcript; the on-disk deleter is
-`efrit-session-history-clear' and `efrit-do-clear-history' is efrit-do's."
+belongs to efrit-session-transcript.  (The on-disk session deleter,
+`efrit-session-history-clear', is parked under attic/ with its file.)"
   (should (commandp 'efrit-transcript-dired))
   (should (featurep 'efrit-session-transcript))
   (should (custom-variable-p 'efrit-transcript-directory))
   (should (string-match-p "efrit-session-transcript"
                           (or (symbol-file 'efrit-transcript-list 'defun) "")))
-  (should (commandp 'efrit-session-history-clear))
-  (should (string-match-p "efrit-session-history"
-                          (or (symbol-file 'efrit-session-history-clear 'defun) "")))
   (should-not (string-match-p "efrit-session-history"
                               (or (symbol-file 'efrit-do-clear-history 'defun) ""))))
 

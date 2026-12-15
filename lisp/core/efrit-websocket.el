@@ -48,9 +48,18 @@
   :group 'efrit-websocket)
 
 (defcustom efrit-websocket-connect-timeout 20
-  "Seconds to wait for the server's handshake reply before giving up."
+  "Seconds from `efrit-websocket-open' to the server's handshake reply before giving up.
+One clock for the TCP connect, the TLS handshake and the HTTP upgrade:
+an unreachable host fails on it instead of freezing Emacs for the
+kernel's connect timeout."
   :type 'number
   :group 'efrit-websocket)
+
+(defconst efrit-websocket--poll-seconds 0.25
+  "How often the connect clock looks at a connecting socket.
+A lookup or a route failure leaves the process `failed' without a
+sentinel event (process.c sets the status and not the tick); the
+clock is what notices it.")
 
 (defconst efrit-websocket--guid "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
   "The constant RFC 6455 appends to the client key.")
@@ -70,8 +79,11 @@
   ;; length so far, PARTS newest first
   fragment
   close-code close-reason
-  ;; the handshake deadline timer
-  timer)
+  ;; the connect clock
+  timer
+  ;; the HTTP upgrade request until the socket is open and it went out
+  ;; (last, so a connection from before the slot keeps its layout on reload)
+  request)
 
 (defun efrit-websocket-open-p (ws)
   "Non-nil while WS can send."
@@ -112,11 +124,17 @@ multibyte text for text frames, unibyte for binary) and the kind
 \(`text' or `binary').  ON-CLOSE is called with the connection, the
 close code (an integer, or nil when the socket just went away) and
 the reason string; once.  ON-ERROR is called with the connection and
-an error message when the handshake fails or the server breaks the
-protocol; ON-CLOSE follows.  HEADERS is an alist of extra request
-headers (an authorization header, say); PROTOCOLS a list of
-subprotocol names to offer.  wss:// goes through GnuTLS and the
-Network Security Manager as `open-network-stream' arranges."
+an error message when the connection or the handshake fails or the
+server breaks the protocol; ON-CLOSE follows.  HEADERS is an alist of
+extra request headers (an authorization header, say); PROTOCOLS a
+list of subprotocol names to offer.  wss:// goes through GnuTLS and
+the Network Security Manager as `open-network-stream' arranges.
+
+The connection is opened with `:nowait t': this returns at once with
+the connection `connecting', the upgrade request goes out from the
+sentinel once the socket (and for wss://, the TLS handshake) is up,
+and every outcome, a refused host included, arrives through the
+callbacks after this returned."
   (let* ((parsed (url-generic-parse-url url))
          (scheme (url-type parsed))
          (tls (equal scheme "wss"))
@@ -131,36 +149,72 @@ Network Security Manager as `open-network-stream' arranges."
     (unless (member scheme '("ws" "wss"))
       (signal 'efrit-websocket-error (list (format "not a WebSocket URL: %s" url))))
     (with-current-buffer (efrit-websocket-inbox ws) (set-buffer-multibyte nil))
-    (let ((proc (open-network-stream (format "efrit-websocket %s" host) nil host port
-                                     :type (if tls 'tls 'plain) :coding 'binary :nowait nil)))
-      (setf (efrit-websocket-process ws) proc)
-      (set-process-query-on-exit-flag proc nil)
-      (set-process-filter proc (lambda (_p bytes) (efrit-websocket--filter ws bytes)))
-      (set-process-sentinel proc (lambda (_p event) (efrit-websocket--sentinel ws event)))
-      (process-send-string
-       proc
-       (concat (format "GET %s HTTP/1.1\r\n" path)
-               (format "Host: %s\r\n" (if (= port (if tls 443 80)) host (format "%s:%d" host port)))
-               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-               (format "Sec-WebSocket-Key: %s\r\n" key)
-               "Sec-WebSocket-Version: 13\r\n"
-               (if protocols (format "Sec-WebSocket-Protocol: %s\r\n" (string-join protocols ", ")) "")
-               (mapconcat (lambda (h) (format "%s: %s\r\n" (car h) (cdr h))) headers "")
-               "\r\n"))
+    (setf (efrit-websocket-request ws)
+          (concat (format "GET %s HTTP/1.1\r\n" path)
+                  (format "Host: %s\r\n" (if (= port (if tls 443 80)) host (format "%s:%d" host port)))
+                  "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                  (format "Sec-WebSocket-Key: %s\r\n" key)
+                  "Sec-WebSocket-Version: 13\r\n"
+                  (if protocols (format "Sec-WebSocket-Protocol: %s\r\n" (string-join protocols ", ")) "")
+                  (mapconcat (lambda (h) (format "%s: %s\r\n" (car h) (cdr h))) headers "")
+                  "\r\n"))
+    (let ((deadline (time-add (current-time) efrit-websocket-connect-timeout)))
       (setf (efrit-websocket-timer ws)
-            (run-with-timer efrit-websocket-connect-timeout nil
-                            (lambda ()
-                              (when (eq (efrit-websocket-state ws) 'connecting)
-                                (efrit-websocket--fail ws "handshake timed out"))))))
+            (run-with-timer efrit-websocket--poll-seconds efrit-websocket--poll-seconds
+                            #'efrit-websocket--tick ws deadline)))
+    (let ((proc (condition-case err
+                    (open-network-stream (format "efrit-websocket %s" host) nil host port
+                                         :type (if tls 'tls 'plain) :coding 'binary :nowait t)
+                  (error (run-with-timer 0 nil #'efrit-websocket--fail ws
+                                         (format "connection: %s" (error-message-string err)))
+                         nil))))
+      (when proc
+        (setf (efrit-websocket-process ws) proc)
+        (set-process-query-on-exit-flag proc nil)
+        (set-process-filter proc (lambda (_p bytes) (efrit-websocket--filter ws bytes)))
+        (set-process-sentinel proc (lambda (_p event) (efrit-websocket--sentinel ws event)))))
     ws))
 
+(defun efrit-websocket--tick (ws deadline)
+  "The connect clock of WS: a process Emacs failed without a sentinel
+event fails the open now; a handshake still pending past DEADLINE
+times out.  Nothing to do once the handshake is over."
+  (let ((proc (efrit-websocket-process ws)))
+    (cond
+     ((not (eq (efrit-websocket-state ws) 'connecting))
+      (when (timerp (efrit-websocket-timer ws)) (cancel-timer (efrit-websocket-timer ws))))
+     ((and proc (eq (process-status proc) 'failed))
+      (efrit-websocket--fail ws (format "connection failed: %s" (efrit-websocket--failed-process-text proc))))
+     ((time-less-p deadline (current-time))
+      (efrit-websocket--fail ws "handshake timed out")))))
+
+(defun efrit-websocket--failed-process-text (process)
+  "What Emacs recorded about PROCESS's failure, for a message.
+The record is a string (a name lookup), an errno, or an error's data
+\(ERROR-SYMBOL STRING... . CONTACT): the strings are the message; the
+contact plist is not printed, its sentinel closes over the URL and
+the ticket in it.  Call it only when the status is `failed': on a
+process still connecting `process-exit-status' reads past the end of
+the status list."
+  (let ((data (process-exit-status process)))
+    (cond ((stringp data) data)
+          ((consp data)
+           (let ((parts (if (symbolp (car data)) (cdr data) data)))
+             (if (stringp (car parts))
+                 (string-join (seq-take-while #'stringp parts) ": ")
+               (format "%s" (car data)))))
+          (t (format "%s" data)))))
+
 (defun efrit-websocket--fail (ws why)
-  "Report WHY through ON-ERROR and close WS without a close frame."
-  (efrit-log 'warn "websocket %s: %s" (efrit-websocket--display-url ws) why)
-  (when-let* ((fn (efrit-websocket-on-error ws)))
-    (condition-case err (funcall fn ws why)
-      (error (efrit-log 'warn "websocket on-error failed: %s" (error-message-string err)))))
-  (efrit-websocket--finish ws nil why))
+  "Report WHY through ON-ERROR and close WS without a close frame.
+Once WS is closed a later failure (the deadline after a refusal, say)
+reports nothing more."
+  (unless (eq (efrit-websocket-state ws) 'closed)
+    (efrit-log 'warn "websocket %s: %s" (efrit-websocket--display-url ws) why)
+    (when-let* ((fn (efrit-websocket-on-error ws)))
+      (condition-case err (funcall fn ws why)
+        (error (efrit-log 'warn "websocket on-error failed: %s" (error-message-string err)))))
+    (efrit-websocket--finish ws nil why)))
 
 (defun efrit-websocket--finish (ws code reason)
   "WS is over: drop the process, run ON-CLOSE once with CODE and REASON."
@@ -169,8 +223,10 @@ Network Security Manager as `open-network-stream' arranges."
           (efrit-websocket-close-code ws) (or (efrit-websocket-close-code ws) code)
           (efrit-websocket-close-reason ws) (or (efrit-websocket-close-reason ws) reason))
     (when (timerp (efrit-websocket-timer ws)) (cancel-timer (efrit-websocket-timer ws)))
+    ;; deleted even when already dead: a `failed' process stays in
+    ;; `process-list' until something deletes it
     (let ((proc (efrit-websocket-process ws)))
-      (when (process-live-p proc)
+      (when (processp proc)
         (set-process-sentinel proc nil)
         (set-process-filter proc nil)
         (delete-process proc)))
@@ -180,10 +236,20 @@ Network Security Manager as `open-network-stream' arranges."
         (error (efrit-log 'warn "websocket on-close failed: %s" (error-message-string err)))))))
 
 (defun efrit-websocket--sentinel (ws event)
-  (unless (string-match-p "open" event)
-    (if (eq (efrit-websocket-state ws) 'connecting)
-        (efrit-websocket--fail ws (format "connection %s" (string-trim event)))
-      (efrit-websocket--finish ws nil (string-trim event)))))
+  "`open' (the socket, and for wss:// the TLS handshake, is up) sends the upgrade request.
+Anything else while connecting (`failed with code N' for a refused or
+unreachable host) fails the open; after it, the connection is over."
+  (cond
+   ((string-prefix-p "open" event)
+    ;; the request goes once and is then dropped: its URL carries the ticket
+    (when-let* ((request (and (eq (efrit-websocket-state ws) 'connecting) (efrit-websocket-request ws))))
+      (setf (efrit-websocket-request ws) nil)
+      (condition-case err
+          (process-send-string (efrit-websocket-process ws) request)
+        (error (efrit-websocket--fail ws (format "request: %s" (error-message-string err)))))))
+   ((eq (efrit-websocket-state ws) 'connecting)
+    (efrit-websocket--fail ws (format "connection %s" (string-trim event))))
+   (t (efrit-websocket--finish ws nil (string-trim event)))))
 
 ;;;; Reading
 

@@ -352,9 +352,19 @@ Nil for an empty line."
         (unless (member name out) (push name out))))
     (nreverse out)))
 
+(defvar efrit-sandbox-shell-ask-every-time-lines nil
+  "Shell lines a caller binds here so this check asks about them whatever the grants.
+A caller that knows a line must reach the user every time (the eval
+guard, for an external Emacs the reviewer vouched for) binds the list
+around its `efrit-sandbox-check'; the lines then count as always-ask
+lines: no standing grant covers them, the prompt offers once only.
+Not a user option: `efrit-sandbox-shell-always-ask' is the user's list.")
+
 (defun efrit-sandbox-shell-always-ask-match (line)
-  "The first regexp in `efrit-sandbox-shell-always-ask' that matches LINE, or nil."
-  (cl-some (lambda (re) (and (string-match-p re line) re)) efrit-sandbox-shell-always-ask))
+  "The first regexp in `efrit-sandbox-shell-always-ask' that matches LINE, or nil.
+LINE itself when a caller named it in `efrit-sandbox-shell-ask-every-time-lines'."
+  (or (car (member line efrit-sandbox-shell-ask-every-time-lines))
+      (cl-some (lambda (re) (and (string-match-p re line) re)) efrit-sandbox-shell-always-ask)))
 
 (defun efrit-sandbox-shell-target-p (target)
   "Non-nil if TARGET is a command-list shell target (shell NAME...)."
@@ -459,7 +469,11 @@ came from an external agent.")
   deferred
   ;; the external caller, from `efrit-sandbox-request-origin' at
   ;; creation; nil when the model asked
-  (origin efrit-sandbox-request-origin))
+  (origin efrit-sandbox-request-origin)
+  ;; the whole input the detail was cut from (the full form of an
+  ;; eval, the full command line), for the prompt's edit and details
+  ;; views; nil when the detail is the whole input
+  input)
 
 ;;; Per-turn state, per session
 ;;
@@ -1675,17 +1689,18 @@ recommendation, and the model should have to justify it\")."
        (cl-some (lambda (name) (string-match-p "\\`\\(?:.*/\\)?emacs\\(?:-[0-9.]+\\)?\\'" name))
                 (efrit-sandbox-shell-commands line))))
 
-(defun efrit-sandbox--defer (cap ctarget root tool detail why)
+(defun efrit-sandbox--defer (cap ctarget root tool detail why &optional input)
   "Keep TOOL's request for CAP on CTARGET (DETAIL) for the user; signal the deferred denial.
 WHY is `away' or `prompt-busy' (`efrit-deferred-note').  The request
 carries the target a prompt would have offered for ROOT, so the
-one-time grant on the user's allow covers what they are shown.  The
+one-time grant on the user's allow covers what they are shown, and
+INPUT, the whole input DETAIL was cut from, when there is one.  The
 call fails now with a result that says it waits; the loop pauses the
 turn on it and runs the batch again when the user answers
 \(efrit-deferred)."
   (let ((req (efrit-sandbox-request-create
               :cap cap :target (efrit-sandbox--suggest-target cap ctarget root)
-              :tool tool :detail detail :deferred why)))
+              :tool tool :detail detail :deferred why :input input)))
     (efrit-log 'info "sandbox: %s %s not covered and %s; deferred (%s)" cap
                (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget)
                (if (eq why 'prompt-busy) "another session's prompt is open" "nobody is here")
@@ -1696,242 +1711,462 @@ turn on it and runs the batch again when the user answers
       (efrit-publish 'sandbox-deferred `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool) (:why . ,why))))
     (signal 'efrit-sandbox-denied (list req))))
 
-(defun efrit-sandbox-check (cap target &optional tool detail)
-  "Ensure CAP on TARGET is allowed, asking to widen the scope if not.
-TOOL and DETAIL describe the caller for the prompt.  Returns t when
-allowed.  Signals `efrit-sandbox-denied' with the request when the
-user declines or no prompt function is installed; the data is the
-`efrit-sandbox-request' struct.
+;;; The rules of the check
+;;
+;; `efrit-sandbox-check' examines an access (`efrit-sandbox-access':
+;; the capability, the target as the caller named it and in canonical
+;; form, the project root, the tool and its detail) by walking
+;; `efrit-sandbox-check-rules' in order.  Each rule is a function of
+;; the access that returns an `efrit-sandbox-verdict' or nil.  nil
+;; means the rule has nothing to say and the next one is consulted.
+;; `efrit-sandbox--act-on-verdict' carries out the first verdict:
+;;
+;;   allow   the request passes, after the grant an expected request
+;;           or a reviewer's vouch earns
+;;   deny    `efrit-sandbox--deny' logs, publishes and signals
+;;   defer   `efrit-sandbox--defer' keeps the question for the user
+;;   ask     `efrit-sandbox--ask-user' opens the prompt
+;;
+;; The order of the list is the policy.  An earlier rule decides
+;; before a later one can: a question turn refuses a write the grants
+;; would allow; the always-deny list is read before the grants and is
+;; skipped for `shell' (a command line is not a path); an expected
+;; request is noted before the reviewer's vouch is consumed; the
+;; vouch beats the user's no from earlier in the turn; that no beats
+;; both deferrals; the prompt comes last.  The rules are pure apart
+;; from two one-shot reads they share with the rest of the sandbox:
+;; `efrit-sandbox-allowed-p' consumes a once grant it matches, and
+;; `efrit-review-confidence-take-grant' consumes the vouch it
+;; returns.  Every other side effect (a grant, a note, an event, the
+;; signal, the prompt) is in a function the driver calls.
+;; test-followup-A.el pins the order and the reach of each rule.
 
-With `efrit-sandbox-enabled' nil this is a no-op that returns t."
-  (if (not efrit-sandbox-enabled)
-      t
-    (let* ((root (efrit-sandbox-project-root))
-           (ctarget (efrit-sandbox--canonical-target cap target)))
-      (efrit-sandbox-store-ensure-loaded root)
-      (cond
-       ;; the user sent this turn as a question: no writes, shell or
-       ;; eval, without a prompt (efrit-brief)
-       ((efrit-sandbox-question-turn-p cap)
-        (efrit-log 'info "sandbox: %s refused, this turn is a question" cap)
-        (when (fboundp 'efrit-publish)
-          (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
-        (signal 'efrit-sandbox-denied
-                (list (efrit-sandbox-request-create
-                       :cap cap :target ctarget :tool tool
-                       :detail "the user asked a question this turn: answer it; do not change, run or evaluate anything"))))
-       ;; a shell line Emacs does natively (cp, date, grep, sed…) is
-       ;; refused before any grant or prompt: the denial names the
-       ;; facilities.  Only for shell_exec and run_program; a
-       ;; subprocess from eval_sexp is already Lisp calling a program
-       ((and (eq cap 'shell) efrit-sandbox-shell-refuse-emacs-equivalents
-             (member tool '("shell_exec" "run_program"))
-             (stringp ctarget)
-             (not (efrit-sandbox--mentioned-shell-p ctarget))
-             (efrit-sandbox-shell-emacs-does-it-p ctarget))
-        (efrit-log 'info "sandbox: shell line refused, Emacs does it: %s" ctarget)
-        (when (fboundp 'efrit-publish)
-          (efrit-publish 'note `((:text . ,(format "⛨ %s: refused, Emacs does this (%s)" tool
-                                                    (mapconcat #'car (efrit-sandbox-shell-emacs-equivalents ctarget) ", ")))
-                                 (:face . shadow) (:kind . sandbox)))
-          (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
-        (signal 'efrit-sandbox-denied
-                (list (efrit-sandbox-request-create
-                       :cap cap :target ctarget :tool tool
-                       :detail (efrit-sandbox-shell-emacs-refusal ctarget)))))
-       ((and (not (eq cap 'shell))
-             (or (efrit-sandbox--always-denied-p ctarget)
-                 (efrit-sandbox--denied-name-p cap target)))
-        (efrit-log 'warn "sandbox: %s on %s is always denied" cap ctarget)
-        (signal 'efrit-sandbox-denied
-                (list (efrit-sandbox-request-create
-                       :cap cap :target ctarget :tool tool
-                       :detail (format "%s is protected and can never be granted" ctarget)))))
-       ;; a shell command in a remote root runs on that host and can
-       ;; touch anything there: the host's write policy governs it
-       ((and (eq cap 'shell) (file-remote-p root)
-             (eq (efrit-sandbox-remote-policy root 'write) 'deny))
-        (efrit-log 'warn "sandbox: shell on host %s denied by policy" (efrit-sandbox-remote-host root))
-        (when (fboundp 'efrit-publish)
-          (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
-        (signal 'efrit-sandbox-denied
-                (list (efrit-sandbox-request-create
-                       :cap cap :target ctarget :tool tool
-                       :detail (format "shell commands on host %s are denied by efrit-sandbox-remote-hosts (write policy)"
-                                       (efrit-sandbox-remote-host root))))))
-       ;; a remote host whose policy for this capability is deny
-       ((and (memq cap '(read write)) (efrit-sandbox-remote-p ctarget)
-             (eq (efrit-sandbox-remote-policy ctarget cap) 'deny))
-        (efrit-log 'warn "sandbox: %s on %s denied by the policy for host %s"
-                   cap ctarget (efrit-sandbox-remote-host ctarget))
-        (when (fboundp 'efrit-publish)
-          (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
-        (signal 'efrit-sandbox-denied
-                (list (efrit-sandbox-request-create
-                       :cap cap :target ctarget :tool tool
-                       :detail (format "%s access to host %s is denied by efrit-sandbox-remote-hosts"
-                                       cap (efrit-sandbox-remote-host ctarget))))))
-       ((efrit-sandbox-allowed-p cap ctarget root)
-        (efrit-log 'debug "sandbox: allowed %s %s (%s)" cap
-                   (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget) tool)
-        t)
-       ;; expected: a grant for the session and a note, no menu
-       ((let ((reason (efrit-sandbox-expected-p cap ctarget root)))
-          (and reason (efrit-sandbox--grant-expected cap ctarget root reason tool))))
-       ;; the reviewer vouched for this request at or above the user's
-       ;; threshold (efrit-review-confidence): its word stands for the
-       ;; user's `s' or `o', and the transcript says so
-       ((when-let* ((vouch (and (fboundp 'efrit-review-confidence-take-grant)
-                                (efrit-review-confidence-take-grant cap ctarget))))
-          (let ((scope (plist-get vouch :scope)))
-            ;; the reviewer judged this path, not the repository or
-            ;; directory a user's prompt would have widened it to: the
-            ;; grant covers what was vouched for and no more
-            (efrit-sandbox-grant cap (if (memq cap '(read write))
-                                         ctarget
-                                       (efrit-sandbox--suggest-target cap ctarget root))
-                                 scope root)
-            (efrit-log 'info "sandbox: %s %s granted by the reviewer (%.2f: %s) for the %s (%s)"
-                       cap (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget)
-                       (plist-get vouch :confidence) (plist-get vouch :why) scope tool)
-            (when (fboundp 'efrit-publish)
-              (efrit-publish 'note `((:text . ,(format "⛨ %s: %s, allowed by the reviewer (%.2f: %s)"
-                                                        (or tool "a tool")
-                                                        (efrit-sandbox-describe-request
-                                                         (efrit-sandbox-request-create :cap cap :target ctarget))
-                                                        (plist-get vouch :confidence) (plist-get vouch :why)))
-                                     (:face . shadow) (:kind . sandbox)))
-              (efrit-publish 'sandbox-reviewer-grant `((:cap . ,cap) (:target . ,ctarget)
-                                                        (:confidence . ,(plist-get vouch :confidence)))))
-            (efrit-sandbox-allowed-p cap ctarget root))))
-       ;; the user said no to this very request earlier this turn: the
-       ;; answer stands, no second prompt (2026-11-13: three evals in
-       ;; one turn asked three times for the same remote buffer)
-       ((member (cons cap ctarget) (efrit-sandbox--turn-get :refused))
-        (efrit-log 'info "sandbox: %s %s refused earlier this turn; not asking again (%s)" cap
-                   (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget) tool)
-        (when (fboundp 'efrit-publish)
-          (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
-        (signal 'efrit-sandbox-denied
-                (list (efrit-sandbox-request-create
-                       :cap cap :target ctarget :tool tool :asked t
-                       :detail (concat (or detail "")
-                                       (if detail "; " "")
-                                       "the user refused this earlier in this turn and was not asked again")))))
-       ;; nobody is there (prompts answered by policy) and the policy
-       ;; would say no: keep the question for the user instead.  The
-       ;; call fails now with a result that says it waits; the loop
-       ;; pauses the turn on it and runs the batch again when the user
-       ;; answers (efrit-deferred, 0.33.0).  A standing N this turn
-       ;; still denies: the user already answered.
-       ((and (efrit-prompt-unattended-p)
+(cl-defstruct (efrit-sandbox-access (:constructor efrit-sandbox-access-create))
+  "What `efrit-sandbox-check' was asked about, as every rule sees it."
+  cap
+  ;; the target as the caller named it.  The always-deny rule tests
+  ;; this spelling too: a symlink out of a protected directory
+  ;; resolves to a canonical path the regexps do not match
+  target
+  ;; the target grants are matched against (`efrit-sandbox--canonical-target')
+  canonical-target
+  root tool detail
+  ;; the whole input DETAIL was cut from, for the prompt's edit and
+  ;; details views; nil when DETAIL is the whole input
+  input)
+
+(cl-defstruct (efrit-sandbox-verdict (:constructor efrit-sandbox-verdict-create))
+  "One rule's answer about an `efrit-sandbox-access'.
+KIND is `allow', `deny', `defer' or `ask'.  REASON names the rule;
+for `defer' it is why (`away' or `prompt-busy').  For a denial,
+DETAIL is the request's detail, ASKED says the user's own no stands
+behind it, NOTE is a note to publish first, EVENT nil withholds the
+`sandbox-denied' event, and LOG-LEVEL with LOG-TEXT is the log line.
+For an allow, DETAIL is the expected request's reason and VOUCH the
+reviewer's vouch, whichever rule produced it."
+  kind reason detail asked note (event t) log-level log-text vouch)
+
+(defun efrit-sandbox--log-target (target)
+  "TARGET for a log line: a path abbreviated, anything else as is."
+  (if (stringp target) (efrit-sandbox-abbreviate target) target))
+
+(defun efrit-sandbox--rule-question-turn (access)
+  "Deny a write, shell or eval while this session's turn is a question.
+The user asked, and is told so, without a prompt (efrit-brief)."
+  (pcase-let (((cl-struct efrit-sandbox-access cap) access))
+    (when (efrit-sandbox-question-turn-p cap)
+      (efrit-sandbox-verdict-create
+       :kind 'deny :reason 'question-turn
+       :detail "the user asked a question this turn: answer it; do not change, run or evaluate anything"
+       :log-level 'info
+       :log-text (format "sandbox: %s refused, this turn is a question" cap)))))
+
+(defun efrit-sandbox--rule-shell-emacs-does-it (access)
+  "Deny a shell line Emacs does natively (cp, date, grep, sed…).
+Refused before any grant or prompt: the denial names the facilities.
+Only for shell_exec and run_program (a subprocess from eval_sexp is
+already Lisp calling a program), and not for a line the user asked
+for in this turn's text."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target tool) access))
+    (when (and (eq cap 'shell) efrit-sandbox-shell-refuse-emacs-equivalents
+               (member tool '("shell_exec" "run_program"))
+               (stringp canonical-target)
+               (not (efrit-sandbox--mentioned-shell-p canonical-target))
+               (efrit-sandbox-shell-emacs-does-it-p canonical-target))
+      (efrit-sandbox-verdict-create
+       :kind 'deny :reason 'emacs-does-it
+       :detail (efrit-sandbox-shell-emacs-refusal canonical-target)
+       :note (format "⛨ %s: refused, Emacs does this (%s)" tool
+                     (mapconcat #'car (efrit-sandbox-shell-emacs-equivalents canonical-target) ", "))
+       :log-level 'info
+       :log-text (format "sandbox: shell line refused, Emacs does it: %s" canonical-target)))))
+
+(defun efrit-sandbox--rule-always-denied (access)
+  "Deny a path on `efrit-sandbox-always-deny' or a name that can never be written.
+Both the canonical path and the name as given are tested
+\(`efrit-sandbox--denied-name-p').  Not for `shell': a command line is
+not a path.  This denial publishes no `sandbox-denied' event."
+  (pcase-let (((cl-struct efrit-sandbox-access cap target canonical-target) access))
+    (when (and (not (eq cap 'shell))
+               (or (efrit-sandbox--always-denied-p canonical-target)
+                   (efrit-sandbox--denied-name-p cap target)))
+      (efrit-sandbox-verdict-create
+       :kind 'deny :reason 'always-denied :event nil
+       :detail (format "%s is protected and can never be granted" canonical-target)
+       :log-level 'warn
+       :log-text (format "sandbox: %s on %s is always denied" cap canonical-target)))))
+
+(defun efrit-sandbox--rule-remote-shell-policy (access)
+  "Deny a shell line in a remote root whose write policy is `deny'.
+The command runs on that host and can touch anything there: the
+host's write policy governs it."
+  (pcase-let (((cl-struct efrit-sandbox-access cap root) access))
+    (when (and (eq cap 'shell) (file-remote-p root)
+               (eq (efrit-sandbox-remote-policy root 'write) 'deny))
+      (let ((host (efrit-sandbox-remote-host root)))
+        (efrit-sandbox-verdict-create
+         :kind 'deny :reason 'remote-shell-policy
+         :detail (format "shell commands on host %s are denied by efrit-sandbox-remote-hosts (write policy)" host)
+         :log-level 'warn
+         :log-text (format "sandbox: shell on host %s denied by policy" host))))))
+
+(defun efrit-sandbox--rule-remote-host-policy (access)
+  "Deny a read or write on a remote host whose policy for it is `deny'."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target) access))
+    (when (and (memq cap '(read write)) (efrit-sandbox-remote-p canonical-target)
+               (eq (efrit-sandbox-remote-policy canonical-target cap) 'deny))
+      (let ((host (efrit-sandbox-remote-host canonical-target)))
+        (efrit-sandbox-verdict-create
+         :kind 'deny :reason 'remote-host-policy
+         :detail (format "%s access to host %s is denied by efrit-sandbox-remote-hosts" cap host)
+         :log-level 'warn
+         :log-text (format "sandbox: %s on %s denied by the policy for host %s" cap canonical-target host))))))
+
+(defun efrit-sandbox--rule-granted (access)
+  "Allow a request the grants in force cover (`efrit-sandbox-allowed-p').
+A once grant that covers a write, shell line or eval is consumed here."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target root) access))
+    (when (efrit-sandbox-allowed-p cap canonical-target root)
+      (efrit-sandbox-verdict-create :kind 'allow :reason 'granted))))
+
+(defun efrit-sandbox--rule-expected (access)
+  "Allow an expected request (`efrit-sandbox-expected-p'): a grant for the session and a note, no menu.
+The verdict carries the reason; the driver makes the grant."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target root) access))
+    (when-let* ((reason (efrit-sandbox-expected-p cap canonical-target root)))
+      (efrit-sandbox-verdict-create :kind 'allow :reason 'expected :detail reason))))
+
+(defun efrit-sandbox--rule-reviewer-vouch (access)
+  "Allow a request the reviewer vouched for at or above the user's threshold.
+Its word stands for the user's `s' or `o' (efrit-review-confidence).
+`efrit-review-confidence-take-grant' consumes the vouch; the driver
+makes the grant and re-checks."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target) access))
+    (when-let* ((vouch (and (fboundp 'efrit-review-confidence-take-grant)
+                            (efrit-review-confidence-take-grant cap canonical-target))))
+      (efrit-sandbox-verdict-create :kind 'allow :reason 'reviewer-vouch :vouch vouch))))
+
+(defun efrit-sandbox--rule-refused-this-turn (access)
+  "Deny a request the user said no to earlier this turn, without a second prompt.
+The answer stands as the user's own (three evals in one turn once
+asked three times for the same remote buffer)."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target tool detail) access))
+    (when (member (cons cap canonical-target) (efrit-sandbox--turn-get :refused))
+      (efrit-sandbox-verdict-create
+       :kind 'deny :reason 'refused-this-turn :asked t
+       :detail (concat (or detail "")
+                       (if detail "; " "")
+                       "the user refused this earlier in this turn and was not asked again")
+       :log-level 'info
+       :log-text (format "sandbox: %s %s refused earlier this turn; not asking again (%s)" cap
+                         (efrit-sandbox--log-target canonical-target) tool)))))
+
+(defun efrit-sandbox--rule-nobody-here (_access)
+  "Defer for `away' when prompts are answered by policy and the policy would say no.
+The question is kept for the user instead: the call fails now with a
+result that says it waits, the loop pauses the turn on it and runs
+the batch again when the user answers (efrit-deferred).  Only under a
+loop that can pause and with a prompt to ask; a standing N this turn
+still denies, since the user already answered."
+  (when (and (efrit-prompt-unattended-p)
              (efrit-deferred-wanted-p)
              (not (eq (efrit-sandbox-turn-answer) 'deny-all))
              (efrit-sandbox--request-function))
-        (efrit-sandbox--defer cap ctarget root tool detail 'away))
-       ;; another session's modal prompt is open.  This request's
-       ;; prompt cannot open on top of it (one menu at a time), and a
-       ;; wait for it would run on the first menu's command loop and
-       ;; freeze it (the tool arrived through a timer inside that
-       ;; menu's recursive edit).  Kept for the user the same way; the
-       ;; question menu opens when the other prompt closes.  A loop
-       ;; that cannot pause (efrit-do) is denied, and the result says
-       ;; why.  A standing N this turn denies below, without a prompt.
-       ((and (efrit-prompt-held-by-other-p)
-             (not (eq (efrit-sandbox-turn-answer) 'deny-all))
-             (efrit-sandbox--request-function))
-        (if (efrit-deferred-wanted-p)
-            (efrit-sandbox--defer cap ctarget root tool detail 'prompt-busy)
-          (efrit-log 'info "sandbox: %s %s not covered and another session's prompt is open; this turn cannot pause: denied (%s)" cap
-                     (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget) tool)
-          (when (fboundp 'efrit-publish)
-            (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
-          (signal 'efrit-sandbox-denied
-                  (list (efrit-sandbox-request-create
-                         :cap cap :target ctarget :tool tool
-                         :detail (concat (or detail "")
-                                         (if detail "; " "")
-                                         "another session's prompt is open and this turn cannot pause until it closes, so the user was not asked"))))))
-       (t
-        (efrit-log 'debug "sandbox: %s %s not covered for %s; asking (%s)" cap
-                   (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget)
-                   (efrit-sandbox-abbreviate root) tool)
-        (let* ((req (efrit-sandbox-request-create
-                     :cap cap
-                     :target (efrit-sandbox--suggest-target cap ctarget root)
-                     :tool tool :detail detail))
-               (scope (and (efrit-sandbox--request-function)
-                           (setf (efrit-sandbox-request-asked req) t)
-                           ;; a standing N from earlier this turn: no prompt
-                           (not (eq (efrit-sandbox-turn-answer) 'deny-all))
-                           (efrit-sandbox--ask-without-clock req))))
-          ;; what the user answered feeds the reviewer's confidence next
-          ;; time, with the paired device that answered when it was not
-          ;; this keyboard (efrit-sync)
-          ;; `a' in the menu widens the request to t: a blanket answer
-          ;; must not count as an answer about the narrow pattern (the
-          ;; history keeps no key for t).
-          (when (and (fboundp 'efrit-grant-history-record)
-                     (not (eq (efrit-sandbox-turn-answer) 'abort)))
-            (ignore-errors (efrit-grant-history-record cap (if (eq (efrit-sandbox-request-target req) t) t ctarget)
-                                                       scope nil
-                                                       (and (fboundp 'efrit-prompt-answered-by)
-                                                            (efrit-prompt-answered-by)))))
-          ;; q in the prompt: this tool is interrupted, the loop ends
-          ;; the turn the way it does for C-g
-          (when (eq (efrit-sandbox-turn-answer) 'abort)
-            ;; one quit ends the turn; do not keep quitting into the next
-            (efrit-sandbox--turn-set :answer nil)
-            (efrit-log 'info "sandbox: turn aborted by the user at %s %s (%s)" cap ctarget tool)
-            (when (fboundp 'efrit-publish)
-              (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool)
-                                               (:abort . t))))
-            (signal 'quit nil))
-          ;; an exact-line shell grant is never standing: whatever the
-          ;; prompt returned, it applies to this run only.  Same for a
-          ;; remote host whose policy is `once'.
-          (when (and (memq scope '(session project))
-                     (efrit-sandbox-request-once-only-p req))
-            (setq scope 'once))
-          ;; An edited input applies to this run only, whatever scope
-          ;; was chosen: the grant would cover the original line
-          (when (and (efrit-sandbox-request-edited req) (memq scope '(session project)))
-            (setq scope 'once))
-          (if (memq scope '(once session project))
-              (progn
-                (efrit-sandbox-grant cap (efrit-sandbox-request-target req) scope root)
-                ;; The grant carries the suggested (possibly wider)
-                ;; target, so the re-check passes; a once grant is
-                ;; consumed by this re-check.
-                (or (and (efrit-sandbox-allowed-p cap ctarget root)
-                         ;; the edited input is kept for the tool only
-                         ;; now that the run is allowed: left on a
-                         ;; failed re-check it would replace the
-                         ;; model's next, unrelated input to the tool
-                         (progn
-                           (when (efrit-sandbox-request-edited req)
-                             (efrit-sandbox--turn-set :edited (cons tool (efrit-sandbox-request-edited req))))
-                           t))
-                    ;; the user said yes and the grant still does not
-                    ;; cover the target: an efrit bug (a canonical
-                    ;; form mismatch), not the user's no; say so
-                    (progn
-                      (efrit-sandbox--turn-set :edited nil)
-                      (efrit-log 'warn "sandbox: %s granted for %s (%s) but %s is still not covered; the canonical forms differ"
-                                 cap (efrit-sandbox-request-target req) scope ctarget)
-                      (signal 'efrit-sandbox-denied
-                              (list (efrit-sandbox-request-create
-                                     :cap cap :target ctarget :tool tool
-                                     :detail (format "efrit bug: the user granted %s on %s but %s was not matched by it; report this with M-x efrit-agent-diagnose"
-                                                     cap (efrit-sandbox-request-target req) ctarget)))))))
-            (efrit-log 'info "sandbox: denied %s %s (%s)" cap ctarget tool)
-            ;; only a named target: every eval_sexp asks with target t,
-            ;; and a no to one form is not a no to the next
-            (when (and (efrit-sandbox-request-asked req) (not (eq ctarget t)))
-              (efrit-sandbox--turn-set :refused (cons (cons cap ctarget) (efrit-sandbox--turn-get :refused))))
-            (when (fboundp 'efrit-publish)
-              (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
-            (signal 'efrit-sandbox-denied (list req)))))))))
+    (efrit-sandbox-verdict-create :kind 'defer :reason 'away)))
+
+(defun efrit-sandbox--rule-prompt-busy (access)
+  "Defer for `prompt-busy', or deny, while another session's modal prompt is open.
+This request's prompt cannot open on top of it (one menu at a time),
+and a wait for it would run on the first menu's command loop and
+freeze it (the tool arrived through a timer inside that menu's
+recursive edit).  Under a loop that can pause the request is kept for
+the user as `efrit-sandbox--rule-nobody-here' keeps it; the question
+menu opens when the other prompt closes.  A loop that cannot pause
+\(efrit-do) is denied, and the result says why.  A standing N this
+turn denies at the prompt, without opening it."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target tool detail) access))
+    (when (and (efrit-prompt-held-by-other-p)
+               (not (eq (efrit-sandbox-turn-answer) 'deny-all))
+               (efrit-sandbox--request-function))
+      (if (efrit-deferred-wanted-p)
+          (efrit-sandbox-verdict-create :kind 'defer :reason 'prompt-busy)
+        (efrit-sandbox-verdict-create
+         :kind 'deny :reason 'prompt-busy
+         :detail (concat (or detail "")
+                         (if detail "; " "")
+                         "another session's prompt is open and this turn cannot pause until it closes, so the user was not asked")
+         :log-level 'info
+         :log-text (format "sandbox: %s %s not covered and another session's prompt is open; this turn cannot pause: denied (%s)"
+                           cap (efrit-sandbox--log-target canonical-target) tool))))))
+
+(defun efrit-sandbox--rule-ask (_access)
+  "Ask the user: the last rule, for a request none of the others decided."
+  (efrit-sandbox-verdict-create :kind 'ask :reason 'ask))
+
+(defconst efrit-sandbox-check-rules
+  '(efrit-sandbox--rule-question-turn
+    efrit-sandbox--rule-shell-emacs-does-it
+    efrit-sandbox--rule-always-denied
+    efrit-sandbox--rule-remote-shell-policy
+    efrit-sandbox--rule-remote-host-policy
+    efrit-sandbox--rule-granted
+    efrit-sandbox--rule-expected
+    efrit-sandbox--rule-reviewer-vouch
+    efrit-sandbox--rule-refused-this-turn
+    efrit-sandbox--rule-nobody-here
+    efrit-sandbox--rule-prompt-busy
+    efrit-sandbox--rule-ask)
+  "The rules of `efrit-sandbox-check', in the order they decide.
+Each is a function of an `efrit-sandbox-access' that returns an
+`efrit-sandbox-verdict' or nil.  The order is the policy (see the
+commentary above); test-followup-A.el asserts it.")
+
+(defun efrit-sandbox--deny (access verdict)
+  "Refuse ACCESS as the denial VERDICT says.  Does not return.
+Logs the verdict's line, publishes its note and then the
+`sandbox-denied' event (unless the verdict withholds it), and signals
+`efrit-sandbox-denied' with a request carrying the verdict's detail
+and asked flag."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target tool) access))
+    (efrit-log (efrit-sandbox-verdict-log-level verdict) "%s" (efrit-sandbox-verdict-log-text verdict))
+    (when (fboundp 'efrit-publish)
+      (when-let* ((note (efrit-sandbox-verdict-note verdict)))
+        (efrit-publish 'note `((:text . ,note) (:face . shadow) (:kind . sandbox))))
+      (when (efrit-sandbox-verdict-event verdict)
+        (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,canonical-target) (:tool . ,tool)))))
+    (signal 'efrit-sandbox-denied
+            (list (efrit-sandbox-request-create
+                   :cap cap :target canonical-target :tool tool
+                   :detail (efrit-sandbox-verdict-detail verdict)
+                   :asked (efrit-sandbox-verdict-asked verdict))))))
+
+(defun efrit-sandbox--grant-vouched (access vouch)
+  "Grant ACCESS as the reviewer's VOUCH says, say so, and re-check.
+The grant is on the judged path for a read or write, not the
+repository or directory a user's prompt would have widened it to: it
+covers what was vouched for and no more.  Returns what
+`efrit-sandbox-allowed-p' says afterwards: nil when the grant does
+not cover the request (see `efrit-sandbox--act-on-verdict')."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target root tool) access))
+    (let ((scope (plist-get vouch :scope)))
+      (efrit-sandbox-grant cap (if (memq cap '(read write))
+                                   canonical-target
+                                 (efrit-sandbox--suggest-target cap canonical-target root))
+                           scope root)
+      (efrit-log 'info "sandbox: %s %s granted by the reviewer (%.2f: %s) for the %s (%s)"
+                 cap (efrit-sandbox--log-target canonical-target)
+                 (plist-get vouch :confidence) (plist-get vouch :why) scope tool)
+      (when (fboundp 'efrit-publish)
+        (efrit-publish 'note `((:text . ,(format "⛨ %s: %s, allowed by the reviewer (%.2f: %s)"
+                                                  (or tool "a tool")
+                                                  (efrit-sandbox-describe-request
+                                                   (efrit-sandbox-request-create :cap cap :target canonical-target))
+                                                  (plist-get vouch :confidence) (plist-get vouch :why)))
+                               (:face . shadow) (:kind . sandbox)))
+        (efrit-publish 'sandbox-reviewer-grant `((:cap . ,cap) (:target . ,canonical-target)
+                                                  (:confidence . ,(plist-get vouch :confidence)))))
+      (efrit-sandbox-allowed-p cap canonical-target root))))
+
+(defun efrit-sandbox--record-answer (access req scope)
+  "Record SCOPE, the user's answer to REQ about ACCESS, for the reviewer's confidence.
+The history is keyed on the canonical target, not the wider one the
+prompt offered.  `a' in the menu widens REQ's target to t and is
+recorded as t: a blanket answer must not count as an answer about the
+narrow pattern (the history keeps no key for t).  Nothing is recorded
+after a `q'.  The paired device that answered, when it was not this
+keyboard, goes with it (efrit-sync)."
+  (when (and (fboundp 'efrit-grant-history-record)
+             (not (eq (efrit-sandbox-turn-answer) 'abort)))
+    (ignore-errors
+      (efrit-grant-history-record (efrit-sandbox-access-cap access)
+                                  (if (eq (efrit-sandbox-request-target req) t)
+                                      t
+                                    (efrit-sandbox-access-canonical-target access))
+                                  scope nil
+                                  (and (fboundp 'efrit-prompt-answered-by)
+                                       (efrit-prompt-answered-by))))))
+
+(defun efrit-sandbox--quit-turn (access)
+  "End the turn at ACCESS: the user pressed `q' at the prompt.  Does not return.
+The standing answer is cleared first (one quit ends one turn; do not
+keep quitting into the next), the `sandbox-denied' event carries
+`:abort', and `quit' is signalled: the tool is interrupted and the
+loop ends the turn the way it does for C-g."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target tool) access))
+    (efrit-sandbox--turn-set :answer nil)
+    (efrit-log 'info "sandbox: turn aborted by the user at %s %s (%s)" cap canonical-target tool)
+    (when (fboundp 'efrit-publish)
+      (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,canonical-target) (:tool . ,tool)
+                                       (:abort . t))))
+    (signal 'quit nil)))
+
+(defun efrit-sandbox--grant-answer (access req scope)
+  "Grant REQ's target at SCOPE and re-check ACCESS.  t when the grant covers it.
+The grant carries the suggested (possibly wider) target, so the
+re-check passes; a once grant is consumed by this re-check.  An input
+the user edited is kept for the tool only now that the run is
+allowed: left on a failed re-check it would replace the model's
+next, unrelated input to the tool.  A yes whose grant still does not
+cover the target is an efrit bug (a canonical form mismatch), not
+the user's no; the denial says so."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target root tool) access))
+    (efrit-sandbox-grant cap (efrit-sandbox-request-target req) scope root)
+    (if (efrit-sandbox-allowed-p cap canonical-target root)
+        (progn
+          (when (efrit-sandbox-request-edited req)
+            (efrit-sandbox--turn-set :edited (cons tool (efrit-sandbox-request-edited req))))
+          t)
+      (efrit-sandbox--turn-set :edited nil)
+      (efrit-sandbox--deny
+       access
+       (efrit-sandbox-verdict-create
+        :kind 'deny :reason 'grant-mismatch :event nil
+        :detail (format "efrit bug: the user granted %s on %s but %s was not matched by it; report this with M-x efrit-agent-diagnose"
+                        cap (efrit-sandbox-request-target req) canonical-target)
+        :log-level 'warn
+        :log-text (format "sandbox: %s granted for %s (%s) but %s is still not covered; the canonical forms differ"
+                          cap (efrit-sandbox-request-target req) scope canonical-target))))))
+
+(defun efrit-sandbox--deny-answer (access req)
+  "Deny REQ, the request the user said no to or nobody could be asked about.  Does not return.
+Only a named target is remembered as refused for the turn: every
+eval_sexp asks with target t, and a no to one form is not a no to
+the next.  The signal carries REQ itself, with its asked flag, the
+suggested target and the user's words."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target tool) access))
+    (efrit-log 'info "sandbox: denied %s %s (%s)" cap canonical-target tool)
+    (when (and (efrit-sandbox-request-asked req) (not (eq canonical-target t)))
+      (efrit-sandbox--turn-set :refused (cons (cons cap canonical-target) (efrit-sandbox--turn-get :refused))))
+    (when (fboundp 'efrit-publish)
+      (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,canonical-target) (:tool . ,tool))))
+    (signal 'efrit-sandbox-denied (list req))))
+
+(defun efrit-sandbox--ask-user (access)
+  "Open the prompt for ACCESS and carry out the answer.  t when allowed.
+The request offered carries the suggested (possibly wider) target.
+Without a prompt to ask, or under a standing N, there is no answer
+and the request is denied.  An answer is recorded for the reviewer's
+confidence (`efrit-sandbox--record-answer'); `q' ends the turn
+\(`efrit-sandbox--quit-turn'); a yes is narrowed to once when the
+request can only ever be granted once or the input was edited, then
+granted and re-checked (`efrit-sandbox--grant-answer'); a no is
+denied (`efrit-sandbox--deny-answer')."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target root tool detail input) access))
+    (efrit-log 'debug "sandbox: %s %s not covered for %s; asking (%s)" cap
+               (efrit-sandbox--log-target canonical-target) (efrit-sandbox-abbreviate root) tool)
+    (let* ((req (efrit-sandbox-request-create
+                 :cap cap
+                 :target (efrit-sandbox--suggest-target cap canonical-target root)
+                 :tool tool :detail detail :input input))
+           (scope (and (efrit-sandbox--request-function)
+                       (setf (efrit-sandbox-request-asked req) t)
+                       ;; a standing N from earlier this turn: no prompt
+                       (not (eq (efrit-sandbox-turn-answer) 'deny-all))
+                       (efrit-sandbox--ask-without-clock req))))
+      (efrit-sandbox--record-answer access req scope)
+      (when (eq (efrit-sandbox-turn-answer) 'abort)
+        (efrit-sandbox--quit-turn access))
+      ;; an exact-line shell grant is never standing: whatever the
+      ;; prompt returned, it applies to this run only.  Same for a
+      ;; remote host whose policy is `once'.
+      (when (and (memq scope '(session project))
+                 (efrit-sandbox-request-once-only-p req))
+        (setq scope 'once))
+      ;; An edited input applies to this run only, whatever scope
+      ;; was chosen: the grant would cover the original line
+      (when (and (efrit-sandbox-request-edited req) (memq scope '(session project)))
+        (setq scope 'once))
+      (if (memq scope '(once session project))
+          (efrit-sandbox--grant-answer access req scope)
+        (efrit-sandbox--deny-answer access req)))))
+
+(defun efrit-sandbox--act-on-verdict (access verdict)
+  "Carry out VERDICT on ACCESS.  Non-nil when the request is settled.
+A denial and a deferral signal; an allow returns t once the grant it
+earns, if any, is made.  The reviewer's vouch is the one allow that
+may not settle it: its grant can fail the re-check (a session vouch
+on an always-ask shell line, which only a once grant covers), and
+then the walk goes on to the next rule.  A verdict of a kind no rule
+returns is a denial: the check fails closed."
+  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target root tool detail input) access))
+    (pcase (efrit-sandbox-verdict-kind verdict)
+      ('deny (efrit-sandbox--deny access verdict))
+      ('defer (efrit-sandbox--defer cap canonical-target root tool detail
+                                    (efrit-sandbox-verdict-reason verdict) input))
+      ('ask (efrit-sandbox--ask-user access))
+      ('allow
+       (pcase (efrit-sandbox-verdict-reason verdict)
+         ('expected (efrit-sandbox--grant-expected cap canonical-target root
+                                                   (efrit-sandbox-verdict-detail verdict) tool))
+         ('reviewer-vouch (efrit-sandbox--grant-vouched access (efrit-sandbox-verdict-vouch verdict)))
+         (_ (efrit-log 'debug "sandbox: allowed %s %s (%s)" cap
+                       (efrit-sandbox--log-target canonical-target) tool)
+            t)))
+      (kind
+       (efrit-sandbox--deny
+        access
+        (efrit-sandbox-verdict-create
+         :kind 'deny :reason 'unknown-verdict
+         :detail (format "efrit bug: the sandbox rule %s answered %S; report this with M-x efrit-agent-diagnose"
+                         (efrit-sandbox-verdict-reason verdict) kind)
+         :log-level 'warn
+         :log-text (format "sandbox: rule %s returned the unknown verdict %S for %s %s (%s)"
+                           (efrit-sandbox-verdict-reason verdict) kind cap canonical-target tool)))))))
+
+(defun efrit-sandbox-check (cap target &optional tool detail input)
+  "Ensure CAP on TARGET is allowed, asking to widen the scope if not.
+TOOL and DETAIL describe the caller for the prompt; INPUT is the whole
+input DETAIL was cut from (the full form of an eval), when DETAIL is
+not all of it, so the prompt can edit and show the whole.  Returns t
+when allowed.  Signals `efrit-sandbox-denied' with the request when
+the user declines or no prompt function is installed; the data is the
+`efrit-sandbox-request' struct.
+
+The decision is the first verdict of `efrit-sandbox-check-rules',
+walked in order; the commentary above the rules says what the order
+means.  With `efrit-sandbox-enabled' nil this is a no-op that returns t."
+  (if (not efrit-sandbox-enabled)
+      t
+    (let* ((root (efrit-sandbox-project-root))
+           (access (efrit-sandbox-access-create
+                    :cap cap :target target
+                    :canonical-target (efrit-sandbox--canonical-target cap target)
+                    :root root :tool tool :detail detail :input input)))
+      (efrit-sandbox-store-ensure-loaded root)
+      (or (cl-some (lambda (rule)
+                     (let ((verdict (funcall rule access)))
+                       (and verdict (efrit-sandbox--act-on-verdict access verdict))))
+                   efrit-sandbox-check-rules)
+          ;; not reachable while the list ends with the ask rule; a
+          ;; list that decides nothing still refuses
+          (efrit-sandbox--deny
+           access
+           (efrit-sandbox-verdict-create
+            :kind 'deny :reason 'no-rule
+            :detail "efrit bug: no sandbox rule decided this request; report this with M-x efrit-agent-diagnose"
+            :log-level 'warn
+            :log-text (format "sandbox: no rule decided %s %s (%s)" cap
+                              (efrit-sandbox-access-canonical-target access) tool)))))))
 
 (defun efrit-sandbox-approve-once (cap target tool detail)
   "Ask the user about CAP on TARGET for TOOL, DETAIL in view, with no grant recorded.

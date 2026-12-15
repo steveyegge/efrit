@@ -41,7 +41,10 @@
           (efrit-limits--session (make-hash-table :test 'equal))
           (efrit-limits--once (make-hash-table :test 'equal))
           (efrit-review-enabled t)
-          (efrit-review-classes '(write exec net)))
+          (efrit-review-classes '(write exec net))
+          ;; the Emacs-does-it refusal has its own tests; the plain
+          ;; program below (`true') must reach the grants
+          (efrit-sandbox-shell-refuse-emacs-equivalents nil))
      (unwind-protect
          (cl-letf (((symbol-function 'pop-to-buffer) #'ignore))
            ,@body)
@@ -119,6 +122,74 @@ and the read is not cached as empty (the next turn still asks)."
       (should (eq 'unconfirmed (efrit-settings-file-status root efrit-settings-file-name)))
       (efrit-settings-get root "review")
       (should (= 1 asked)))))
+
+;;;; The whole form rides on the request when the detail was cut
+
+(ert-deftest test-followup-i-cut-eval-detail-carries-the-whole-form-to-the-prompt ()
+  "A form longer than `efrit-sandbox-eval-detail-max-chars' reaches the
+prompt with the cut text as its detail and the whole text as its input;
+a short form carries no input (the detail is all of it).  Before the
+check took INPUT, every request's input was nil and the prompt's edit
+and details views had only the cut."
+  (test-followup-i--with-project
+    (require 'efrit-sandbox-eval)
+    (let* ((efrit-sandbox-eval-detail-max-chars 40)
+           (long-form `(list ,@(make-list 20 "a long string element")))
+           (seen nil)
+           (efrit-sandbox-request-function
+            (lambda (req) (push (cons (efrit-sandbox-request-detail req)
+                                      (efrit-sandbox-request-input req))
+                                seen)
+              nil)))
+      (should-error (efrit-sandbox-eval-form long-form) :type 'efrit-sandbox-denied)
+      (let ((detail (car (car seen))) (input (cdr (car seen))))
+        (should (string-match-p "more chars\\]" detail))
+        (should (stringp input))
+        (should (> (length input) (length detail)))
+        (should (string-prefix-p "(list" input))
+        (should-not (string-match-p "more chars" input)))
+      ;; a fresh turn: the standing no from the denial above stays with it
+      (clrhash efrit-sandbox--turn-state)
+      (should-error (efrit-sandbox-eval-form '(+ 1 2)) :type 'efrit-sandbox-denied)
+      (should (equal "(+ 1 2)" (car (car seen))))
+      (should-not (cdr (car seen))))))
+
+;;;; A vouched external Emacs is asked about whatever the grants say
+
+(ert-deftest test-followup-i-vouched-external-emacs-asks-under-a-shell-default-grant ()
+  "The reviewer's \"emacs: testing\" vouch lets an external Emacs reach
+the prompt; it must not let it run under a standing `shell' grant
+\(the `auto' level's project default).  The line counts as an always-ask
+line: the prompt opens with a shell grant in force, offers once only,
+and with no prompt function the run is denied."
+  (test-followup-i--with-project
+    (require 'efrit-sandbox-eval)
+    (efrit-sandbox-grant 'elisp t 'session)
+    (efrit-sandbox-grant 'shell t 'session)
+    (efrit-sandbox--turn-set :emacs-vouched "ERT run in a clean emacs -Q")
+    (let* ((emacs (expand-file-name invocation-name invocation-directory))
+           (form `(make-process :name "x" :command (list ,emacs "--batch" "--eval" "(kill-emacs 0)")))
+           (seen nil)
+           (efrit-sandbox-request-function
+            (lambda (req) (push req seen) nil)))
+      ;; a plain external program runs under the shell grant, no prompt
+      (should (processp (efrit-sandbox-eval-form '(make-process :name "y" :command (list "true")))))
+      (should (null seen))
+      ;; the vouched Emacs asks, once only, with the reviewer's words
+      (should-error (efrit-sandbox-eval-form form) :type 'efrit-sandbox-denied)
+      (should (= 1 (length seen)))
+      (should (efrit-sandbox-request-once-only-p (car seen)))
+      (should (string-match-p "reviewer: an external Emacs for testing" (efrit-sandbox-request-detail (car seen))))
+      ;; nothing leaked into the user's always-ask list
+      (should-not efrit-sandbox-shell-ask-every-time-lines))
+    ;; with nobody to ask: denied, not run
+    (clrhash efrit-sandbox--turn-state)
+    (efrit-sandbox--turn-set :emacs-vouched "ERT run in a clean emacs -Q")
+    (let ((emacs (expand-file-name invocation-name invocation-directory))
+          (efrit-sandbox-request-function nil))
+      (should-error (efrit-sandbox-eval-form
+                     `(make-process :name "x" :command (list ,emacs "--batch" "--eval" "(kill-emacs 0)")))
+                    :type 'efrit-sandbox-denied))))
 
 ;;;; Every top-level form of the main file is at top level
 

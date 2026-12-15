@@ -54,7 +54,6 @@
 (declare-function efrit-sandbox--turn-set "efrit-sandbox")
 (defvar efrit-review-auto-grant-threshold)
 (declare-function efrit-review-confidence-remember-grant "efrit-review-confidence")
-(defvar efrit-review--last-vouch)
 (require 'efrit-events)
 (require 'efrit-result-struct)
 (require 'efrit-guard)
@@ -766,23 +765,22 @@ the turn is handed to the user instead."
         ;; gone (or about to be), nothing of the batch runs
         ((not (efrit-loop--session-active-p session adapter))
          (efrit-log 'info "%s %s: review verdict %s arrived after the turn ended; dropped"
-                    name session-id (car verdict)))
+                    name session-id (efrit-review-verdict-decision verdict)))
         ((funcall (efrit-loop-adapter-interrupt-p-fn adapter) session)
          (efrit-log 'info "%s %s: review verdict %s arrived after a cancel; the batch does not run"
-                    name session-id (car verdict))
+                    name session-id (efrit-review-verdict-decision verdict))
          (efrit-loop--finish session adapter
                              (funcall (efrit-loop-adapter-on-interrupt-fn adapter) session)))
         (t
-       (let ((count (efrit-review-note-verdict session-id (car verdict)
+       (let ((count (efrit-review-note-verdict session-id (efrit-review-verdict-decision verdict)
                                                (efrit-review-batch-signature content))))
-         (pcase (car verdict)
+         (pcase (efrit-review-verdict-decision verdict)
            ;; the review call itself failed and the policy let the batch
            ;; through: no cover for later edits, no vouch read, the
            ;; transcript must not say a reviewer approved anything
-           ((guard (efrit-review-verdict-unreviewed-p verdict))
+           ((guard (efrit-review-verdict-unreviewed verdict))
             (efrit-log 'info "%s %s: batch runs unreviewed by policy (%s)" name session-id
-                       (efrit-review-verdict-reason verdict))
-            (setq efrit-review--last-vouch nil)
+                       (efrit-review-verdict-unreviewed verdict))
             (funcall (efrit-loop-adapter-execute-tools-fn adapter) session content))
            ('approve
             ;; later plain edits to these files this turn need no new
@@ -790,26 +788,28 @@ the turn is handed to the user instead."
             (efrit-review-remember-approved session-id content)
             ;; the reviewer may have vouched for requests the sandbox
             ;; would otherwise ask the user about (0.12.12)
-            (when-let* ((vouch (and (boundp 'efrit-review--last-vouch) efrit-review--last-vouch)))
-              (setq efrit-review--last-vouch nil)
+            (when-let* ((vouch (efrit-review-verdict-vouch verdict)))
               ;; the reviewer judged an external Emacs to be for testing
               ;; with no alternative: the eval guard may ask the user
-              ;; this turn instead of refusing (tzz, 2026-10-15)
-              (when (and (plist-get vouch :emacs)
+              ;; this turn instead of refusing (tzz, 2026-10-15).  The
+              ;; level's "may vouch" gates this as it gates the sandbox
+              ;; grants: a manual session hears no reviewer
+              (when (and (efrit-review-vouch-emacs vouch)
                          (boundp 'efrit-review-auto-grant-threshold) efrit-review-auto-grant-threshold
-                         (>= (plist-get vouch :confidence) efrit-review-auto-grant-threshold)
+                         (>= (efrit-review-vouch-confidence vouch) efrit-review-auto-grant-threshold)
+                         (or (not (efrit-approval--session)) (efrit-approval-vouch-p))
                          (fboundp 'efrit-sandbox--turn-set))
                 (efrit-log 'info "%s %s: reviewer allows an external Emacs this turn to be asked about (%.2f: %s)"
-                           name session-id (plist-get vouch :confidence) (plist-get vouch :emacs))
-                (efrit-sandbox--turn-set :emacs-vouched (plist-get vouch :emacs)))
+                           name session-id (efrit-review-vouch-confidence vouch) (efrit-review-vouch-emacs vouch))
+                (efrit-sandbox--turn-set :emacs-vouched (efrit-review-vouch-emacs vouch)))
               (when (require 'efrit-review-confidence nil t)
                 (dotimes (i (length content))
                   (when-let* ((use (efrit-content-item-as-tool-use (aref content i))))
                     (efrit-review-confidence-remember-grant
-                     use (plist-get vouch :confidence) (plist-get vouch :grant))))))
+                     use (efrit-review-vouch-confidence vouch) (efrit-review-vouch-grant vouch))))))
             (funcall (efrit-loop-adapter-execute-tools-fn adapter) session content))
            ('reject
-            (let ((reason (cdr verdict))
+            (let ((reason (efrit-review-verdict-reason verdict))
                   (results nil))
               (efrit-log 'info "%s %s: reviewer rejected turn (%d consecutive)"
                          name session-id count)
@@ -866,8 +866,6 @@ the turn is handed to the user instead."
 (declare-function efrit-review-describe-batch "efrit-review")
 (declare-function efrit-review-batch-signature "efrit-review")
 (declare-function efrit-review-batch-allowance-key "efrit-review")
-(declare-function efrit-review-verdict-unreviewed-p "efrit-review")
-(declare-function efrit-review-verdict-reason "efrit-review")
 (defvar efrit-review-escalation-options)
 (defvar efrit-unattended-mode)
 
@@ -1270,20 +1268,15 @@ a dispatcher that still returns a string gets it wrapped as ok."
        (efrit-log 'warn "%s %s: user interrupted (C-g) during tool %s"
                   name session-id tool-name)
        (efrit-tool-result-fail efrit-loop--interrupt-result 'interrupted))
+      ;; An error signal escaping the dispatch means efrit's own
+      ;; machinery failed, not the model's tool input — say so, or the
+      ;; model burns turns debugging efrit (ef-hn6).  The message is
+      ;; not read for an interrupt: `quit' above is the only one.
       (error
-       (let* ((error-msg (error-message-string err))
-              (is-interrupt (string-match-p "Quit" error-msg))
-              ;; An error signal escaping the dispatch means efrit's own
-              ;; machinery failed, not the model's tool input — say so,
-              ;; or the model burns turns debugging efrit (ef-hn6).
-              (formatted-error (format "Error inside efrit's dispatch of %s (not caused by your tool input): %s. Do not debug efrit internals. Retry the tool call once; if the error persists, stop and report it to the user."
-                                       tool-name error-msg)))
-         (if is-interrupt
-             (efrit-log 'warn "%s %s: user interrupted tool execution"
-                        name session-id)
-           (efrit-log 'error "%s %s: %s" name session-id formatted-error))
-         (efrit-tool-result-fail formatted-error
-                                 (if is-interrupt 'interrupted 'error)))))))
+       (let ((formatted-error (format "Error inside efrit's dispatch of %s (not caused by your tool input): %s. Do not debug efrit internals. Retry the tool call once; if the error persists, stop and report it to the user."
+                                      tool-name (error-message-string err))))
+         (efrit-log 'error "%s %s: %s" name session-id formatted-error)
+         (efrit-tool-result-fail formatted-error 'error))))))
 
 (provide 'efrit-loop)
 

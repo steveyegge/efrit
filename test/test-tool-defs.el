@@ -45,6 +45,9 @@ and definition state, the sandbox off."
           (efrit-tool-defs--recent (make-hash-table :test 'equal))
           (efrit-tool-defs--noted (make-hash-table :test 'equal))
           (efrit-tool-defs--history nil)
+          (efrit-tool-defs--history-dirty nil)
+          (efrit-tool-defs--history-idle-timer nil)
+          (efrit-tool-defs-history-idle-seconds nil)
           (efrit-tool-defs-enabled t)
           (efrit-sandbox-enabled nil)
           (efrit-current-session-id "td-test"))
@@ -304,7 +307,9 @@ again; the within-session note also marks the history."
                 (efrit-tool-defs--recent (make-hash-table :test 'equal)))
             (should-not (efrit-tool-defs-watch "eval_sexp" (funcall eval-in "(vc-git-branch)")))
             (should-not (efrit-tool-defs-watch "shell_exec" (funcall shell-in "jira view ABC-1")))))
-        ;; the file is there, with shapes and session ids, no arguments
+        ;; the file is there after the turn's save, with shapes and
+        ;; session ids, no arguments
+        (efrit-tool-defs-history-save)
         (let ((text (with-temp-buffer (insert-file-contents (efrit-tool-defs-history-file)) (buffer-string))))
           (should (string-match-p "eval_sexp(vc-git-branch) → shell_exec(jira)" text))
           (should (string-match-p "morning-2" text))

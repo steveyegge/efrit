@@ -34,10 +34,22 @@
 ;; then pins the whole fingerprint under the host's name
 ;; (`pins.json'); every later connection must present the same
 ;; certificate.  A mismatch closes the connection before a byte of
-;; the handshake goes out.  The Network Security Manager is told to
-;; stand aside for these connections (`network-security-level' `low'
-;; around the open): it would ask about every self-signed
+;; the handshake goes out.  The Network Security Manager never sees
+;; these connections: it would ask about every self-signed
 ;; certificate, and we check the one thing that matters ourselves.
+;;
+;; The open is asynchronous (`efrit-sync-tls-open').  The TCP connect
+;; runs with `:nowait t', so an unreachable host (a VPN that is down)
+;; costs a timer, not the kernel's connect timeout with Emacs frozen.
+;; The TLS handshake itself runs from the sentinel's `open' event with
+;; `gnutls-negotiate' on the connected socket, not through Emacs's own
+;; asynchronous TLS (`:tls-parameters'): that path ends in
+;; `nsm-verify-connection' from C, at whatever `network-security-level'
+;; is global at that moment, which prompts about the self-signed
+;; certificate or, in a batch Emacs, refuses it.  The pin is checked in
+;; the same sentinel call, before the process reaches the caller: no
+;; filter is installed and nothing is sent until the certificate is
+;; the pinned one.
 ;;
 ;; Threat model, in short: a host's TLS listener is reachable by
 ;; whatever can reach the bind address.  Without the device key and a
@@ -52,12 +64,13 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'json)
+(require 'gnutls)
+(require 'puny)
 (require 'efrit-log)
 (require 'efrit-sync-wire)
 (require 'efrit-sync-auth)
 
 (declare-function gnutls-peer-status "gnutls.c" (proc))
-(defvar network-security-level)
 
 (defcustom efrit-sync-tls-bind nil
   "The address the TLS listener binds to; nil means no TLS listener.
@@ -79,6 +92,15 @@ address.  `0.0.0.0' and `::' (every interface) are refused."
 (defcustom efrit-sync-openssl-program "openssl"
   "The openssl used to make the host's self-signed certificate."
   :type 'string
+  :group 'efrit-sync)
+
+(defcustom efrit-sync-tls-connect-seconds 15
+  "Seconds a TLS open may take to reach a connected, verified socket.
+The clock starts when `efrit-sync-tls-open' is called and covers the
+TCP connect and the handshake.  A host that does not answer in this
+time fails like a refused one; the peer's reconnect backoff decides
+what happens next.  Raise it for a slow link, not for a down one."
+  :type 'number
   :group 'efrit-sync)
 
 (defconst efrit-sync-tls-fingerprint-prefix-length 16
@@ -280,30 +302,143 @@ constant-time, for the habit of it."
       (signal 'efrit-sync-protocol-error (list 'no-certificate "the peer sent no certificate")))
     (efrit-sync-tls-pem-fingerprint pem)))
 
-(defun efrit-sync-tls-open (host port &optional prefix)
-  "Open a TLS connection to HOST:PORT and check its certificate against the pin.
-PREFIX (from a pairing code) allows the first connection to pin.  The
-Network Security Manager is bypassed for this one open: the
-certificate is self-signed on purpose and checked here.  Returns the
-process, connected and verified, or signals."
+(cl-defstruct (efrit-sync-tls-attempt (:constructor efrit-sync-tls-attempt--make))
+  "One TLS open in flight, from `efrit-sync-tls-open' until a callback ran."
+  endpoint host prefix
+  process              ; the socket, ours until ON-OPEN takes it
+  deadline             ; when the connect clock runs out (a time value)
+  timer                ; the connect clock, or nil
+  on-open on-fail
+  (done nil))          ; a callback ran: the sentinel and the timer do nothing more
+
+(defconst efrit-sync-tls--poll-seconds 0.25
+  "How often the connect clock looks at a connecting socket.
+A lookup or a route failure leaves the process `failed' without a
+sentinel event (process.c sets the status and not the tick); the
+clock is what notices it.")
+
+(defun efrit-sync-tls--failed-process-text (process)
+  "What Emacs recorded about PROCESS's failure, for a message.
+The record is a string (a name lookup), an errno, or an error's data
+\(ERROR-SYMBOL STRING... . CONTACT): the strings are the message; the
+contact plist is not printed, its sentinel closes over the caller's
+state.  Call it only when the status is `failed': on a process still
+connecting `process-exit-status' reads past the end of the status
+list."
+  (let ((data (process-exit-status process)))
+    (cond ((stringp data) data)
+          ((consp data)
+           (let ((parts (if (symbolp (car data)) (cdr data) data)))
+             (if (stringp (car parts))
+                 (string-join (seq-take-while #'stringp parts) ": ")
+               (format "%s" (car data)))))
+          (t (format "%s" data)))))
+
+(cl-defun efrit-sync-tls-open (host port &key prefix on-open on-fail)
+  "Start a TLS connection to HOST:PORT; the verified process arrives in ON-OPEN.
+PREFIX (from a pairing code) allows the first connection to pin.
+Returns the process at once, still connecting.  Exactly one of the
+callbacks runs later, never inside this call: ON-OPEN with the
+process once the handshake is done and the certificate is the pinned
+one (nothing was sent on it, no filter is installed), or ON-FAIL with
+an error condition, a cons (SYMBOL . DATA) as `condition-case' binds
+it, after the process was deleted.  A connect that fails at once, a
+timeout (`efrit-sync-tls-connect-seconds'), a handshake error, a
+missing pin and a changed certificate all go through ON-FAIL.
+Signals only when this Emacs has no GnuTLS."
   (unless (gnutls-available-p)
     (error "efrit-sync: this Emacs has no GnuTLS; use the ssh transport"))
   (let* ((endpoint (format "%s:%d" host port))
-         (process (let ((network-security-level 'low))
-                    (open-network-stream (format "efrit-sync tls %s" endpoint) nil host port
-                                         :type 'tls :nowait nil :coding 'binary
-                                         :nogreeting t :nowait nil))))
-    (condition-case err
-        (progn
-          (unless (process-live-p process)
-            (signal 'efrit-sync-protocol-error (list 'connect "TLS connection failed")))
-          (let ((fp (efrit-sync-tls-peer-fingerprint process)))
-            (efrit-log 'info "efrit-sync: TLS to %s, certificate %s… (%s)" endpoint (substring fp 0 8)
-                       (efrit-sync-tls-check-pin endpoint fp prefix)))
-          process)
-      (error
-       (when (process-live-p process) (delete-process process))
-       (signal (car err) (cdr err))))))
+         (attempt (efrit-sync-tls-attempt--make :endpoint endpoint :host host :prefix prefix
+                                                :on-open on-open :on-fail on-fail))
+         (process (condition-case err
+                      (make-network-process :name (format "efrit-sync tls %s" endpoint)
+                                            :host (puny-encode-domain host) :service port
+                                            :nowait t :noquery t :coding 'binary
+                                            :sentinel (lambda (process event)
+                                                        (efrit-sync-tls--sentinel attempt process event)))
+                    (error (efrit-sync-tls--fail-later attempt err) nil))))
+    (when process
+      (setf (efrit-sync-tls-attempt-process attempt) process
+            (efrit-sync-tls-attempt-deadline attempt) (time-add (current-time) efrit-sync-tls-connect-seconds)
+            (efrit-sync-tls-attempt-timer attempt)
+            (run-with-timer efrit-sync-tls--poll-seconds efrit-sync-tls--poll-seconds
+                            #'efrit-sync-tls--tick attempt)))
+    process))
+
+(defun efrit-sync-tls--settle (attempt)
+  "ATTEMPT reached its outcome: stop the clock and keep the other path from reporting."
+  (setf (efrit-sync-tls-attempt-done attempt) t)
+  (when (timerp (efrit-sync-tls-attempt-timer attempt))
+    (cancel-timer (efrit-sync-tls-attempt-timer attempt)))
+  (setf (efrit-sync-tls-attempt-timer attempt) nil))
+
+(defun efrit-sync-tls--fail (attempt err)
+  "ATTEMPT failed with ERR: delete its socket, then tell ON-FAIL.
+Nothing was ever sent on the socket; the caller never saw it."
+  (unless (efrit-sync-tls-attempt-done attempt)
+    (efrit-sync-tls--settle attempt)
+    ;; deleted even when already dead: a `failed' process stays in
+    ;; `process-list' until something deletes it
+    (let ((process (efrit-sync-tls-attempt-process attempt)))
+      (when (processp process)
+        (set-process-sentinel process nil)
+        (delete-process process)))
+    (when-let* ((fn (efrit-sync-tls-attempt-on-fail attempt)))
+      (funcall fn err))))
+
+(defun efrit-sync-tls--fail-later (attempt err)
+  "Report ERR for ATTEMPT from a timer: a result never arrives inside the open call."
+  (run-with-timer 0 nil #'efrit-sync-tls--fail attempt err))
+
+(defun efrit-sync-tls--tick (attempt)
+  "The connect clock of ATTEMPT: a socket Emacs failed without a sentinel
+event is reported now; one still connecting past the deadline is a
+timeout.  A socket already deleted was closed by its caller (a
+disconnect while connecting); that is not ours to report."
+  (let ((process (efrit-sync-tls-attempt-process attempt))
+        (endpoint (efrit-sync-tls-attempt-endpoint attempt)))
+    (cond
+     ((efrit-sync-tls-attempt-done attempt) nil)
+     ((eq (process-status process) 'failed)
+      (efrit-sync-tls--fail attempt (list 'efrit-sync-protocol-error 'connect endpoint
+                                          (format "connection failed: %s"
+                                                  (efrit-sync-tls--failed-process-text process)))))
+     ((not (process-live-p process)) (efrit-sync-tls--settle attempt))
+     ((time-less-p (efrit-sync-tls-attempt-deadline attempt) (current-time))
+      (efrit-sync-tls--fail attempt (list 'efrit-sync-protocol-error 'connect-timeout endpoint
+                                          (format "no connection in %s s" efrit-sync-tls-connect-seconds)))))))
+
+(defun efrit-sync-tls--sentinel (attempt process event)
+  "The connect stage of ATTEMPT ended: `open' starts the handshake, anything else fails.
+Emacs reports a refused or unreachable host here as `failed with code N'."
+  (cond
+   ((efrit-sync-tls-attempt-done attempt) nil)
+   ((string-prefix-p "open" event) (efrit-sync-tls--verify attempt process))
+   (t (efrit-sync-tls--fail attempt (list 'efrit-sync-protocol-error 'connect
+                                          (efrit-sync-tls-attempt-endpoint attempt)
+                                          (format "connection failed: %s" (string-trim event)))))))
+
+(defun efrit-sync-tls--verify (attempt process)
+  "PROCESS is connected: negotiate TLS, check the pin, hand PROCESS to ON-OPEN.
+The handshake is synchronous on the connected socket (a few round
+trips); see the commentary for why Emacs's asynchronous TLS is not
+used.  Every failure deletes PROCESS before ON-FAIL hears of it."
+  (let* ((endpoint (efrit-sync-tls-attempt-endpoint attempt))
+         (verified
+          (condition-case err
+              (progn
+                (gnutls-negotiate :process process :type 'gnutls-x509pki
+                                  :hostname (puny-encode-domain (efrit-sync-tls-attempt-host attempt)))
+                (let ((fp (efrit-sync-tls-peer-fingerprint process)))
+                  (efrit-log 'info "efrit-sync: TLS to %s, certificate %s… (%s)" endpoint (substring fp 0 8)
+                             (efrit-sync-tls-check-pin endpoint fp (efrit-sync-tls-attempt-prefix attempt))))
+                t)
+            (error (efrit-sync-tls--fail attempt err) nil))))
+    (when verified
+      (efrit-sync-tls--settle attempt)
+      (when-let* ((fn (efrit-sync-tls-attempt-on-open attempt)))
+        (funcall fn process)))))
 
 (provide 'efrit-sync-tls)
 

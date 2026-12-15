@@ -92,21 +92,27 @@ exists, and the session's checkbox is on (`efrit-approval-advisor-p')."
            (efrit-approval-advisor-wanted-p))))
 
 (defun efrit-review-advisor-format (answers err)
-  "The [ADVISOR …] line for one call from ANSWERS, or from ERR when it failed."
-  (cond
-   (err (format "[ADVISOR: unavailable (%s)]" err))
-   (t (let* ((asked (efrit-decisions-answer answers "asked"))
-             (risk (efrit-decisions-answer answers "risk"))
-             (p (alist-get 'probability asked))
-             (level (alist-get 'level risk))
-             (score (alist-get 'score risk)))
-        (format "[ADVISOR: asked %.2f, risk %s %.1f%s]"
-                (or p 0) (or level "?") (or score 0)
-                (cond ((and p (< p 0.3) level (member level '("medium" "high")))
-                       " — the request does not seem to cover this and it could hurt; look closely")
-                      ((and p (< p 0.3)) " — the request does not seem to cover this")
-                      ((and level (equal level "high")) " — high potential harm")
-                      (t "")))))))
+  "The [ADVISOR …] line for one call from ANSWERS, or from ERR when it failed.
+A probability or score that is not a number (the backend's null)
+reads as 0 and a level that is not a string as unknown.  An answer
+the format still cannot read yields an unavailable line: the line is
+owed to the caller, which otherwise waits out its timer for nothing."
+  (condition-case e
+      (cond
+       (err (format "[ADVISOR: unavailable (%s)]" err))
+       (t (let* ((asked (efrit-decisions-answer answers "asked"))
+                 (risk (efrit-decisions-answer answers "risk"))
+                 (p (let ((v (alist-get 'probability asked))) (and (numberp v) v)))
+                 (level (let ((v (alist-get 'level risk))) (and (stringp v) v)))
+                 (score (let ((v (alist-get 'score risk))) (and (numberp v) v))))
+            (format "[ADVISOR: asked %.2f, risk %s %.1f%s]"
+                    (or p 0) (or level "?") (or score 0)
+                    (cond ((and p (< p 0.3) level (member level '("medium" "high")))
+                           " — the request does not seem to cover this and it could hurt; look closely")
+                          ((and p (< p 0.3)) " — the request does not seem to cover this")
+                          ((and level (equal level "high")) " — high potential harm")
+                          (t ""))))))
+    (error (format "[ADVISOR: unavailable (%s)]" (error-message-string e)))))
 
 (defun efrit-review-advisor-ask (intent standing call-texts callback)
   "Ask the advisor about each of CALL-TEXTS; CALLBACK gets one line per call.

@@ -35,7 +35,6 @@
 ;; 4. A simplified tool dispatching system
 
 (require 'efrit-common)
-;; 5. Support for both <elisp>...</elisp> syntax and traditional tools
 ;;
 ;; The design follows the principle that Emacs is already designed for
 ;; programmatic manipulation via Elisp, so Efrit leverages that power
@@ -168,17 +167,6 @@ Signals an error if rate limit would be exceeded."
   (setq efrit-tools--total-call-count (1+ efrit-tools--total-call-count))
   (when (string= tool-name "eval_sexp")
     (setq efrit-tools--eval-count (1+ efrit-tools--eval-count))))
-
-;;; Utility functions
-
-(defun efrit-tools--elisp-results-or-empty (result)
-  "Return an empty string for nil or blank RESULT, otherwise format it."
-  (if (or (null result) 
-          (equal result "") 
-          (equal result "nil")
-          (and (stringp result) (string-empty-p (string-trim result))))
-      ""
-    (format "%S" result)))
 
 ;;; Core Elisp Evaluation
 
@@ -646,68 +634,6 @@ to better understand the environment and generate appropriate Elisp code."
         (json-encode context-data))
     (error
      (json-encode (list :error (format "Context gathering failed: %s" (error-message-string err)))))))
-
-;;; Tool Extraction
-
-(defun efrit-tools-extract-tools-from-response (text)
-  "Extract and process tool calls from assistant response TEXT.
-
-This function parses the response text, looking for Elisp code blocks,
-executes them, and replaces them with their results. It handles:
-
-1. Elisp evaluation: <elisp>ELISP_CODE</elisp>
-
-The function processes all code blocks in the text, evaluates them,
-and embeds their results in the response.
-
-If any errors occur during extraction or execution, they are caught and
-properly formatted in the result text.
-
-Return:
-  A cons cell (PROCESSED-TEXT . RESULTS) where:
-  - PROCESSED-TEXT is the original text with tool calls replaced by results
-  - RESULTS is a list of all tool execution results in order of appearance
-
-Arguments:
-  TEXT - The text containing Elisp code blocks and/or tool calls to process."
-  (unless (stringp text)
-    (error "Response text must be a string"))
-  
-  (let ((results nil)
-        (processed-text (or text ""))
-        (elisp-regex "<elisp>\\([\\s\\S]+?\\)</elisp>"))
-    
-    (condition-case-unless-debug extraction-err
-        (progn
-          ;; Process Elisp evaluation requests
-          (while (string-match elisp-regex processed-text)
-            (let* ((elisp-code (match-string 1 processed-text))
-                   (call-start (match-beginning 0))
-                   (call-end (match-end 0))
-                   (result (condition-case eval-err
-                               (efrit-tools-eval-sexp elisp-code)
-                             (error
-                              (format "Error in Elisp evaluation: %s"
-                                     (error-message-string eval-err))))))
-              
-              ;; Add result to the list
-              (push result results)
-              
-              ;; Replace the Elisp call with its result in the text
-              (setq processed-text
-                    (concat (substring processed-text 0 call-start)
-                            (efrit-tools--elisp-results-or-empty result)
-                            (substring processed-text call-end))))))
-      
-      ;; Handle extraction errors
-      (error 
-       (message "Error extracting tools: %s" (or (error-message-string extraction-err) "Unknown error"))
-       (setq processed-text (concat processed-text 
-                                  "\n[Error processing tool calls: " 
-                                  (or (error-message-string extraction-err) "Unknown error") "]"))))
-    
-    ;; Return both the processed text and results
-    (cons processed-text (nreverse results))))
 
 ;;; Pure Tools for Claude to Use Explicitly
 

@@ -302,8 +302,8 @@ the third failed read moves it aside."
 false) as for `:json-false'; it listed replaced notes on an explicit
 false."
   (test-adv-f--with-notes
-    (efrit-notes-add "first" "old text")
-    (efrit-notes-add "second" "new text" "fact" '(1))
+    (let ((first (efrit-notes-add "first" "old text")))
+      (efrit-notes-add "second" "new text" "fact" (list (plist-get first :id))))
     (dolist (false '(:false :json-false nil "false"))
       (let ((out (efrit-notes-handle-notes (list (cons "all" false)))))
         (should (string-match-p "second" out))

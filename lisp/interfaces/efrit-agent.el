@@ -64,14 +64,20 @@
 (require 'efrit-tool-decisions)
 (require 'efrit-timers)
 (efrit-timers-ensure-tools)
-;; timers saved by an earlier Emacs fire at the next look
+;; At load on purpose, not in `efrit-agent--ensure-global-hooks': a
+;; timer saved by an earlier Emacs must fire in this one before any
+;; agent buffer exists (`efrit-agent-start-timer-turn' resumes the
+;; saved session into a new buffer).  Only one file read when no
+;; timer is pending; the poll starts only when one is.
 (efrit-timers-ensure-poll)
 (require 'efrit-notes)
 (efrit-notes-ensure-tools)
 (require 'efrit-handoff)   ; /handoff, /fork
 (require 'efrit-magit)
-;; the recorder costs nothing until an error happens; on by default so
-;; "why did that fail?" has an answer
+;; At load on purpose, not in `efrit-agent--ensure-global-hooks': the
+;; recorder must hold the errors that happen before any agent buffer
+;; exists, which is what `efrit-investigate-exception' and
+;; get_last_error read.  It costs nothing until an error happens.
 (efrit-last-error-mode 1)
 (require 'efrit-repl-loop)
 (require 'efrit-choice)   ; efrit-resume--choose-directory
@@ -404,19 +410,51 @@ functions are replaced instead, and `jit-lock' gets nothing to run."
   (unless (derived-mode-p 'efrit-agent-mode)
     (apply fn args)))
 
-(advice-add 'jit-lock-register :around #'efrit-agent--no-jit-lock-functions)
-
 (defun efrit-agent--disarm-font-lock-when-enabled ()
   "On `font-lock-mode-hook': an agent buffer stays without fontification."
   (when (and font-lock-mode (derived-mode-p 'efrit-agent-mode))
     (efrit-agent--disarm-font-lock)))
 
-(add-hook 'font-lock-mode-hook #'efrit-agent--disarm-font-lock-when-enabled)
-
 ;; Buffers alive across a reload
 (dolist (b (buffer-list))
   (when (and (buffer-live-p b) (eq (buffer-local-value 'major-mode b) 'efrit-agent-mode))
     (with-current-buffer b (efrit-agent--disarm-font-lock))))
+
+;;; Global hooks and advice the agent buffers need
+;;
+;; Installed by the first `efrit-agent-mode', not by `require': every
+;; entry acts only inside an agent buffer or on the set of agent
+;; buffers, so an Emacs that loads efrit and never opens one carries
+;; nothing on its global hooks.  `efrit-timers-ensure-poll' and
+;; `efrit-last-error-mode' stay at load (see the comments at the top of
+;; this file): both must work before an agent buffer exists.
+
+(declare-function efrit-agent--rechop-on-resize "efrit-agent-tools" (frame))
+(declare-function efrit-agent-paste--around-yank "efrit-agent-mentions" (orig &rest args))
+
+(defun efrit-agent--ensure-global-hooks ()
+  "Install the global hooks and advice the agent buffers rely on; a second call changes nothing.
+The font-lock defeat (`efrit-agent--disarm-font-lock'), the row re-cut
+on window changes (`efrit-agent--rechop-on-resize'), image paste over
+`yank' (`efrit-agent-paste--around-yank') and the attention ring
+\(`efrit-agent-ring-install')."
+  (advice-add 'jit-lock-register :around #'efrit-agent--no-jit-lock-functions)
+  (add-hook 'font-lock-mode-hook #'efrit-agent--disarm-font-lock-when-enabled)
+  (add-hook 'window-size-change-functions #'efrit-agent--rechop-on-resize)
+  (add-hook 'window-buffer-change-functions #'efrit-agent--rechop-on-resize)
+  (advice-add 'yank :around #'efrit-agent-paste--around-yank)
+  (efrit-agent-ring-install))
+
+(defun efrit-agent--disable-global-hooks ()
+  "Undo `efrit-agent--ensure-global-hooks'.
+Live agent buffers keep working but stop re-cutting rows, pasting
+images and tracking attention until the next `efrit-agent-mode'."
+  (advice-remove 'jit-lock-register #'efrit-agent--no-jit-lock-functions)
+  (remove-hook 'font-lock-mode-hook #'efrit-agent--disarm-font-lock-when-enabled)
+  (remove-hook 'window-size-change-functions #'efrit-agent--rechop-on-resize)
+  (remove-hook 'window-buffer-change-functions #'efrit-agent--rechop-on-resize)
+  (advice-remove 'yank #'efrit-agent-paste--around-yank)
+  (efrit-agent-ring-uninstall))
 
 (define-derived-mode efrit-agent-mode text-mode "Efrit-Agent"
   "Major mode for Efrit agentic session display.
@@ -459,6 +497,12 @@ Status is shown in the header-line at top of window.
                                         (efrit-agent-settings-mode-line))))
   ;; Initialize state
   (setq efrit-agent--expanded-items (make-hash-table :test 'equal))
+  ;; global hooks and advice, session hooks, the metrics timer, the
+  ;; persisted context and the header refresh come in with the first
+  ;; agent buffer, not with `require'
+  (efrit-agent--ensure-global-hooks)
+  (efrit-session-ensure)
+  (efrit-context-refresh-ensure)
   ;; Folded tool bodies are `invisible' text; let ellipses off and
   ;; make isearch honour `search-invisible' over them
   (add-to-invisibility-spec 'efrit-tool-body)
@@ -768,6 +812,7 @@ the saved one no longer exists, nothing is asked."
                      :label "where a resumed session works")))
         (if (stringp answer) answer (user-error "Resume cancelled")))))))
 
+;;;###autoload
 (defun efrit-resume-session (session-id)
   "Resume session with SESSION-ID in a new agent buffer.
 The buffer the command was given in is left as it is (tzz,
@@ -844,23 +889,13 @@ refreshed; a full render destroyed the transcript (ef-7t0)."
   (efrit-agent--refresh-status-line)
   (force-mode-line-update))
 
-(defun efrit-agent--turn-starts ()
-  "Positions where user turns start, in buffer order."
-  ;; Two user lines in a row share `efrit-type', so the run boundary
-  ;; is the message id, not the type
-  (let ((starts nil) (pos (point-min)))
-    (while (setq pos (text-property-any pos (point-max) 'efrit-type 'user-message))
-      (push pos starts)
-      (setq pos (or (next-single-property-change pos 'efrit-id) (point-max))))
-    (nreverse starts)))
-
 (defun efrit-agent-narrow-to-turns (count)
   "Narrow the buffer to the last COUNT turns (prefix argument, default 1).
 A turn is a user line and everything after it up to the next one;
 the input stays visible.  `efrit-agent-widen' undoes it."
   (interactive "p")
   (widen)
-  (let* ((starts (efrit-agent--turn-starts))
+  (let* ((starts (efrit-agent-turn-starts))
          (n (max 1 (or count 1)))
          (start (or (nth (max 0 (- (length starts) n)) starts) (point-min))))
     (unless starts (user-error "No turns yet"))

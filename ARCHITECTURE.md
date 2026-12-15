@@ -377,8 +377,8 @@ lisp/
 
 **Non-circular Dependencies** (use top-level requires):
 - `efrit-do-handlers` requires `efrit-session`, `efrit-progress` (moved from lazy)
-- `efrit-agent-tools` requires `efrit-do` (moved from lazy)  
-- `efrit-ui-progress` requires `efrit-do` (moved from lazy)
+- `efrit-agent-tools` requires `efrit-do-dispatch` (moved from lazy)
+- `efrit-do`, `efrit-do-async-loop` and `efrit-executor` require `efrit-progress` (core/efrit-progress.el requires no interface module)
 
 ### Lazy vs Top-Level Requires
 - **Top-level**: Standard pattern, declare functions that are called in function bodies

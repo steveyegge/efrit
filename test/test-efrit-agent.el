@@ -1728,7 +1728,7 @@ idle; when busy it is queued with an optional trailer."
     (efrit-agent--setup-regions)
     (dolist (q '("first" "second" "third"))
       (efrit-agent--add-user-message q))
-    (should (= 3 (length (efrit-agent--turn-starts))))
+    (should (= 3 (length (efrit-agent-turn-starts))))
     (efrit-agent-narrow-to-turns 1)
     (should (buffer-narrowed-p))
     (let ((visible (buffer-substring-no-properties (point-min) (point-max))))
@@ -1858,13 +1858,13 @@ and kept when it fails."
       ;; history rewound to before the old pair, then the question re-added
       (should (= 1 (length (efrit-repl-session-api-messages session))))
       ;; transcript: old exchange still there plus the new user line
-      (should (= 2 (length (efrit-agent--turn-starts))))
+      (should (= 2 (length (efrit-agent-turn-starts))))
       (should (string-match-p "old answer" (buffer-string)))
       ;; a failed turn keeps it: both user lines stay
       (efrit-agent--on-turn-complete session "api-error")
       (should (string-match-p "old answer" (buffer-string)))
       (should-not efrit-agent--regenerate)
-      (should (= 2 (length (efrit-agent--turn-starts))))
+      (should (= 2 (length (efrit-agent-turn-starts))))
       ;; a fresh exchange, regenerated with success: only it is replaced
       (efrit-repl-session-add-assistant-message session "second answer")
       (efrit-agent--append-to-conversation "second answer\n" '(efrit-type claude-message efrit-id "m2"))
@@ -1874,7 +1874,7 @@ and kept when it fails."
       (efrit-agent--on-turn-complete session "end_turn")
       (should-not (string-match-p "second answer" (buffer-string)))
       (should (string-match-p "old answer" (buffer-string)))
-      (should (= 2 (length (efrit-agent--turn-starts)))))))
+      (should (= 2 (length (efrit-agent-turn-starts)))))))
 
 (ert-deftest test-efrit-agent-user-turn-keeps-prefix-and-text-faces ()
   "The user block background is layered under the prompt/text faces, not over them."

@@ -444,8 +444,24 @@ found by the agent itself).  Nothing to do when no agent is on screen."
     (setq efrit-context--refresh-timer
           (run-with-idle-timer efrit-context-refresh-idle-seconds nil #'efrit-context--refresh-headers))))
 
-(remove-hook 'post-command-hook #'efrit-context--refresh-headers)
-(add-hook 'post-command-hook #'efrit-context--schedule-refresh)
+(defun efrit-context-refresh-ensure ()
+  "Put the header refresh on the global `post-command-hook'; a second call changes nothing.
+Called when an agent buffer is set up, not at load: the refresh has
+nothing to do until an agent is on screen, and a `require' or a
+reload must not add to the hook of every buffer."
+  ;; from a buffer whose `post-command-hook' is local without the `t'
+  ;; marker, `add-hook' with LOCAL nil would still add to the local value
+  (with-temp-buffer
+    (add-hook 'post-command-hook #'efrit-context--schedule-refresh)))
+
+(defun efrit-context-refresh-disable ()
+  "Take the header refresh off `post-command-hook' and cancel a pending refresh."
+  (with-temp-buffer
+    (remove-hook 'post-command-hook #'efrit-context--schedule-refresh))
+  (when (timerp efrit-context--refresh-timer)
+    (cancel-timer efrit-context--refresh-timer))
+  (setq efrit-context--refresh-timer nil))
+
 (declare-function efrit-agent-buffers "efrit-agent-core")
 
 (defun efrit-context-target-outside-root-p (&optional target root)

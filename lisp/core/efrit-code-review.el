@@ -908,7 +908,8 @@ Read by `efrit-code-review-promote-after-commit'.")
     (when (efrit-code-review--write-text root (efrit-code-review-scope-hash scope) text)
       (when (eq (efrit-code-review-scope-kind scope) 'staged)
         (setf (alist-get root efrit-code-review--last-staged nil nil #'equal)
-              (cons (efrit-code-review-scope-hash scope) text)))
+              (cons (efrit-code-review-scope-hash scope) text))
+        (efrit-code-review--sync-commit-hooks))
       t)))
 
 (defun efrit-code-review--parse-saved (scope text)
@@ -967,6 +968,7 @@ an amend) gets no note, and a message says so."
          ((equal commit-hash (car entry))
           (setq efrit-code-review--last-staged
                 (assoc-delete-all root efrit-code-review--last-staged #'equal))
+          (efrit-code-review--sync-commit-hooks)
           (if (efrit-code-review--notes-add root "HEAD" (cdr entry))
               (message "efrit: the code review is now a note on %s"
                        (truncate-string-to-width (or (efrit-code-review--git root "rev-parse" "HEAD") "?") 10))
@@ -975,10 +977,22 @@ an amend) gets no note, and a message says so."
           ;; keep the entry: the user may amend into the reviewed content
           (message "efrit: the commit differs from the reviewed staged changes; review note not attached")))))))
 
-(add-hook 'vc-checkin-hook #'efrit-code-review-promote-after-commit)
+(defun efrit-code-review--sync-commit-hooks ()
+  "Keep `efrit-code-review-promote-after-commit' on the commit hooks only while a staged review waits.
+On `vc-checkin-hook' and, when Magit is loaded, `magit-post-commit-hook';
+both are added when `efrit-code-review-save' records a staged review
+and removed when the last entry of `efrit-code-review--last-staged'
+is promoted, so a `require' of this file installs nothing."
+  (let ((hooks (cons 'vc-checkin-hook
+                     (and (boundp 'magit-post-commit-hook) '(magit-post-commit-hook)))))
+    (dolist (hook hooks)
+      (if efrit-code-review--last-staged
+          (add-hook hook #'efrit-code-review-promote-after-commit)
+        (remove-hook hook #'efrit-code-review-promote-after-commit)))))
+
+;; Magit loaded after the review was saved: its hook joins then.
 (with-eval-after-load 'magit
-  (when (boundp 'magit-post-commit-hook)
-    (add-hook 'magit-post-commit-hook #'efrit-code-review-promote-after-commit)))
+  (efrit-code-review--sync-commit-hooks))
 
 (provide 'efrit-code-review)
 

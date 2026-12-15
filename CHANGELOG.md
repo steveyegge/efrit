@@ -28,6 +28,136 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.38.0] - 2026-12-15
+
+Item 9 of the 2026-12 adversarial review: the fixers' skipped
+optionals and the unassigned findings (B9.1 to B9.35).
+
+### Security
+- The reviewer's verdict is the JSON object that opens its answer
+  (whitespace or one code fence before it); prose first, or an approve
+  followed by an object that rejects, counts as no verdict and
+  `efrit-review-on-failure` decides. A reject that opens the answer
+  stands whatever follows it.
+- The reviewer's confidence travels inside its verdict
+  (`efrit-review-verdict`, `efrit-review-vouch`); `efrit-review--last-vouch`
+  is gone, so one batch's vouch is never read for another batch or
+  session. The "emacs: testing" vouch is honoured only at an approval
+  level where the reviewer may vouch, and an external Emacs it lets
+  through is asked about every time: no standing `shell` grant (the
+  `auto` level's default) runs it unseen.
+- The sandbox check is twelve rules in one ordered list
+  (`efrit-sandbox-check-rules`), each a function that returns a verdict;
+  the order and each rule are covered by tests. No decision changed.
+- The sandbox prompt for load_project_file, run_ert, reproduce_command
+  and probe_command names that tool, not eval_sexp; a form edited at
+  the prompt runs for the tool that asked.
+- search_content (Elisp fallback) and buffer_scan refuse a regexp that
+  nests a quantifier (`\(a*\)*`, `a+\{2,\}`) and match other patterns
+  one line at a time, so the time budget can stop a slow pattern inside
+  one file; a pattern that can match a newline still searches across
+  lines.
+- get_last_error returns the backtrace frames at the signal (function
+  names only, never argument values) on Emacs 30+; `debug-on-error` and
+  `debugger` are left alone.
+- Tool inputs: a wrong type, a missing or null required member inside
+  todos[], changes[], stubs[] or annotations[] is a tool error that
+  names the member instead of an internal error; a whole float stands
+  for an integer there too; a null optional member is absent.
+
+### Added
+- The sandbox menu's `e`, `?`, `y` and `b` work on the whole form when
+  the detail was cut; the heading keeps the cut form; the in-menu
+  details view is capped at `efrit-sandbox-ui-details-view-lines` (60)
+  and points at `b`.
+- Reconnect gives up on a request that fails
+  `efrit-reconnect-waiting-max-failures` (10) times in a row while
+  waiting with the endpoint answering its probe; the turn ends with the
+  error instead of re-sending the conversation forever, in unattended
+  mode too. A probe that finds the endpoint down starts the count over.
+- Timer and note ids are strings unique per Emacs process
+  (`#k3x9a-7`), so two Emacsen sharing timers.json or notes.json never
+  mint the same id and drop each other's entry; old numeric ids stay
+  valid; `cancel_timer`'s `id` and `note`'s `replaces` take strings.
+- The cross-session routine history (tool-patterns.json) is written
+  once when a turn ends, when Emacs exits, or after
+  `efrit-tool-defs-history-idle-seconds` (30), instead of at every new
+  call shape; a save merges what another Emacs wrote; at most
+  `efrit-tool-defs-history-max-roots` (20) projects are kept.
+- The undo directory drops entries untouched for
+  `efrit-undo-edit-max-age-days` (default 30) at each registered edit.
+- `@` file completion lists new files after
+  `efrit-agent-mention-files-cache-seconds` (default 5), with company
+  and corfu too; the `completion-in-region-mode-hook` entry is gone.
+- The session diff computes each file's diff once and reuses it while
+  the file, its visiting buffer and (under version control) HEAD stand
+  still; a file outside version control larger than
+  `efrit-session-diff-max-snapshot-bytes` (256 kB) is tracked without a
+  copy of its text and named as too large to diff.
+- The efrit-sync TLS peer connects without freezing Emacs: an
+  unreachable or down host fails on `efrit-sync-tls-connect-seconds`
+  (15 s) or at once when the kernel or the resolver says so, and the
+  reconnect backoff takes it from there; the certificate pin is checked
+  before any byte goes out. The WebSocket client (T3) opens
+  asynchronously; `efrit-websocket-connect-timeout` now covers the TCP
+  connect and TLS as well as the upgrade, and a refused or unreachable
+  host reaches ON-ERROR and ON-CLOSE instead of blocking.
+- The live harness pairs its peer under an identity of its own
+  (`efrit-live-<time>`); `2.3-host` records the device that took the
+  run's code from the host's peer records and fails when none did, so
+  `2.10-host` can no longer revoke a device you still use.
+- The drive's "No grant leaked outside the project" step diffs the
+  whole session grant table against a snapshot taken before section 2,
+  so a grant filed under another checkout is caught.
+- One rule for where a turn starts (`efrit-agent-turn-starts`), shared
+  by narrowing, turn folding and the attention ring: a queued or steer
+  line drawn right after a turn counts as its own turn everywhere.
+
+### Changed
+- Requiring efrit-agent, efrit-do, efrit-session, efrit-session-metrics
+  or efrit-context-sources no longer installs hooks, advice or timers
+  or reads the context files; the first agent buffer and efrit-do's
+  first command do (`efrit-agent--ensure-global-hooks`,
+  `efrit-session-ensure`, `efrit-context-refresh-ensure`, each with a
+  disable). `efrit-last-error-mode` and the timer poll stay on at load
+  on purpose. efrit-do reads the persisted context once per Emacs
+  instead of once per command.
+- The code-review commit hook is on `vc-checkin-hook` and
+  `magit-post-commit-hook` only while a staged review waits for its
+  commit.
+- `efrit-do-next` runs the next queued command through `efrit-do`;
+  while a session runs it leaves the queue alone and says so.
+- `efrit-resume-session` is the agent command only, autoloaded from
+  efrit-agent; the efrit-do transcript browser's command is
+  `efrit-do-resume-session`.
+- The streaming transport collects text, thinking and tool-input deltas
+  per block and joins them once; a 200 kB answer in 10 000 deltas costs
+  about 0.08 s of filter time instead of about 0.7 s (measured in the
+  sandbox with `benchmark-run`).
+- Dead code parked under attic/: the efrit-do session-history browser,
+  the queue's legacy processing hooks, efrit-do's load-time context
+  setup, the efrit-common path validators, the `<elisp>` block
+  extractor, three session leftovers and the todo-workflow script.
+  test/README.md describes the current suite; ARCHITECTURE.md's
+  dependency list matches the code.
+
+### Fixed
+- A synced peer buffer redraws a message where it was, so a steer echo,
+  a note or a tool row that arrived after it stays below it, and
+  streaming updates no longer leave blank lines behind.
+- A T3 connect that is refused, unreachable or fails its handshake now
+  ends with "connection closed" instead of staying on "connecting";
+  reconnecting no longer reports the old socket's close as a failure.
+- A tool dispatch error whose message contains "Quit" is an error
+  result; only a real C-g ends the turn as interrupted.
+- The advisor line survives a null probability, score or level from the
+  decision backend; an answer it cannot read yields
+  `[ADVISOR: unavailable (…)]` instead of no line and a 3 s wait.
+- Timer turns with per-writer ids count toward `efrit-timers-chain-max`;
+  the diagnose popup's "Last Emacs error" row shows the error text;
+  `1.4a` prints the string timer id; info_lookup's `exact` and
+  buffer_info's `commands` read false however the transport wrote it.
+
 ## [0.37.0] - 2026-12-14
 
 The open items of the 2026-12 adversarial review, items 1 to 8.

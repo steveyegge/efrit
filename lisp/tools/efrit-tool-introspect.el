@@ -561,6 +561,79 @@ separate decision (see the description).  Local entries come first."
          (and (> (length entries) max)
               (list (format "%d more not shown (max %d); pass pattern to narrow" (- (length entries) max) max))))))))
 
+;;;; Model-supplied regexps
+
+;; A regexp from the model runs in the C matcher, where neither a
+;; `with-timeout' timer nor a wall-clock check between files can stop
+;; it.  Two guards, shared with the Elisp fallback of search_content:
+;; the two nested-quantifier shapes that backtrack exponentially are
+;; refused, and every other pattern is matched one line at a time, so
+;; a slow pattern over a big buffer returns to Lisp after each line,
+;; where a deadline can end it.  A pattern that can match a newline
+;; keeps the unbounded search; the line bound would silently drop its
+;; matches.
+
+(defconst efrit-tool-introspect--nested-quantifier-regexp
+  (rx (not (any ?\\)) (any ?* ?+) ?\\ (or (seq ?\) (any ?* ?+)) ?{))
+  "Matches a quantified group that is quantified again, or a quantifier
+followed by an interval: `\\(a*\\)*' and `a+\\{2,\\}'.  Only these two
+shapes: a wider net refuses ordinary patterns.  An escaped `\\*' before
+the group close is a literal star, not a quantifier.")
+
+(defconst efrit-tool-introspect--newline-regexp-markers
+  '("\n" "\\n" "\\s-" "\\s " "\\W" "[^" "[:space:]" "\\'")
+  "Substrings of a regexp that can match or anchor at a newline.
+A pattern holding one of them is searched without a line bound.")
+
+(defun efrit-tool-introspect-regexp-spans-lines-p (regexp)
+  "Non-nil when REGEXP can match across a line end.
+Decided by `efrit-tool-introspect--newline-regexp-markers'."
+  (seq-some (lambda (marker) (string-search marker regexp))
+            efrit-tool-introspect--newline-regexp-markers))
+
+(defun efrit-tool-introspect-check-regexp (regexp)
+  "Signal `user-error' when REGEXP is invalid or nests a quantifier.
+Returns REGEXP otherwise."
+  (condition-case err (string-match-p regexp "")
+    (invalid-regexp (signal 'user-error (list (format "bad regexp: %s" (error-message-string err))))))
+  (when (string-match-p efrit-tool-introspect--nested-quantifier-regexp regexp)
+    (signal 'user-error
+            (list (format "regexp `%s' nests a quantifier (a \\(...*\\)* or *\\{ shape backtracks exponentially); rewrite it with one quantifier per group"
+                          regexp))))
+  regexp)
+
+(defun efrit-tool-introspect-re-search (regexp &optional from-end deadline)
+  "Search REGEXP from point like `re-search-forward', backward when FROM-END.
+Non-nil when found, with point after (before) the match and the match
+data set.  Unless `efrit-tool-introspect-regexp-spans-lines-p', each
+line is searched on its own with the line end (start) as the bound,
+and the search gives up, returning nil like no match, once the clock
+passes DEADLINE (a `float-time'); the caller tells the two apart by
+the clock."
+  (cond
+   ((efrit-tool-introspect-regexp-spans-lines-p regexp)
+    (if from-end (re-search-backward regexp nil t) (re-search-forward regexp nil t)))
+   (from-end
+    (let ((found nil) (more t))
+      (while (and (not found) more)
+        (if (re-search-backward regexp (line-beginning-position) t)
+            (setq found t)
+          (if (or (= (line-beginning-position) (point-min))
+                  (and deadline (> (float-time) deadline)))
+              (setq more nil)
+            (forward-line -1)
+            (end-of-line))))
+      found))
+   (t
+    (let ((found nil) (more t))
+      (while (and (not found) more (not (eobp)))
+        (if (re-search-forward regexp (line-end-position) t)
+            (setq found t)
+          (forward-line 1)
+          (when (and deadline (> (float-time) deadline))
+            (setq more nil))))
+      found))))
+
 ;;;; buffer_scan
 
 (defun efrit-tool-introspect--scan-one (buf regexp context max from-end)
@@ -572,7 +645,7 @@ separate decision (see the description).  Local entries come first."
         (let ((case-fold-search nil) (found nil) (n 0))
           (goto-char (if from-end (point-max) (point-min)))
           (while (and (< n max)
-                      (if from-end (re-search-backward regexp nil t) (re-search-forward regexp nil t)))
+                      (efrit-tool-introspect-re-search regexp from-end))
             (cl-incf n)
             (let* ((line (line-number-at-pos (match-beginning 0)))
                    (bol (save-excursion (goto-char (match-beginning 0)) (line-beginning-position)))
@@ -607,7 +680,10 @@ instead of `buffer'); context (lines each side, default 2); max
 \(under buffer_regexp, also scan buffers visiting remote files;
 default false: they are listed as skipped, by name, so the model can
 ask about one).  Hidden buffers (names starting with a space) are
-skipped under a pattern.  Each buffer passes the sandbox's buffer check."
+skipped under a pattern.  Each buffer passes the sandbox's buffer check.
+The pattern is matched one line at a time unless it can match a
+newline (see `efrit-tool-introspect-re-search'); a nested quantifier
+is refused (`efrit-tool-introspect-check-regexp')."
   (efrit-tool-execute buffer_scan args
     (let* ((regexp (or (alist-get 'pattern args) ""))
            (context (or (alist-get 'context args) 2))
@@ -630,8 +706,7 @@ skipped under a pattern.  Each buffer passes the sandbox's buffer check."
                       (list (efrit-tool-introspect--buffer (alist-get 'buffer args) "buffer_scan"))))
            (left max) (results nil) (skipped nil))
       (when (string-empty-p regexp) (signal 'user-error (list "pattern is required")))
-      (condition-case err (string-match-p regexp "")
-        (invalid-regexp (signal 'user-error (list (format "bad regexp: %s" (error-message-string err))))))
+      (efrit-tool-introspect-check-regexp regexp)
       (dolist (buf buffers)
         (when (> left 0)
           (if (condition-case nil (progn (efrit-sandbox-check-buffer buf "buffer_scan") t)

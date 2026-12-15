@@ -1,87 +1,54 @@
 # Efrit Test Suite
 
-## Core Tests
+## ERT suites (no API calls)
 
-### Primary Test Suite
-- **test-comprehensive.el** - Complete test suite covering all major functionality (36 tests)
-- **efrit-test-simple.sh** - Basic functionality smoke tests
-
-### Integration Tests (Real API Calls) 🔥
-- **test-api-dashboard-integration.sh** - API + Dashboard integration test with real API calls (parked under attic/test/ with the legacy dashboard)
-- **test-dashboard-integration-minimal.el** - Dashboard integration test (no API calls)
-- **efrit-basic-integration-test.el** - Basic integration scenarios
-- **efrit-integration-tests.el** - Original integration test suite
-- **run-integration-tests.sh** - Script to run original integration tests
-
-### Chat & Interactive Tests
-- **interactive-chat-test.el** - Interactive chat testing with instructions
-- **test-chat-minimal.el** - Minimal chat functionality test
-
-## Test Organization
-
-The test suite is organized into:
-
-1. **Smoke Tests**: Quick verification that basic functionality works
-2. **Unit Tests**: Testing individual components in isolation  
-3. **Integration Tests**: Testing component interactions
-4. **Performance Tests**: Validating performance characteristics
-5. **Production Readiness**: Code quality and standards validation
-
-## Running Tests
+Every `test/test-*.el` that contains an `ert-deftest` is an ERT suite.
+`lisp/dev/efrit-run-tests.el` runs each suite in its own batch Emacs,
+so state cannot leak between files:
 
 ```bash
-# Run basic smoke tests
-make test-simple
+# every suite, EFRIT_TEST_JOBS (default 4) at a time
+make test-unit
 
-# Run comprehensive test suite (no API calls)
-cd test && emacs --batch --no-init-file --load test-comprehensive.el
+# a selection
+make test-unit TEST_FILES="test/test-api.el test/test-vcs.el"
 
-# Run production validation
-cd test && emacs --batch --no-init-file --load test-final-validation.el
-
-# Run integration tests with REAL API calls (uses tokens!)
-cd test && ./run-integration-tests.sh               # Original integration tests
-
-# Quick integration check (minimal API usage)
-cd test && emacs --batch --no-init-file --load efrit-basic-integration-test.el
-
-# Dashboard integration test (no API calls)
-cd test && emacs --batch --no-init-file --load test-dashboard-integration-minimal.el
-
-# Interactive chat testing
-emacs -Q --load ./start-chat.el                     # NEW: Fixed chat with safety system
+# one suite by hand
+emacs -Q --batch -L lisp -L lisp/core -L lisp/support -L lisp/interfaces -L lisp/tools -L lisp/dev -L test \
+  -l ert -l test/test-api.el -f ert-run-tests-batch-and-exit
 ```
 
-## ⚠️ Integration Test Warning
+Suites use throwaway temporary directories and mock the network;
+none reads the user's init file, dotfiles or data directory.
 
-**Integration tests make real API calls and consume tokens!** 
+### Shared helpers and fixtures
 
-- Configure API key in `~/.authinfo` or `ANTHROPIC_API_KEY` environment variable
-- API + Dashboard integration test: ~1-2 API calls 
-- Original integration tests: ~3-5 API calls per test suite  
-- Always check API usage/billing after running integration tests
+- **efrit-test-sandbox-helpers.el**, **efrit-test-package-review-helpers.el** - helpers required by several suites (not suites themselves)
+- **fixtures/** - fake servers the sync, T3 and ACP suites start (`ws-echo-server.py`, `t3-fake-server.py`, `acp-fake-client.py`)
+- **scripts/** - fake `curl` and a fake streaming endpoint for the media, decisions and API-stream suites
 
-## Test Coverage
+### Other checks
 
-The test suite provides comprehensive coverage of:
+- **lint-toplevel.el** - definition forms swallowed by paren errors (`make lint-toplevel`, part of `make compile`)
+- **efrit-coverage.el** - coverage over testcover.el (`make coverage`, `make coverage-report`)
+- **efrit-test-simple.sh** - load and compile smoke test (`make test-simple`)
 
-### Unit/Component Tests (test-comprehensive.el)
-- ✅ Session tracking and metrics (100%)
-- ✅ Dashboard functionality (100%)  
-- ✅ Error handling scenarios (100%)
-- ✅ Performance characteristics (100%)
-- ✅ Cross-platform compatibility (100%)
-- ✅ Integration between components (100%)
-- **Total: 36/36 tests passing (100% pass rate)**
+## Integration tests (real API calls)
 
-### Integration Tests (Real API Calls)
-- ✅ API + Dashboard integration (session tracking, real API calls, dashboard updates)
-- ✅ Basic integration scenarios (API connection, context capture, async commands) 
-- ✅ Original integration test suite (multi-step sessions, queue processing, error handling)
-- ✅ Minimal dashboard integration (session tracking, dashboard display - no API calls)
-- **Total: 4 integration test scenarios covering end-to-end workflows**
+**These make real API calls and consume tokens.** Configure the API key
+in `~/.authinfo` or `ANTHROPIC_API_KEY` first and check usage after.
 
-### Coverage Summary
-- **Unit Tests**: 36 tests, 100% pass rate, 0 API calls
-- **Integration Tests**: 4 test scenarios, minimal API usage for validation
-- **Combined**: Complete coverage from unit → integration → production
+- **efrit-integration-tests.el** with **run-integration-tests.sh** - session flow end to end
+- **efrit-test-runner.el** with **efrit-test-specs.el** - declarative specs by tier (`make test-auto` runs tier 1, `make test-tier TIER=n`)
+
+## Parked tests
+
+Tests of parked code live under `attic/test/`, beside the code they
+test, outside every load path; the runner never picks them up. Each
+file puts `attic/` and the `lisp/` directories on `load-path` itself:
+
+```bash
+emacs -Q --batch -l attic/test/test-efrit-diff.el -f ert-run-tests-batch-and-exit
+```
+
+See `attic/README.md` for the list and the rules.

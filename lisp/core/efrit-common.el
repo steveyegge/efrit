@@ -97,16 +97,6 @@ is accepted, since proxy tokens have arbitrary formats."
     (error "Invalid API key format. Anthropic keys should start with 'sk-' and be at least 20 characters (set `efrit-api-auth-scheme' to `bearer' for proxy tokens)"))
   t)
 
-(defun efrit-common--sanitize-key-for-logging (key)
-  "Return a sanitized version of KEY safe for logging.
-Shows only first 6 and last 4 characters."
-  (if (and (stringp key) (>= (length key) 10))
-      (concat (substring key 0 6) "..." (substring key -4))
-    "[INVALID-KEY]"))
-
-(define-obsolete-function-alias 'efrit-common-safe-log 'efrit-log-safe "0.4.2"
-  "Use efrit-log-safe from efrit-log.el instead.")
-
 ;;; Error Message Formatting
 
 ;; All error messages returned to Claude should use these helpers for consistency.
@@ -143,41 +133,6 @@ ARGS are format arguments for MESSAGE."
 TOOL-NAME is the name of the tool that failed.
 MESSAGE is the error message."
   (format "\n[Error: %s] %s" tool-name message))
-
-;;; File System Security
-
-(defun efrit-common--validate-path (path allowed-base-paths)
-  "Validate that PATH is within one of ALLOWED-BASE-PATHS.
-Prevents directory traversal attacks by ensuring the resolved path
-stays within allowed directories."
-  (let ((resolved-path (expand-file-name path)))
-    (unless (cl-some (lambda (base)
-                       (let ((resolved-base (expand-file-name base)))
-                         (string-prefix-p resolved-base resolved-path)))
-                     allowed-base-paths)
-      (error "%s" (efrit-format-security-error "Path '%s' not within allowed directories: %s"
-                                               path allowed-base-paths)))
-    resolved-path))
-
-(defun efrit-common--validate-filename (filename)
-  "Validate that FILENAME is safe (no special chars, reasonable length).
-Returns the validated filename or signals an error."
-  (when (or (string-match-p "[<>:\"|?*]" filename)
-            (> (length filename) 255))
-    (error "%s" (efrit-format-security-error "Unsafe filename '%s'" filename)))
-  filename)
-
-(defun efrit-common-safe-expand-file-name (filename directory)
-  "Safely expand FILENAME within DIRECTORY with path traversal protection.
-Ensures the result stays within DIRECTORY."
-  (let* ((base-dir (expand-file-name directory))
-         (candidate (expand-file-name filename base-dir)))
-    ;; Check for path traversal first (before filename validation)
-    (unless (string-prefix-p base-dir candidate)
-      (error "%s" (efrit-format-security-error "Path traversal attempt blocked: %s" filename)))
-    ;; Then validate the filename itself
-    (efrit-common--validate-filename (file-name-nondirectory candidate))
-    candidate))
 
 (defun efrit-common-get-api-key ()
   "Get the Anthropic API key using secure BYOK system.

@@ -19,6 +19,7 @@
 (require 'efrit-common)   ; efrit-major-mode-p
 (require 'efrit-sandbox)
 (require 'efrit-buffer-watch)
+(require 'efrit-tool-utils)   ; efrit-json-bool
 
 (declare-function efrit-log "efrit-log")
 
@@ -265,7 +266,7 @@ read-only, size, major-mode, mode-name, minor-modes, point, point-min,
 point-max, narrowed, remote, and with commands the keymap listing."
   (condition-case err
       (let* ((buffer-arg (alist-get 'buffer args))
-             (want-commands (let ((v (alist-get 'commands args))) (and v (not (eq v :json-false)))))
+             (want-commands (efrit-json-bool (alist-get 'commands args)))
              (buffer (cond
                       ((bufferp buffer-arg) buffer-arg)
                       ((stringp buffer-arg) (get-buffer buffer-arg))

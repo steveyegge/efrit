@@ -77,8 +77,9 @@ A bare string is the input itself; from a hash table the first of
 Returns (VALUE . nil) with VALUE as the handler takes it, or
 \(nil . PROBLEM) naming the field.  A boolean becomes t or nil; an
 integer sent as a whole float becomes an integer; an array's elements
-are checked against the item type; nested object members are not
-checked."
+are checked against the item type and come back checked, in the
+container they were sent in; an object with declared members has each
+member checked the same way (`efrit-do--check-members')."
   (pcase type
     ('boolean (cons (efrit-json-bool value) nil))
     ('string (if (stringp value) (cons value nil) (cons nil (format "%s must be a string" name))))
@@ -88,16 +89,53 @@ checked."
     ('number (if (numberp value) (cons value nil) (cons nil (format "%s must be a number" name))))
     ('object (if (hash-table-p value) (cons value nil) (cons nil (format "%s must be an object" name))))
     (`(enum . ,_) (if (stringp value) (cons value nil) (cons nil (format "%s must be a string" name))))
-    (`(object . ,_) (if (hash-table-p value) (cons value nil) (cons nil (format "%s must be an object" name))))
+    (`(object . ,members)
+     (if (hash-table-p value)
+         (efrit-do--check-members name members value)
+       (cons nil (format "%s must be an object" name))))
     (`(array ,item)
      (if (not (or (vectorp value) (proper-list-p value)))
          (cons nil (format "%s must be an array" name))
-       (or (cl-some (lambda (element)
-                      (let ((checked (efrit-do--check-param (format "%s[]" name) item element)))
-                        (and (cdr checked) checked)))
-                    (append value nil))
-           (cons value nil))))
+       (let ((checked-elements nil) (problem nil))
+         (seq-doseq (element value)
+           (unless problem
+             (let ((checked (efrit-do--check-param (format "%s[]" name) item element)))
+               (if (cdr checked)
+                   (setq problem (cdr checked))
+                 (push (car checked) checked-elements)))))
+         (cond (problem (cons nil problem))
+               ;; the handler sees the container type it was sent
+               ((vectorp value) (cons (vconcat (nreverse checked-elements)) nil))
+               (t (cons (nreverse checked-elements) nil))))))
     (_ (cons value nil))))
+
+(defun efrit-do--check-members (name members table)
+  "TABLE, an object sent for parameter NAME, against its declared MEMBERS.
+MEMBERS are parameter forms as `efrit-deftool' takes them.  Returns
+\(COPY . nil), COPY a copy of TABLE in which each declared member holds
+what its type's check returned and a member sent as JSON null is
+absent, or (nil . PROBLEM) when a member has the wrong type or a
+required member is missing.  Members the definition does not declare
+are left as sent."
+  (let ((copy (copy-hash-table table))
+        (required (append (efrit-tool-spec--required members) nil))
+        (problem nil))
+    (dolist (member members)
+      (pcase-let* ((`(,member-name ,member-type . ,_) member)
+                   (key (if (symbolp member-name) (symbol-name member-name) member-name))
+                   (field (format "%s.%s" name key))
+                   (value (gethash key copy 'absent)))
+        (cond
+         (problem)
+         ((or (eq value 'absent) (memq value '(nil :null)))
+          (remhash key copy)
+          (when (member key required)
+            (setq problem (format "%s is required" field))))
+         (t (let ((checked (efrit-do--check-param field member-type value)))
+              (if (cdr checked)
+                  (setq problem (cdr checked))
+                (puthash key (car checked) copy)))))))
+    (if problem (cons nil problem) (cons copy nil))))
 
 (defun efrit-do--normalize-tool-input (tool-name tool-input)
   "TOOL-INPUT checked against the parameters TOOL-NAME declares.
@@ -105,7 +143,8 @@ Returns (INPUT . nil), INPUT a copy of the hash table in which a
 boolean parameter holds t or nil and a parameter the model sent as
 JSON null is absent; or (nil . TEXT) when a value has the wrong Lisp
 type for its declared type (a number for a string, a string for an
-array), TEXT the tool error naming the field.  The model's own table
+array, a wrong or missing member inside todos[]), TEXT the tool error
+naming the field.  The model's own table
 is left as it was: it is part of the conversation history.  An input
 that is not a hash table, or a tool with no `efrit-deftool' (one
 another package registered), is returned as it is."

@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Maintainer: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.37.0
+;; Version: 0.38.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience, ai, assistant, claude
 ;; URL: https://github.com/steveyegge/efrit
@@ -190,6 +190,9 @@ Use M-x efrit-help for more information."
 
 ;;;###autoload
 (autoload 'efrit-agent "efrit-agent" "Open or switch to the Efrit agent buffer" t)
+
+;;;###autoload
+(autoload 'efrit-resume-session "efrit-agent" "Resume a saved session in a new agent buffer" t)
 
 ;;;###autoload
 (autoload 'efrit-remote-queue-start "efrit-remote-queue" "Start the remote queue system" t)

@@ -660,11 +660,16 @@ command, as one that ends with end_turn does; with
                                   (with-current-buffer "*Efrit Queue*" (buffer-string)))))
       (when (get-buffer "*Efrit Queue*") (kill-buffer "*Efrit Queue*")))))
 
-(ert-deftest test-adversarial-c-efrit-do-installs-the-save-hook-when-loaded-after-init ()
-  "efrit-do, loaded after init (as it always is), has run its
-initialisation: the context save is on `kill-emacs-hook'."
-  (should after-init-time)
-  (should (memq #'efrit-do--save-context kill-emacs-hook)))
+(ert-deftest test-adversarial-c-efrit-do-context-setup-installs-the-session-persist-hook ()
+  "efrit-do's context setup, not its load, puts the one context persist
+on `kill-emacs-hook': `efrit-session-end', installed by
+`efrit-session-ensure'.  efrit-do has no save or load of its own any
+more (they doubled the ring and the persist)."
+  (should-not (fboundp 'efrit-do--save-context))
+  (should-not (fboundp 'efrit-do--initialize))
+  (efrit-do--ensure-context-ring)
+  (should (memq #'efrit-session-end kill-emacs-hook))
+  (should (= 1 (cl-count #'efrit-session-end kill-emacs-hook))))
 
 ;;; F17 — read_image
 

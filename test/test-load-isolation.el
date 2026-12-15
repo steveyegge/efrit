@@ -17,15 +17,16 @@
   (expand-file-name ".." (file-name-directory (or load-file-name buffer-file-name)))
   "The checkout root, resolved while this file loads.")
 
-(defun test-load-isolation--run (library &rest symbols)
-  "In a fresh `emacs --batch', require LIBRARY; return the unbound SYMBOLS."
+(defun test-load-isolation--eval (libraries form)
+  "In a fresh `emacs --batch', require LIBRARIES in order, then evaluate FORM.
+Returns FORM's value, read back from what the subprocess printed; a
+non-zero exit returns a one-element list naming it."
   (let* ((dirs (mapcar (lambda (d) (expand-file-name d test-load-isolation--root))
                        '("lisp" "lisp/core" "lisp/interfaces" "lisp/support" "lisp/tools" "lisp/dev")))
          (args (append (list "--batch" "-Q")
                        (mapcan (lambda (d) (list "-L" d)) dirs)
-                       (list "-l" (symbol-name library)
-                             "--eval"
-                             (format "(princ (prin1-to-string (seq-remove (lambda (s) (or (fboundp s) (boundp s))) '%S)))" symbols))))
+                       (mapcan (lambda (l) (list "-l" (symbol-name l))) libraries)
+                       (list "--eval" (format "(princ (prin1-to-string %S))" form))))
          (emacs (concat invocation-directory invocation-name)))
     (with-temp-buffer
       (let ((status (apply #'call-process emacs nil t nil args)))
@@ -35,6 +36,12 @@
                           (string-trim (buffer-substring (max (point-min) (- (point-max) 400)) (point-max)))))
           (forward-line 0)
           (car (read-from-string (buffer-substring (point) (point-max)))))))))
+
+(defun test-load-isolation--run (library &rest symbols)
+  "In a fresh `emacs --batch', require LIBRARY; return the unbound SYMBOLS."
+  (test-load-isolation--eval
+   (list library)
+   `(seq-remove (lambda (s) (or (fboundp s) (boundp s))) ',symbols)))
 
 (ert-deftest test-load-isolation-efrit-tools ()
   "eval_sexp's runtime dependencies are present after (require 'efrit-tools) alone."
@@ -57,6 +64,24 @@
   (should (equal nil (test-load-isolation--run
                       'efrit-loop
                       'efrit-sandbox-denied-prefix 'efrit-permission-denied-result))))
+
+(ert-deftest test-load-isolation-session-libraries-install-no-global-state ()
+  "A `require' of the session libraries puts nothing on a global hook,
+starts no timer and reads no context file: that happens in
+`efrit-session-ensure' and `efrit-context-refresh-ensure' when a
+session starts, so a byte-compile or a reload installs nothing."
+  (should (equal '(:post-command nil :kill-emacs nil :major-mode nil :efrit-timers nil :context-ring nil)
+                 (test-load-isolation--eval
+                  '(efrit-session-metrics efrit-session efrit-context-sources)
+                  ;; the global value: the batch Emacs evaluates this in a
+                  ;; buffer whose own `post-command-hook' is local
+                  '(list :post-command (memq 'efrit-context--schedule-refresh (default-value 'post-command-hook))
+                         :kill-emacs (memq 'efrit-session-end kill-emacs-hook)
+                         :major-mode (memq 'efrit-session-track-mode-change after-change-major-mode-hook)
+                         :efrit-timers (seq-filter (lambda (tm)
+                                                     (string-prefix-p "efrit" (format "%s" (timer--function tm))))
+                                                   (append timer-list timer-idle-list))
+                         :context-ring efrit-context--ring)))))
 
 (provide 'test-load-isolation)
 ;;; test-load-isolation.el ends here

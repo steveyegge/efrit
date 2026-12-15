@@ -96,12 +96,7 @@ reload did not have it, so folded rows stayed on screen (2026-10-21:
 (defun efrit-agent-fold--turn-starts ()
   "Positions where user turns start, in order, up to the conversation end."
   (when (and efrit-agent--conversation-end (marker-position efrit-agent--conversation-end))
-    (let ((end (marker-position efrit-agent--conversation-end))
-          (pos (point-min)) (starts nil))
-      (while (setq pos (text-property-any pos end 'efrit-type 'user-message))
-        (push pos starts)
-        (setq pos (or (next-single-property-change pos 'efrit-id nil end) end)))
-      (nreverse starts))))
+    (efrit-agent-turn-starts (marker-position efrit-agent--conversation-end))))
 
 (defun efrit-agent-fold--turn-bounds (start next)
   "(USER-END . TURN-END) for the turn whose user line starts at START; NEXT is the next turn's start or nil."

@@ -155,6 +155,14 @@ transcript (the renderer decides), so one request is one line."
   "Non-nil while the menu shows the full request instead of the short block.
 Toggled by ? in the menu; reset for each new request.")
 
+(defcustom efrit-sandbox-ui-details-view-lines 60
+  "Most lines of the form or command the menu shows after ?.
+The whole input can be long (an eval of a whole file); past this many
+lines the menu says how many more there are, and b opens the whole
+request in a buffer.  y and b are never cut."
+  :type 'integer
+  :group 'efrit-sandbox-ui)
+
 (defun efrit-sandbox-ui--menu-description ()
   "Header of the menu: tool, request, and the detail (short, or full after ?)."
   (let* ((req efrit-sandbox-ui--request)
@@ -169,7 +177,8 @@ Toggled by ? in the menu; reset for each new request.")
      (propertize (format "\n  unusual: %s" (efrit-sandbox-ui--why-unusual req)) 'face 'shadow)
      (cond
       (efrit-sandbox-ui--details-shown
-       (concat "\n" (efrit-sandbox-ui--indent (efrit-sandbox-ui--details-text req t))))
+       (concat "\n" (efrit-sandbox-ui--indent
+                     (efrit-sandbox-ui--details-text req t efrit-sandbox-ui-details-view-lines))))
       ((and detail (not (string-empty-p detail)))
        (concat "\n" (efrit-sandbox-ui--detail-block detail))))
      "\n")))
@@ -306,14 +315,24 @@ always-ask lines stay excluded from it."
 (defconst efrit-sandbox-ui--detail-cut-regexp "\n… \\[[0-9]+ more chars\\]\\'"
   "The note `efrit-sandbox-eval--describe-form' ends a cut detail with.")
 
+(defun efrit-sandbox-ui--input-text (req)
+  "The whole input of REQ: its `input' when the detail was cut from one, else the detail.
+What the edit and details views work on; the menu heading shows the
+detail, cut, and says so."
+  (or (efrit-sandbox-request-input req)
+      (efrit-sandbox-request-detail req)))
+
 (defun efrit-sandbox-ui--detail-cut-p (req)
-  "Non-nil when REQ's detail is the model's form cut short.
-The request carries only this text, so an edit would start from a
-truncated form: an unbalanced prefix fails to read after the user
-approved, and a prefix that happens to close early runs something
-neither party meant."
+  "Non-nil when REQ's detail is the model's form cut short and nothing carries the rest.
+An edit would start from the truncated text: an unbalanced prefix
+fails to read after the user approved, and a prefix that happens to
+close early runs something neither party meant.  A request whose
+`input' slot holds the whole form is not cut in this sense."
   (let ((detail (efrit-sandbox-request-detail req)))
-    (and (stringp detail) (string-match-p efrit-sandbox-ui--detail-cut-regexp detail) t)))
+    (and (stringp detail)
+         (null (efrit-sandbox-request-input req))
+         (string-match-p efrit-sandbox-ui--detail-cut-regexp detail)
+         t)))
 
 (defun efrit-sandbox-ui--editable-p ()
   "Non-nil when the open request is of a kind whose input can be edited.
@@ -343,7 +362,7 @@ under the edit (its buffer killed), or any other error in it."
   (require 'efrit-ui-helpers)
   (let* ((req efrit-sandbox-ui--request)
          (cap (efrit-sandbox-request-cap req))
-         (text (efrit-sandbox-request-detail req)))
+         (text (efrit-sandbox-ui--input-text req)))
     (unwind-protect
         (let ((edited (condition-case err
                           (if (efrit-sandbox-ui--detail-cut-p req)
@@ -693,13 +712,16 @@ just been answered.  The buffer stays for `q'-less inspection later."
               (win (get-buffer-window buf t)))
     (ignore-errors (quit-window nil win))))
 
-(defun efrit-sandbox-ui--details-text (req &optional fontify)
+(defun efrit-sandbox-ui--details-text (req &optional fontify max-lines)
   "Everything known about REQ as plain text, for the menu, the kill ring, or a buffer.
-With FONTIFY, an elisp form is fontified as Emacs Lisp (for display)."
+The form or command is the whole input, not the cut detail of the
+heading.  With FONTIFY, an elisp form is fontified as Emacs Lisp (for
+display).  With MAX-LINES, the form or command is cut to that many
+lines with a note that says how many more there are."
   (let* ((tool (efrit-sandbox-request-tool req))
          (cap (efrit-sandbox-request-cap req))
          (target (efrit-sandbox-request-target req))
-         (detail (efrit-sandbox-request-detail req))
+         (detail (efrit-sandbox-ui--input-text req))
          (what (pcase cap
                  ('elisp "Form to evaluate")
                  ('shell "Command")
@@ -709,7 +731,8 @@ With FONTIFY, an elisp form is fontified as Emacs Lisp (for display)."
          (body (cond
                 ((null detail) "")
                 ((and fontify (eq cap 'elisp)) (efrit-sandbox-ui--fontify-lisp detail))
-                (t detail))))
+                (t detail)))
+         (body (if max-lines (efrit-sandbox-ui--first-lines body max-lines) body)))
     (concat
      (format "%s wants to %s" (or tool "a tool") (efrit-sandbox-ui--scope-word req))
      (efrit-sandbox-ui--origin-line req)
@@ -722,6 +745,16 @@ With FONTIFY, an elisp form is fontified as Emacs Lisp (for display)."
       (t ""))
      (if detail (format "\n\n%s:\n%s" what body) "")
      "\n\nGrants in force:\n" (efrit-sandbox-ui--grants-text))))
+
+(defun efrit-sandbox-ui--first-lines (text max-lines)
+  "TEXT's first MAX-LINES lines; when more follow, a note with the count and the b key."
+  (let* ((lines (split-string text "\n"))
+         (shown (seq-take lines max-lines)))
+    (concat (string-join shown "\n")
+            (when (> (length lines) (length shown))
+              (propertize (format "\n… %d more lines (b opens the whole request in a buffer)"
+                                  (- (length lines) (length shown)))
+                          'face 'shadow)))))
 
 (defun efrit-sandbox-ui--fontify-lisp (text)
   "TEXT with `emacs-lisp-mode' font-lock faces applied."

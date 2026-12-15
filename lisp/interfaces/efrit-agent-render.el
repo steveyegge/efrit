@@ -212,9 +212,13 @@ Error messages are displayed in red to make them visible."
         (efrit-agent--seal-rendered start (point))
         (set-marker efrit-agent--conversation-end (point))))))
 
-(defun efrit-agent--stream-start-message (text)
+(defun efrit-agent--stream-start-message (text &optional position)
   "Start a new streaming Claude message with TEXT.
-Creates markers for tracking the message region for future appends."
+Creates markers for tracking the message region for future appends.
+The message goes at POSITION (a buffer position or marker), default
+the end of the conversation.  A peer buffer that redraws a message it
+already showed passes the old message's start, so rows drawn after
+the message stay below it."
   ;; Ensure markers exist before proceeding
   (unless (and efrit-agent--conversation-end
                (marker-position efrit-agent--conversation-end))
@@ -226,7 +230,7 @@ Creates markers for tracking the message region for future appends."
          start-marker end-marker)
     ;; Move to end of conversation region
     (efrit-agent--with-render
-      (goto-char (marker-position efrit-agent--conversation-end))
+      (goto-char (or position (marker-position efrit-agent--conversation-end)))
       ;; Prose after tool rows gets a blank line, so the answer does
       ;; not read as the last row's continuation
       (when (and (> (point) (point-min))
@@ -243,8 +247,10 @@ Creates markers for tracking the message region for future appends."
                            (list 'efrit-type 'claude-message
                                  'efrit-id msg-id))
       (efrit-agent--seal-rendered start-marker end-marker)
-      ;; Update conversation end marker
-      (set-marker efrit-agent--conversation-end (point)))
+      ;; Update conversation end marker; a message redrawn above
+      ;; later rows must not pull it back
+      (when (> (point) (marker-position efrit-agent--conversation-end))
+        (set-marker efrit-agent--conversation-end (point))))
     ;; Track the streaming message
     (setq efrit-agent--streaming-message
           (list msg-id start-marker end-marker))
@@ -317,8 +323,10 @@ lands after what follows it."
         (goto-char (marker-position end-marker))
         ;; Add trailing newlines for spacing
         (insert "\n\n")
-        ;; Update conversation end
-        (set-marker efrit-agent--conversation-end (point)))
+        ;; Update conversation end, unless the message ended above
+        ;; rows drawn after it (a peer buffer's redraw)
+        (when (> (point) (marker-position efrit-agent--conversation-end))
+          (set-marker efrit-agent--conversation-end (point))))
       ;; Clear streaming state
       (setq efrit-agent--streaming-message nil))
     ;; The final pass moved the input: the undo entry recorded by the

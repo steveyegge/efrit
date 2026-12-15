@@ -276,12 +276,15 @@ A line that adds python3 carries new-commands and scores lower."
         (should (assq 'new-commands facts))))))
 
 (ert-deftest test-rc-parse-verdict-keeps-the-vouch ()
-  "Confidence and grant ride along with the approve; a reject carries none."
-  (should (equal '(approve) (efrit-review-parse-verdict "{\"verdict\": \"approve\", \"confidence\": 0.97, \"grant\": \"session\"}")))
-  (should (equal 0.97 (plist-get efrit-review--last-vouch :confidence)))
-  (should (eq 'session (plist-get efrit-review--last-vouch :grant)))
-  (efrit-review-parse-verdict "{\"verdict\": \"reject\", \"reason\": \"no\"}")
-  (should-not efrit-review--last-vouch))
+  "Confidence and grant ride inside the approve; a reject carries none."
+  (let* ((v (efrit-review-parse-verdict "{\"verdict\": \"approve\", \"confidence\": 0.97, \"grant\": \"session\"}"))
+         (vouch (efrit-review-verdict-vouch v)))
+    (should (eq 'approve (efrit-review-verdict-decision v)))
+    (should (equal 0.97 (efrit-review-vouch-confidence vouch)))
+    (should (eq 'session (efrit-review-vouch-grant vouch))))
+  (should-not (efrit-review-verdict-vouch
+               (efrit-review-parse-verdict "{\"verdict\": \"reject\", \"reason\": \"no\"}")))
+  (should-not (boundp 'efrit-review--last-vouch)))
 
 (provide 'test-review-confidence)
 ;;; test-review-confidence.el ends here

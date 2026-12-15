@@ -26,7 +26,10 @@
   '("efrit-context" "efrit-metrics" "efrit-diff"
     "efrit-ui" "efrit-ui-dashboard" "efrit-ui-faces"
     "efrit-ui-performance" "efrit-ui-todos"
-    "efrit-agent-legacy-renderer" "efrit-executor-url-response")
+    "efrit-agent-legacy-renderer" "efrit-executor-url-response"
+    "efrit-do-queue-legacy" "efrit-session-history"
+    "efrit-common-validators" "efrit-tools-extract"
+    "efrit-session-leftovers" "efrit-do-init-legacy")
   "Feature names of the files under attic/.
 A file that comes back to lisp/ leaves this list; see attic/README.md.")
 

@@ -490,6 +490,24 @@ Deletes from input-start marker to end of buffer."
        (marker-position efrit-agent--input-start)
        (>= (point) efrit-agent--input-start)))
 
+;;; Turns
+
+(defun efrit-agent-turn-starts (&optional end)
+  "Positions where user turns start, in buffer order, before END.
+END defaults to `point-max'; the scan starts at `point-min', so a
+narrowed buffer reports the turns it shows.  A turn starts at a user
+line whose `efrit-id' differs from the previous user line's: two
+user lines in a row with different ids (a turn and a steer or a
+queued line drawn right after it) are two turns, and lines that share
+one id are one.  Every reader of turn boundaries (narrowing, folding,
+the attention ring) uses this rule."
+  (let ((end (min (or end (point-max)) (point-max)))
+        (starts nil) (pos (point-min)))
+    (while (setq pos (text-property-any pos end 'efrit-type 'user-message))
+      (push pos starts)
+      (setq pos (or (next-single-property-change pos 'efrit-id nil end) end)))
+    (nreverse starts)))
+
 ;;; Buffer Creation and Management
 
 (defun efrit-agent--get-buffer ()

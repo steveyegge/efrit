@@ -79,11 +79,6 @@
     (should (string= (efrit-common-get-api-url) "https://api.anthropic.com/v1/messages"))))
 
 ;; Security tests
-(ert-deftest test-auth-config-key-sanitization ()
-  "Test that API keys are sanitized in logs."
-  (let ((test-key "sk-test-very-long-key-1234567890abcdef"))
-    (should (string= (efrit-common--sanitize-key-for-logging test-key) "sk-tes...cdef"))))
-
 (ert-deftest test-auth-config-key-validation ()
   "Test API key validation function."
   (should (efrit-common--validate-api-key "sk-valid-key-1234567890abcdef"))

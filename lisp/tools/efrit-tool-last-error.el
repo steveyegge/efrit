@@ -12,10 +12,21 @@
 ;; "Why did my last command fail?" needs the error, and the error is
 ;; gone by the time the user asks.  `efrit-last-error-mode' keeps it:
 ;; `command-error-default-function' is advised to record every
-;; command error with a summary of the backtrace frames, the command,
-;; the buffer and the time.  The `get_last_error' tool returns the
-;; recent ones, newest first, so the model can answer without a
-;; reproduction (after ai-code-interface's debug tools, 2026-09-28).
+;; command error with the command, the buffer and the time, and
+;; `command-execute' is advised to catch the backtrace at the signal,
+;; before the stack unwinds (the error handler runs after it, when
+;; only the command loop is left).  The frames are function names
+;; only: an argument can be a password.  The `get_last_error' tool
+;; returns the recent ones, newest first, so the model can answer
+;; without a reproduction (after ai-code-interface's debug tools,
+;; 2026-09-28).
+;;
+;; The frames come from `handler-bind' (Emacs 30), not from the
+;; `debugger' hook with `debug-on-error' set: Gnus, jsonrpc, smie and
+;; `cl-assert' read `debug-on-error' as "the user is debugging" and
+;; stop catching their own errors (`cl--assertion-failed' then only
+;; calls the debugger and never signals).  Under Emacs 29 the record
+;; has no frames and the tool says so.
 ;;
 ;; `efrit-eval-observe' is the other half: around an evaluation it
 ;; collects the new `*Messages*' lines and the buffers whose text
@@ -44,48 +55,82 @@
 (defvar efrit-last-error--ring nil
   "Recorded errors, newest first: plists (:time :command :buffer :error :frames).")
 
-(defun efrit-last-error--frame-summary ()
-  "The innermost frames of the current backtrace, one line each.
-Frames from this recorder and from the error machinery are skipped."
-  (let ((out nil) (n 0))
+(defvar efrit-last-error--signalled nil
+  "(ERROR . FRAMES) caught at the last signal that escaped a command.
+ERROR is the error object; `efrit-last-error--record' takes the FRAMES
+when it is handed the same error and drops them otherwise.")
+
+(declare-function handler-bind-1 "eval.c")
+
+(defun efrit-last-error--frame-summary (caller)
+  "The innermost frames outside CALLER's own, function names only.
+Frames inside CALLER (the recorder's own work) and the signal
+machinery are skipped.  Arguments are never printed: a frame of
+`auth-source-search' or `url-retrieve' carries credentials."
+  (let ((out nil) (n 0) (outside nil))
     (mapbacktrace
-     (lambda (evald func args _flags)
-       (when (and (< n efrit-last-error-frames)
-                  (symbolp func)
-                  (not (memq func '(efrit-last-error--record efrit-last-error--frame-summary
-                                    mapbacktrace command-error-default-function
-                                    signal error user-error apply funcall))))
+     (lambda (_evald func _args _flags)
+       (cond
+        ((not outside) (setq outside (eq func caller)))
+        ((and (< n efrit-last-error-frames)
+              (not (memq func '(handler-bind-1 signal error user-error apply funcall))))
          (cl-incf n)
-         (push (format "%s%s" (symbol-name func)
-                       (if (and evald args)
-                           (format " %s" (truncate-string-to-width (format "%S" args) 80 nil nil "…"))
-                         ""))
-               out))))
+         (push (format "%S" (if (symbolp func) func (type-of func))) out)))))
     (nreverse out)))
 
-(defun efrit-last-error--record (data context caller)
-  "Around `command-error-default-function': keep the error, then behave as before."
+(defun efrit-last-error--capture (error)
+  "Keep the frames of ERROR at its signal; a `handler-bind' handler.
+Returns normally, so the command loop's handler runs as before."
   (condition-case nil
-      (push (list :time (current-time)
-                  :command (format "%S" (or caller this-command))
-                  :buffer (buffer-name)
-                  :error (error-message-string data)
-                  :condition (format "%S" (car-safe data))
-                  :context (and context (format "%s" context))
-                  :frames (efrit-last-error--frame-summary))
-            efrit-last-error--ring)
+      (setq efrit-last-error--signalled
+            (cons error (efrit-last-error--frame-summary #'efrit-last-error--capture)))
+    (error nil)))
+
+(defun efrit-last-error--around-command-execute (orig &rest args)
+  "Run ORIG with ARGS under the frame capture of `efrit-last-error--capture'."
+  (if (fboundp 'handler-bind-1)
+      (handler-bind-1 (lambda () (apply orig args)) '(error) #'efrit-last-error--capture)
+    (apply orig args)))
+
+(defun efrit-last-error--record (data context caller)
+  "Around `command-error-default-function': keep the error, then behave as before.
+The frames are those `efrit-last-error--capture' kept for DATA, the
+same error object; a stale capture from another error is dropped."
+  (condition-case nil
+      (let* ((signalled (car efrit-last-error--signalled))
+             ;; the same error object, or one consed again around the
+             ;; same data list
+             (frames (and (or (eq data signalled)
+                              (and (consp data) (consp signalled) (cdr data)
+                                   (eq (cdr data) (cdr signalled))))
+                          (cdr efrit-last-error--signalled))))
+        (setq efrit-last-error--signalled nil)
+        (push (list :time (current-time)
+                    :command (format "%S" (or caller this-command))
+                    :buffer (buffer-name)
+                    :error (error-message-string data)
+                    :condition (format "%S" (car-safe data))
+                    :context (and context (format "%s" context))
+                    :frames frames)
+              efrit-last-error--ring))
     (error nil))
   (when (> (length efrit-last-error--ring) efrit-last-error-keep)
     (setcdr (nthcdr (1- efrit-last-error-keep) efrit-last-error--ring) nil)))
 
 ;;;###autoload
 (define-minor-mode efrit-last-error-mode
-  "Keep the recent command errors with their backtraces for `get_last_error'."
+  "Keep the recent command errors with their backtraces for `get_last_error'.
+Neither `debug-on-error' nor `debugger' is touched: the frames come
+from a `handler-bind' around `command-execute'."
   :global t
   :group 'efrit-last-error
   (if efrit-last-error-mode
-      (advice-add 'command-error-default-function :before #'efrit-last-error--record)
-    (advice-remove 'command-error-default-function #'efrit-last-error--record)))
+      (progn
+        (advice-add 'command-execute :around #'efrit-last-error--around-command-execute)
+        (advice-add 'command-error-default-function :before #'efrit-last-error--record))
+    (advice-remove 'command-execute #'efrit-last-error--around-command-execute)
+    (advice-remove 'command-error-default-function #'efrit-last-error--record)
+    (setq efrit-last-error--signalled nil)))
 
 (defun efrit-last-error-list ()
   "The recorded errors, newest first."
@@ -111,7 +156,9 @@ ARGS: count (default 1, most `efrit-last-error-keep')."
                                  (frames . ,(vconcat (plist-get e :frames)))))
                              errors)))
          ,@(unless efrit-last-error-mode
-             '((note . "efrit-last-error-mode is off: only errors since it was last on are here; suggest the user turn it on"))))))))
+             '((note . "efrit-last-error-mode is off: only errors since it was last on are here; suggest the user turn it on")))
+         ,@(unless (fboundp 'handler-bind-1)
+             '((frames_note . "this Emacs is older than 30: frames are not captured; reproduce_command still gets a backtrace"))))))))
 
 ;;;; Observing an evaluation
 

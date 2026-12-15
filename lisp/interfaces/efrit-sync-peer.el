@@ -56,7 +56,8 @@
 (declare-function efrit-agent--set-input-prompt "efrit-agent-input" (text))
 (declare-function efrit-agent--add-to-history "efrit-agent-input" (input))
 (declare-function efrit-agent--reset-history-navigation "efrit-agent-input")
-(declare-function efrit-agent--stream-start-message "efrit-agent-render" (text))
+(declare-function efrit-agent--stream-start-message "efrit-agent-render" (text &optional position))
+(declare-function efrit-agent--stream-flush "efrit-agent-render" (&optional buffer))
 (declare-function efrit-agent--stream-end-message "efrit-agent-render")
 (declare-function efrit-agent--add-user-message "efrit-agent-render" (text &optional kind))
 (declare-function efrit-agent--find-note "efrit-agent-integration" (key))
@@ -455,7 +456,7 @@ and keys apply).  HOST may be `user@host' or a TRAMP-style `host'."
 
 ;;;###autoload
 (declare-function efrit-sync-tls-parse-pairing-code "efrit-sync-tls" (string))
-(declare-function efrit-sync-tls-open "efrit-sync-tls" (host port &optional prefix))
+(declare-function efrit-sync-tls-open "efrit-sync-tls" (host port &rest keys))
 
 (defun efrit-sync-connect (host &optional pairing-code)
   "Connect to the efrit host on HOST.
@@ -528,11 +529,23 @@ the host too, so HOST may be empty then.  Once connected,
     (user-error "efrit-sync: a TLS host is tls:HOST:PORT, not %s" spec)))
 
 (defun efrit-sync-peer--open-tls (link host port prefix)
-  "Open LINK over TLS to HOST:PORT (pin checked, PREFIX allows the first pin) and start the handshake."
+  "Open LINK over TLS to HOST:PORT (pin checked, PREFIX allows the first pin) and start the handshake.
+The open returns at once; the connecting socket is LINK's process from
+here, so a disconnect meanwhile tears it down like any other.  The
+verified socket arrives in the open callback and starts the handshake;
+a failure closes LINK with a `tls:' reason, which the reconnect rules
+read like a synchronous failure (a changed certificate is final, an
+unreachable host is retried)."
   (require 'efrit-sync-tls)
-  (condition-case err
-      (efrit-sync-peer--start link (efrit-sync-tls-open host port prefix))
-    (error (efrit-sync-peer--close link (format "tls: %s" (error-message-string err))))))
+  (let ((close (lambda (err) (efrit-sync-peer--close link (format "tls: %s" (error-message-string err))))))
+    (condition-case err
+        (setf (efrit-sync-link-process link)
+              (efrit-sync-tls-open host port :prefix prefix
+                                   :on-open (lambda (process)
+                                              (condition-case err (efrit-sync-peer--start link process)
+                                                (error (funcall close err))))
+                                   :on-fail close))
+      (error (funcall close err)))))
 
 (defun efrit-sync-peer--wait-for-socket (link path seconds)
   "Connect LINK once PATH exists, polling for up to SECONDS.
@@ -730,7 +743,9 @@ host's prompts and questions with `session:approve'."
   "In a peer buffer: the link it belongs to.")
 
 (defvar-local efrit-sync-peer--messages nil
-  "In a peer buffer: message-id -> (START . END) markers of rendered messages.")
+  "In a peer buffer: the host's message-id -> (START . ID) of the drawn message.
+START is a marker at its first character and ID its `efrit-id' in
+this buffer; `efrit-sync-peer--message-region' finds its end.")
 
 (defvar-local efrit-sync-peer--meta nil
   "In a peer buffer: the host's last session meta alist (symbol keys).")
@@ -1151,25 +1166,48 @@ one) is drawn once."
   (when efrit-sync-peer--queue
     (format "%d queued" (length efrit-sync-peer--queue))))
 
+(defun efrit-sync-peer--message-region (entry)
+  "The (START . END) of the message drawn for ENTRY, or nil when it is gone.
+ENTRY is (START-MARKER . ID), see `efrit-sync-peer--messages'.  END
+is where the run of text carrying ID stops, plus the bare newlines the
+closing pass put after it.  The end is read from the text, not kept
+in a marker: a marker that grows with the message also swallows a row
+appended right at its end, and one that does not grow loses the
+closing pass's newlines."
+  (let ((start (car entry)) (id (cdr entry)))
+    (when (and (marker-position start)
+               (equal (get-text-property start 'efrit-id) id))
+      (let ((end (or (next-single-property-change start 'efrit-id) (point-max))))
+        (while (and (< end (point-max))
+                    (eq (char-after end) ?\n)
+                    (null (get-text-property end 'efrit-id))
+                    (null (get-text-property end 'efrit-type)))
+          (setq end (1+ end)))
+        (cons (marker-position start) end)))))
+
 (defun efrit-sync-peer--render-message (message-id text streaming)
-  "Show the whole TEXT of MESSAGE-ID: replace what was drawn for it before."
-  (let ((old (gethash message-id efrit-sync-peer--messages)))
-    (if (and old (marker-position (car old)) (marker-position (cdr old)))
-        ;; replace the region: simplest correct thing; the renderer then re-renders Markdown
-        (let ((inhibit-read-only t))
-          (save-excursion
-            (goto-char (car old))
-            (delete-region (car old) (cdr old))
-            (when efrit-agent--streaming-message
-              (efrit-agent--stream-end-message))
-            (efrit-agent--stream-start-message (or text ""))
-            (set-marker (car old) (nth 1 efrit-agent--streaming-message))
-            (set-marker (cdr old) (nth 2 efrit-agent--streaming-message))))
-      (when efrit-agent--streaming-message (efrit-agent--stream-end-message))
-      (efrit-agent--stream-start-message (or text ""))
-      (puthash message-id (cons (copy-marker (nth 1 efrit-agent--streaming-message))
-                                (copy-marker (nth 2 efrit-agent--streaming-message) t))
-               efrit-sync-peer--messages))
+  "Show the whole TEXT of MESSAGE-ID: replace what was drawn for it before.
+The new text goes where the old was, so a steer echo, a note or a tool
+row drawn after the message stays below it.  A redraw of the message
+being streamed drops the open state instead of closing it: a closing
+pass on text about to be replaced only left blank lines behind.
+Another open message is closed first.  The closing pass, when
+STREAMING is nil, renders the region's Markdown in place."
+  (let ((entry (gethash message-id efrit-sync-peer--messages)))
+    (efrit-agent--stream-flush)
+    (when efrit-agent--streaming-message
+      (if (and entry (equal (nth 0 efrit-agent--streaming-message) (cdr entry)))
+          (setq efrit-agent--streaming-message nil)
+        (efrit-agent--stream-end-message)))
+    (let ((region (and entry (efrit-sync-peer--message-region entry))))
+      (when region
+        (efrit-agent--with-render
+          (delete-region (car region) (cdr region))))
+      (efrit-agent--stream-start-message (or text "") (and region (car entry))))
+    (when entry (set-marker (car entry) nil))
+    (puthash message-id (cons (nth 1 efrit-agent--streaming-message)
+                              (nth 0 efrit-agent--streaming-message))
+             efrit-sync-peer--messages)
     (unless streaming
       (efrit-agent--stream-end-message))))
 

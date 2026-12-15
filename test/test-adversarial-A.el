@@ -443,11 +443,11 @@ verdict says so, and a later edit to the same file is reviewed again:
 nobody approved the first one."
   (let ((efrit-review-enabled t)
         (verdict (efrit-review--failure-verdict "reviewer down" '(write))))
-    (should (eq 'approve (car verdict)))
-    (should (efrit-review-verdict-unreviewed-p verdict))
+    (should (eq 'approve (efrit-review-verdict-decision verdict)))
+    (should (efrit-review-verdict-unreviewed verdict))
     (should (string-match-p "reviewer down" (efrit-review-verdict-reason verdict)))
-    (should-not (efrit-review-verdict-unreviewed-p (cons 'approve "fine")))
-    (should-not (efrit-review-verdict-unreviewed-p (cons 'approve nil))))
+    (should-not (efrit-review-verdict-unreviewed (efrit-review-verdict-create :decision 'approve :reason "fine")))
+    (should-not (efrit-review-verdict-unreviewed (efrit-review-verdict-create :decision 'approve))))
   ;; through the loop: review 1 fails, review 2 happens
   (let* ((efrit-review-enabled t)
          (efrit-review--covered (make-hash-table :test 'equal))

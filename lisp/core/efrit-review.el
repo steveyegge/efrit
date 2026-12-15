@@ -885,55 +885,102 @@ SESSION-DIFF the change the session made so far (efrit-session-diff)."
     ("messages" . [(("role" . "user")
                     ("content" . ,(efrit-review--user-message intent proposer-text batch recap conversation session-diff)))])))
 
-(defvar efrit-review--last-vouch nil
-  "(:confidence C :grant SCOPE :emacs REASON-OR-NIL) from the last parsed approve, or nil.
-Set by `efrit-review-parse-verdict'; read by the loop right after.
-:emacs is the reviewer's reason when it judged that starting another
-Emacs is for testing with no in-process alternative.")
+(cl-defstruct (efrit-review-vouch
+               (:constructor efrit-review-vouch-create)
+               (:copier nil))
+  "What the reviewer vouches for beside an approve.
+CONFIDENCE is its number, 0..1.  GRANT is the scope it named, `once'
+or `session', or nil.  EMACS is its reason when it judged that
+starting another Emacs is for testing with no in-process
+alternative, else nil."
+  confidence grant emacs)
+
+(cl-defstruct (efrit-review-verdict
+               (:constructor efrit-review-verdict-create)
+               (:copier nil))
+  "The answer to one review: the reviewer's, or the failure policy's.
+DECISION is a symbol from `efrit-review-verdicts'.  REASON is the
+reviewer's text, or why no review happened, or nil.  VOUCH is an
+`efrit-review-vouch' when the reviewer approved with a confidence.
+UNREVIEWED is the failure text when the policy, not a reviewer, let
+the batch through: the loop runs it but records no cover and reads
+no vouch.  The vouch travels inside the verdict it came with, so a
+reviewer's confidence is never read for another batch or session."
+  decision reason vouch unreviewed)
+
+(defconst efrit-review--verdict-lead-regexp
+  "\\`[ \t\n\r]*\\(?:```[A-Za-z]*[ \t]*\n[ \t\n\r]*\\)?"
+  "What may precede the verdict object: whitespace, or an opening code fence.")
+
+(defun efrit-review--balanced-object-end (text start)
+  "The index after the {...} span that opens at START in TEXT, or nil."
+  (let ((depth 0) (i start) (end nil) (in-string nil) (escaped nil))
+    (while (and (< i (length text)) (not end))
+      (let ((c (aref text i)))
+        (cond
+         (escaped (setq escaped nil))
+         ((and in-string (eq c ?\\)) (setq escaped t))
+         ((eq c ?\") (setq in-string (not in-string)))
+         ((and (not in-string) (eq c ?{)) (cl-incf depth))
+         ((and (not in-string) (eq c ?}))
+          (cl-decf depth)
+          (when (zerop depth) (setq end (1+ i))))))
+      (cl-incf i))
+    end))
+
+(defun efrit-review--verdict-object (text start)
+  "Read the verdict object that opens at START in TEXT: (VERDICT . END), or nil.
+VERDICT is an `efrit-review-verdict', END the index after the object.
+nil when the span is not a JSON object naming a decision from
+`efrit-review-verdicts'."
+  (when-let* ((end (efrit-review--balanced-object-end text start)))
+    (condition-case nil
+        (let* ((parsed (json-parse-string (substring text start end) :object-type 'alist))
+               (verdict (alist-get 'verdict parsed))
+               (reason (alist-get 'reason parsed))
+               (confidence (alist-get 'confidence parsed))
+               (grant (alist-get 'grant parsed))
+               (emacs (alist-get 'emacs parsed))
+               (emacs-reason (alist-get 'emacs_reason parsed))
+               (sym (and (stringp verdict) (intern (downcase verdict)))))
+          (when (memq sym efrit-review-verdicts)
+            (cons (efrit-review-verdict-create
+                   :decision sym
+                   :reason (and (stringp reason) reason)
+                   :vouch (and (eq sym 'approve) (numberp confidence)
+                               (efrit-review-vouch-create
+                                :confidence (float confidence)
+                                :grant (and (stringp grant) (intern (downcase grant)))
+                                :emacs (and (equal emacs "testing")
+                                            (if (stringp emacs-reason) emacs-reason "testing")))))
+                  end)))
+      (error nil))))
 
 (defun efrit-review-parse-verdict (text)
-  "Parse the reviewer's TEXT into (VERDICT . REASON), or nil if malformed.
-VERDICT is a symbol from `efrit-review-verdicts'.  Tolerates prose
-around the object by taking the first {...} span."
+  "Parse the reviewer's TEXT into an `efrit-review-verdict', or nil if malformed.
+The object must open the text, after whitespace or an opening code
+fence at most: the reviewer's view holds text the proposer wrote, and
+a verdict-shaped object quoted from it must not pass as the answer.
+A reject stands whatever follows it.  An approve followed by an
+object that rejects is ambiguous: the result is nil and the failure
+policy decides (`efrit-review-on-failure')."
   (when (stringp text)
-    ;; The first balanced {...}: the greedy span to the LAST brace broke
-    ;; when the reviewer added a second object or an example after its
-    ;; verdict, and every review then failed as malformed (2026-09-25).
-    (let ((start (string-search "{" text)) (obj nil))
-      (while (and start (not obj))
-        (let ((depth 0) (i start) (end nil) (in-string nil) (escaped nil))
-          (while (and (< i (length text)) (not end))
-            (let ((c (aref text i)))
-              (cond
-               (escaped (setq escaped nil))
-               ((and in-string (eq c ?\\)) (setq escaped t))
-               ((eq c ?\") (setq in-string (not in-string)))
-               ((and (not in-string) (eq c ?{)) (cl-incf depth))
-               ((and (not in-string) (eq c ?}))
-                (cl-decf depth)
-                (when (zerop depth) (setq end (1+ i))))))
-            (cl-incf i))
-          (when end
-            (condition-case nil
-                (let* ((parsed (json-parse-string (substring text start end) :object-type 'alist))
-                       (verdict (alist-get 'verdict parsed))
-                       (reason (alist-get 'reason parsed))
-                       (confidence (alist-get 'confidence parsed))
-                       (grant (alist-get 'grant parsed))
-                       (emacs (alist-get 'emacs parsed))
-                       (emacs-reason (alist-get 'emacs_reason parsed))
-                       (sym (and (stringp verdict) (intern (downcase verdict)))))
-                  (when (memq sym efrit-review-verdicts)
-                    (setq efrit-review--last-vouch
-                          (and (eq sym 'approve) (numberp confidence)
-                               (list :confidence (float confidence)
-                                     :grant (and (stringp grant) (intern (downcase grant)))
-                                     :emacs (and (equal emacs "testing")
-                                                 (if (stringp emacs-reason) emacs-reason "testing")))))
-                    (setq obj (cons sym (and (stringp reason) reason)))))
-              (error nil)))
-          (setq start (and (not obj) (string-search "{" text (1+ start))))))
-      obj)))
+    (let* ((start (save-match-data
+                    (string-match efrit-review--verdict-lead-regexp text)
+                    (match-end 0)))
+           (first (and (< start (length text)) (eq (aref text start) ?{)
+                       (efrit-review--verdict-object text start)))
+           (verdict (car first)))
+      (when verdict
+        (if (eq (efrit-review-verdict-decision verdict) 'reject)
+            verdict
+          (let ((pos (string-search "{" text (cdr first))) (conflict nil))
+            (while (and pos (not conflict))
+              (let ((later (efrit-review--verdict-object text pos)))
+                (when (and later (not (eq (efrit-review-verdict-decision (car later)) 'approve)))
+                  (setq conflict t))
+                (setq pos (string-search "{" text (if later (cdr later) (1+ pos))))))
+            (unless conflict verdict)))))))
 
 (defun efrit-review--response-text (response)
   "The concatenated text of RESPONSE's content blocks."
@@ -948,25 +995,19 @@ around the object by taking the first {...} span."
 (defun efrit-review--failure-verdict (why &optional classes)
   "The verdict used when the review call fails, per `efrit-review-on-failure'.
 CLASSES are the permission classes of the batch under review.  An
-approval by policy is `(approve unreviewed . WHY)': the loop runs the
-batch but records no cover and reads no vouch, since nobody judged
-it (`efrit-review-verdict-unreviewed-p')."
+approval by policy carries WHY in its `unreviewed' slot: the loop
+runs the batch but records no cover and reads no vouch, since nobody
+judged it."
   (let ((policy (efrit-review-failure-policy classes)))
     (efrit-log 'warn "review: call failed (%s); policy %s for %s" why policy classes)
     (if (eq policy 'reject)
-        (cons 'reject (format "the review could not be completed (%s); nothing was run" why))
-      (cons 'approve (cons 'unreviewed why)))))
-
-(defun efrit-review-verdict-unreviewed-p (verdict)
-  "Non-nil when VERDICT is an approval by the failure policy, not by a reviewer."
-  (eq (car-safe (cdr verdict)) 'unreviewed))
-
-(defun efrit-review-verdict-reason (verdict)
-  "VERDICT's reason as text, or nil: the reviewer's, or why no review happened."
-  (if (efrit-review-verdict-unreviewed-p verdict)
-      (format "not reviewed: the review could not be completed (%s); allowed by policy"
-              (cddr verdict))
-    (cdr verdict)))
+        (efrit-review-verdict-create
+         :decision 'reject
+         :reason (format "the review could not be completed (%s); nothing was run" why))
+      (efrit-review-verdict-create
+       :decision 'approve
+       :reason (format "not reviewed: the review could not be completed (%s); allowed by policy" why)
+       :unreviewed why))))
 
 (defvar efrit-review--pending (make-hash-table :test 'equal)
   "Session id -> t while that session's review request is out.
@@ -992,8 +1033,9 @@ having nothing in flight (`efrit-repl-loop-idle-between-requests-p').")
   "Review the reviewable tool calls in CONTENT for SESSION-ID, asynchronously.
 MESSAGES is the conversation so far: the reviewer reads the user's
 request, the turns before it and the agent's steps since it from
-them.  CALLBACK is called with (VERDICT . REASON), VERDICT being
-`approve' or `reject'.  It is called exactly once, on the main loop.
+them.  CALLBACK is called with an `efrit-review-verdict' whose
+decision is `approve' or `reject'.  It is called exactly once, on the
+main loop.
 When a decision backend is configured, the advisor is asked first,
 for at most `efrit-review-advisor-timeout' seconds; its lines go under
 the calls in the reviewer's view and never decide anything."
@@ -1031,11 +1073,13 @@ the calls in the reviewer's view and never decide anything."
                    (unless done
                      (setq done t)
                      (remhash session-id efrit-review--pending)
-                     (efrit-log 'info "review %s: %s%s" session-id (car verdict)
-                                (if (cdr verdict) (format " (%s)" (efrit-review-verdict-reason verdict)) ""))
+                     (efrit-log 'info "review %s: %s%s" session-id (efrit-review-verdict-decision verdict)
+                                (if (efrit-review-verdict-reason verdict)
+                                    (format " (%s)" (efrit-review-verdict-reason verdict))
+                                  ""))
                      (efrit-publish 'review-verdict
                                     `((:session-id . ,session-id)
-                                      (:verdict . ,(car verdict))
+                                      (:verdict . ,(efrit-review-verdict-decision verdict))
                                       (:reason . ,(efrit-review-verdict-reason verdict))
                                       (:prompt . ,prompt)))
                      (funcall callback verdict)))))

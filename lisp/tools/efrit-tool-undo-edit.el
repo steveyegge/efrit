@@ -41,6 +41,13 @@
   :type 'integer
   :group 'efrit-tool-utils)
 
+(defcustom efrit-undo-edit-max-age-days 30
+  "Days an undo entry is kept after the last edit of its file; nil keeps all.
+The undo directory holds full copies of edited files; every
+registered edit deletes the entries older than this."
+  :type '(choice (const :tag "Keep forever" nil) integer)
+  :group 'efrit-tool-utils)
+
 (defconst efrit-undo-edit-directory-modes #o700
   "Modes of the undo directory: it holds full copies of edited files.")
 
@@ -230,6 +237,28 @@ Returns a standard tool response with undo info."
 
 ;;; Hook Integration - Track edits automatically
 
+(defun efrit-undo-edit--prune-stale ()
+  "Delete the undo and metadata files untouched for `efrit-undo-edit-max-age-days'.
+The two files of a key go together: a key keeps both or neither, so
+a listing of metadata never names a history that is gone."
+  (when (and efrit-undo-edit-max-age-days
+             (file-directory-p efrit-undo-edit-dir))
+    (let ((cutoff (time-subtract (current-time)
+                                 (* efrit-undo-edit-max-age-days 24 60 60)))
+          (files-by-key (make-hash-table :test 'equal)))
+      (dolist (file (directory-files efrit-undo-edit-dir t "\\.\\(undo\\|meta\\)\\'" t))
+        (push file (gethash (file-name-base file) files-by-key)))
+      (maphash (lambda (_key files)
+                 (when (cl-every (lambda (file)
+                                   (time-less-p (file-attribute-modification-time
+                                                 (file-attributes file))
+                                                cutoff))
+                                 files)
+                   (dolist (file files)
+                     (when (file-exists-p file)
+                       (delete-file file)))))
+               files-by-key))))
+
 ;; Helper to register edit with undo system
 (cl-defun efrit-undo-edit--register-edit (file-path old-content &key new-content sensitive created)
   "Register an edit: save OLD-CONTENT as undo point for FILE-PATH.
@@ -237,7 +266,10 @@ NEW-CONTENT is what efrit wrote; its hash is stored and `undo_edit'
 refuses when the file no longer matches it.  SENSITIVE non-nil keeps
 the hash only, no copy of the content: the undo directory is not a
 place for credentials.  CREATED non-nil records that efrit made the
-file, so the undo is its deletion."
+file, so the undo is its deletion.  Entries untouched for
+`efrit-undo-edit-max-age-days' are deleted first, this file's own
+included: a history that old starts again from this edit."
+  (efrit-undo-edit--prune-stale)
   (efrit-undo-edit--add-version
    file-path
    (append (and new-content `((hash . ,(efrit-undo-edit--content-hash new-content))))

@@ -42,20 +42,21 @@
 (require 'efrit-sandbox-eval)
 (declare-function efrit-tools--call-with-input-blocked "efrit-tools" (thunk))
 
-(defun efrit-tool-lisp-dev--run-guarded (shown run)
-  "Call RUN under the sandbox and return its value.
-SHOWN is the form the user approves and the inspector reads: what the
-tool is about to do, with every model-supplied piece in it (a command
-name, a path, a selector).  RUN is called with the form to carry out:
-SHOWN itself, or what the user typed in its place at the prompt.
-With the sandbox on this goes through `efrit-sandbox-eval-form', so
-the `elisp' capability is checked and the file, process, buffer and
-definition guards are active while RUN runs; with it off, RUN runs as
-eval_sexp would.  The `load' and `call-interactively' these tools do
-are their own code, not the model's, and stay out of SHOWN: the
-inspector refuses both by name."
+(defun efrit-tool-lisp-dev--run-guarded (tool shown run)
+  "Call RUN under the sandbox as TOOL and return its value.
+TOOL is the calling tool's name: the prompt names it as the one asking,
+and an edited form comes back under it.  SHOWN is the form the user
+approves and the inspector reads: what the tool is about to do, with
+every model-supplied piece in it (a command name, a path, a selector).
+RUN is called with the form to carry out: SHOWN itself, or what the
+user typed in its place at the prompt.  With the sandbox on this goes
+through `efrit-sandbox-eval-form', so the `elisp' capability is
+checked and the file, process, buffer and definition guards are active
+while RUN runs; with it off, RUN runs as eval_sexp would.  The `load'
+and `call-interactively' these tools do are their own code, not the
+model's, and stay out of SHOWN: the inspector refuses both by name."
   (if (bound-and-true-p efrit-sandbox-enabled)
-      (efrit-sandbox-eval-form shown run)
+      (efrit-sandbox-eval-form shown run tool)
     (funcall run shown)))
 
 (declare-function efrit-review-flags--text-effects "efrit-review-flags")
@@ -104,7 +105,7 @@ load provided and the top-level definitions the file holds."
         ;; under the same guards as an eval_sexp form, after the same
         ;; `elisp' check
         (efrit-tool-lisp-dev--run-guarded
-         shown
+         "load_project_file" shown
          (lambda (form)
            (if (equal form shown)
                (cl-letf (((symbol-function 'message)
@@ -146,7 +147,7 @@ output captured; failures come back with their messages, capped at
       ;; the tests are project code: they run under the sandbox's guards
       (let ((shown `(run_ert ,(format "%S" selector))))
         (efrit-tool-lisp-dev--run-guarded
-         shown
+         "run_ert" shown
          (lambda (form)
            (if (equal form shown)
                (with-temp-buffer
@@ -267,7 +268,7 @@ cannot be driven here; use `form' with the arguments spelled out."
           ;; blocked, as eval_sexp runs: a command that reads the
           ;; minibuffer fails here instead of wedging the loop.
           (efrit-tool-lisp-dev--run-guarded
-           shown
+           "reproduce_command" shown
            (lambda (form)
              (let ((debugger (lambda (&rest _)
                                (unless frames
@@ -418,7 +419,7 @@ hangs; use `args' to pass what the prompt would have read."
                      (lambda ()
                        (setq outcome
                              (efrit-tool-lisp-dev--run-guarded
-                              shown
+                              "probe_command" shown
                               (lambda (f)
                                 (efrit-tools--call-with-input-blocked
                                  (lambda () (eval (if (equal f shown) form f) t)))))))))

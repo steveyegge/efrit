@@ -89,14 +89,15 @@ When nil (or curl is missing) the url-retrieve path is used."
   callback on-text
   (buffer "")            ; unparsed tail of the SSE stream
   (blocks nil)           ; list of (INDEX . HASH) in reverse
-  (json-acc nil)         ; alist INDEX -> accumulated input_json string
+  (json-acc nil)         ; alist INDEX -> input_json pieces, newest first
   message                ; hash from message_start (usage, model, id)
   stop-reason usage
   (finished nil) (partial nil) (cancelled nil)
   (error-body "")
   (started nil)           ; float-time the request left, for the log
   (context nil)           ; (URL MODEL TRANSPORT PURPOSE) for error messages
-  (session-id nil))       ; `efrit-current-session-id' when the request left
+  (session-id nil)        ; `efrit-current-session-id' when the request left
+  (pending nil))          ; alist INDEX -> alist KEY -> delta pieces, newest first
 
 (defvar efrit-api-stream--active nil
   "List of in-flight `efrit-api-stream' structs.")
@@ -124,6 +125,38 @@ the call with an error result instead of running it."
                 input)
        input))))
 
+;; Deltas are collected as lists of pieces and joined once, at the
+;; block's stop or when the blocks are read: `concat' onto the growing
+;; string copied the whole block at every delta, quadratic in the
+;; block's size, inside the process filter.
+
+(defun efrit-api-stream--push-delta (st idx key piece)
+  "Queue PIECE for KEY of block IDX in ST; `efrit-api-stream--settle' joins it."
+  (let ((block-cell (assoc idx (efrit-api-stream-pending st))))
+    (unless block-cell
+      (setq block-cell (cons idx nil))
+      (push block-cell (efrit-api-stream-pending st)))
+    (let ((key-cell (assoc key (cdr block-cell))))
+      (if key-cell
+          (push piece (cdr key-cell))
+        (push (cons key (list piece)) (cdr block-cell))))))
+
+(defun efrit-api-stream--settle (st &optional idx)
+  "Join the queued deltas of block IDX (every block when nil) into its hash in ST.
+Idempotent: a settled block has nothing queued until the next delta."
+  (let (kept)
+    (dolist (block-cell (efrit-api-stream-pending st))
+      (if (and idx (not (equal idx (car block-cell))))
+          (push block-cell kept)
+        (when-let* ((blk (cdr (assoc (car block-cell) (efrit-api-stream-blocks st)))))
+          (pcase-dolist (`(,key . ,pieces) (cdr block-cell))
+            (puthash key (concat (or (gethash key blk) "") (mapconcat #'identity (nreverse pieces) "")) blk)))))
+    (setf (efrit-api-stream-pending st) (nreverse kept))))
+
+(defun efrit-api-stream--json-text (acc)
+  "The input JSON text of the json-acc cell ACC, its pieces joined."
+  (mapconcat #'identity (reverse (cdr acc)) ""))
+
 (defun efrit-api-stream--handle-event (st event data)
   "Fold one SSE EVENT with parsed DATA (hash) into ST."
   (pcase event
@@ -136,7 +169,7 @@ the call with an error result instead of running it."
             (blk (copy-hash-table (gethash "content_block" data))))
        (when (equal (gethash "type" blk) "tool_use")
          ;; input arrives as JSON deltas; start empty
-         (push (cons idx "") (efrit-api-stream-json-acc st)))
+         (push (cons idx nil) (efrit-api-stream-json-acc st)))
        (when (equal (gethash "type" blk) "text")
          (puthash "text" (or (gethash "text" blk) "") blk))
        (push (cons idx blk) (efrit-api-stream-blocks st))))
@@ -148,29 +181,26 @@ the call with an error result instead of running it."
          (pcase (gethash "type" delta)
            ("text_delta"
             (let ((text (gethash "text" delta)))
-              (puthash "text" (concat (gethash "text" blk) text) blk)
+              (efrit-api-stream--push-delta st idx "text" text)
               (when-let* ((fn (efrit-api-stream-on-text st)))
                 (condition-case err (funcall fn text)
                   (error (efrit-log 'warn "on-text callback: %s" (error-message-string err)))))))
            ("input_json_delta"
             (let ((cell (assoc idx (efrit-api-stream-json-acc st))))
-              (setcdr cell (concat (cdr cell) (gethash "partial_json" delta)))))
+              (push (gethash "partial_json" delta) (cdr cell))))
            ("thinking_delta"
-            (puthash "thinking" (concat (or (gethash "thinking" blk) "")
-                                        (gethash "thinking" delta))
-                     blk))
+            (efrit-api-stream--push-delta st idx "thinking" (gethash "thinking" delta)))
            ;; the block's signature comes last, in one or more deltas;
            ;; the API takes the block back only with it
            ("signature_delta"
-            (puthash "signature" (concat (or (gethash "signature" blk) "")
-                                         (gethash "signature" delta))
-                     blk))))))
+            (efrit-api-stream--push-delta st idx "signature" (gethash "signature" delta)))))))
     ("content_block_stop"
      (let* ((idx (gethash "index" data))
             (blk (cdr (assoc idx (efrit-api-stream-blocks st))))
             (acc (assoc idx (efrit-api-stream-json-acc st))))
+       (efrit-api-stream--settle st idx)
        (when (and blk acc)
-         (puthash "input" (efrit-api-stream--tool-input (gethash "name" blk) (cdr acc)) blk)
+         (puthash "input" (efrit-api-stream--tool-input (gethash "name" blk) (efrit-api-stream--json-text acc)) blk)
          ;; what stays in json-acc is a tool_use block whose stop never came
          (setf (efrit-api-stream-json-acc st) (delq acc (efrit-api-stream-json-acc st))))))
     ("message_delta"
@@ -220,6 +250,7 @@ the call with an error result instead of running it."
 
 (defun efrit-api-stream-response (st)
   "Build the non-streaming response hash for ST from what has arrived."
+  (efrit-api-stream--settle st)
   (let ((resp (if (efrit-api-stream-message st)
                   (copy-hash-table (efrit-api-stream-message st))
                 (make-hash-table :test 'equal)))
@@ -240,7 +271,7 @@ the call with an error result instead of running it."
     ;; empty input of content_block_start: finalize from what arrived
     (dolist (acc (efrit-api-stream-json-acc st))
       (when-let* ((blk (cdr (assoc (car acc) blocks))))
-        (puthash "input" (efrit-api-stream--tool-input (gethash "name" blk) (cdr acc)) blk)))
+        (puthash "input" (efrit-api-stream--tool-input (gethash "name" blk) (efrit-api-stream--json-text acc)) blk)))
     (puthash "content" (vconcat (mapcar #'cdr blocks)) resp)
     (puthash "stop_reason"
              (cond
@@ -336,6 +367,7 @@ the call with an error result instead of running it."
   "Non-nil if ST holds at least one text block with content.
 Tool_use blocks are not kept on cancel: a half-built call has nothing
 to execute and no result to pair with."
+  (efrit-api-stream--settle st)
   (cl-some (lambda (b)
              (let ((blk (cdr b)))
                (and (equal (gethash "type" blk) "text")

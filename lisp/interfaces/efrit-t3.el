@@ -140,21 +140,41 @@ thread list opens (`efrit-t3-threads')."
                  (efrit-t3--on-closed env code reason rpc)))
     env))
 
+(defvar efrit-t3--discarded-rpcs nil
+  "Open rpc sessions `efrit-t3--close-previous-rpc' closed on purpose.
+Their close is still to come and is not news; `efrit-t3--on-closed'
+drops each one as its close arrives.")
+
 (defun efrit-t3--close-previous-rpc (env)
   "Connecting ENV again: close the rpc it has, and forget it first.
 Forgotten before the close, so its `on-close' (which may run after
-the new socket opened) is not taken for the current connection's."
+the new socket opened) is not taken for the current connection's.
+An open one is also remembered in `efrit-t3--discarded-rpcs', since
+its close arrives while ENV is `connecting' with no rpc, which is
+otherwise the shape of a connect that failed."
   (when-let* ((old (efrit-t3-env-rpc env)))
     (setf (efrit-t3-env-rpc env) nil)
+    (when (efrit-t3-rpc-open-p old)
+      (push old efrit-t3--discarded-rpcs))
     (ignore-errors (efrit-t3-rpc-close old))))
 
 (defun efrit-t3--on-closed (env code reason &optional rpc)
   "The connection to ENV ended with CODE and REASON: tell every buffer.
 RPC is the session that closed; one that is not ENV's current one (an
-earlier connection) is ignored.  A nil RPC is a bootstrap failure,
-before any session existed."
-  (when (or (null rpc) (eq rpc (efrit-t3-env-rpc env)))
-    (efrit-t3--mark-closed env code reason)))
+earlier connection, or one `efrit-t3--close-previous-rpc' discarded)
+is ignored.  A nil RPC is a bootstrap failure, before any session
+existed.  An RPC that never opened (a refused or unreachable host, a
+handshake that failed or timed out) never became ENV's: while ENV is
+still `connecting' with no rpc, its close is the outcome of this
+connect and ends the wait."
+  (cond
+   ((and rpc (memq rpc efrit-t3--discarded-rpcs))
+    (setq efrit-t3--discarded-rpcs (delq rpc efrit-t3--discarded-rpcs)))
+   ((or (null rpc)
+        (eq rpc (efrit-t3-env-rpc env))
+        (and (null (efrit-t3-env-rpc env))
+             (eq (efrit-t3-env-state env) 'connecting)))
+    (efrit-t3--mark-closed env code reason))))
 
 (defun efrit-t3--mark-closed (env code reason)
   (setf (efrit-t3-env-state env) 'closed)

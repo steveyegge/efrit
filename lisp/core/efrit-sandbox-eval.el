@@ -774,13 +774,21 @@ it decides how the argv is read out of ARGS."
                                        :cap 'shell :target line :tool "eval_sexp"
                                        :detail (efrit-sandbox-shell-emacs-refusal line)))))))))
          (t
-          (efrit-sandbox-check 'shell line "eval_sexp"
-                               (format "subprocess via %s: %s%s"
-                                       (or name "make-process")
-                                       (if (stringp line) line "process")
-                                       (let ((why (and (listp command) (stringp (car command))
-                                                       (efrit-sandbox-eval--this-emacs-p (car command))
-                                                       (efrit-sandbox--turn-get :emacs-vouched))))
+          (let* ((this-emacs (and (listp command) (stringp (car command))
+                                  (efrit-sandbox-eval--this-emacs-p (car command))))
+                 (why (and this-emacs (efrit-sandbox--turn-get :emacs-vouched)))
+                 ;; an external Emacs the vouch or the option let
+                 ;; through is asked about every time: the vouch
+                 ;; buys the question, not a run under a `shell'
+                 ;; default grant
+                 (efrit-sandbox-shell-ask-every-time-lines
+                  (if (and this-emacs (stringp line))
+                      (cons line efrit-sandbox-shell-ask-every-time-lines)
+                    efrit-sandbox-shell-ask-every-time-lines)))
+            (efrit-sandbox-check 'shell line "eval_sexp"
+                                 (format "subprocess via %s: %s%s"
+                                         (or name "make-process")
+                                         (if (stringp line) line "process")
                                          (if (stringp why) (format "\nreviewer: an external Emacs for testing: %s" why) "")))))))))
   ;; A nested advised call (call-process under shell-command-to-string)
   ;; runs with the guard suppressed: the outer check already passed.
@@ -1273,39 +1281,55 @@ forbidden symbol `advice-add' does internally."
   :type 'integer
   :group 'efrit-sandbox)
 
-(defun efrit-sandbox-eval--describe-form (form)
-  "FORM pretty-printed for the sandbox prompt, cut to a readable size."
-  (let ((text (condition-case nil
-                  (string-trim-right (pp-to-string form))
-                (error (format "%S" form)))))
-    (if (> (length text) efrit-sandbox-eval-detail-max-chars)
-        (concat (substring text 0 efrit-sandbox-eval-detail-max-chars)
-                (format "\n… [%d more chars]" (- (length text) efrit-sandbox-eval-detail-max-chars)))
-      text)))
+(defun efrit-sandbox-eval--form-text (form)
+  "FORM pretty-printed, whole: what the prompt's edit and details views show."
+  (condition-case nil
+      (string-trim-right (pp-to-string form))
+    (error (format "%S" form))))
+
+(defun efrit-sandbox-eval--describe-form (text)
+  "TEXT, a form's `efrit-sandbox-eval--form-text', cut to a readable size.
+Returns TEXT itself when it fits `efrit-sandbox-eval-detail-max-chars',
+else its head with a note that says how much is missing.  The request's
+detail is this cut text (the denial the model reads carries it, so a
+huge form is not echoed back); the whole TEXT is the request's input."
+  (if (> (length text) efrit-sandbox-eval-detail-max-chars)
+      (concat (substring text 0 efrit-sandbox-eval-detail-max-chars)
+              (format "\n… [%d more chars]" (- (length text) efrit-sandbox-eval-detail-max-chars)))
+    text))
 
 (defvar efrit-sandbox-eval--nesting 0
   "How many `efrit-sandbox-eval-form' calls are active; the handler entry
 stays on `file-name-handler-alist' until the outermost returns.")
 
-(defun efrit-sandbox-eval-form (form &optional evaluator)
+(defun efrit-sandbox-eval-form (form &optional evaluator tool)
   "Evaluate FORM under the sandbox; return its value.
 Requires the `elisp' capability, refuses forms the static inspection
 rejects (signalling `efrit-sandbox-denied' with a request whose
 detail explains), and runs FORM with the file-name handler and
 process advice active.  EVALUATOR, if given, is called with FORM
-instead of `eval' (the caller's timeout/input-blocking wrapper)."
-  ;; The detail is the form itself: that is what the user is deciding
-  ;; about.  Pretty-printed and capped so a huge form stays readable.
-  (efrit-sandbox-check 'elisp t "eval_sexp" (efrit-sandbox-eval--describe-form form))
-  ;; the user may have rewritten the form at the prompt
-  (when-let* ((edited (efrit-sandbox-take-edited-input "eval_sexp")))
-    (efrit-log 'info "eval_sexp: evaluating the user's edited form instead of the model's")
-    (setq form (car (read-from-string edited))))
-  (when-let* ((why (efrit-sandbox-eval-inspect form)))
-    (efrit-log 'warn "sandbox: refused eval form: %s" why)
-    (signal 'efrit-sandbox-denied
-            (list (efrit-sandbox-request-create :cap 'elisp :target t :tool "eval_sexp"
-                                                :detail why))))
+instead of `eval' (the caller's timeout/input-blocking wrapper).
+TOOL (default \"eval_sexp\") names the tool the user approves at the
+prompt; an edited form comes back under the same name
+\(`efrit-sandbox-take-edited-input')."
+  (let ((tool (or tool "eval_sexp")))
+    ;; The detail is the form itself: that is what the user is deciding
+    ;; about.  Pretty-printed and capped so a huge form stays readable;
+    ;; the whole text rides on the request for the prompt's edit and
+    ;; details views when the cap cut it.
+    (let* ((text (efrit-sandbox-eval--form-text form))
+           (detail (efrit-sandbox-eval--describe-form text)))
+      (efrit-sandbox-check 'elisp t tool detail (unless (eq detail text) text)))
+    ;; the user may have rewritten the form at the prompt: the prompt
+    ;; stored it under the request's tool, so the same name reads it
+    (when-let* ((edited (efrit-sandbox-take-edited-input tool)))
+      (efrit-log 'info "%s: evaluating the user's edited form instead of the model's" tool)
+      (setq form (car (read-from-string edited))))
+    (when-let* ((why (efrit-sandbox-eval-inspect form)))
+      (efrit-log 'warn "sandbox: refused eval form: %s" why)
+      (signal 'efrit-sandbox-denied
+              (list (efrit-sandbox-request-create :cap 'elisp :target t :tool tool
+                                                  :detail why)))))
   ;; what passed inspection is what runs: the cl-letf rewrite included
   (setq form (efrit-sandbox-eval--rewrite-letf form))
   (efrit-sandbox-eval--install-advice)

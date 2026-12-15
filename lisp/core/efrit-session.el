@@ -36,8 +36,33 @@
 (require 'efrit-session-transcript)
 (require 'efrit-repl-session)
 
-;; Initialize the context system on load
-(efrit-context-init)
+;;; Enabling the subsystem
+;;
+;; Nothing here runs at load.  `efrit-session-ensure' is called when a
+;; session starts (efrit-do's context setup, the agent buffer's mode),
+;; so a `require', a byte-compile or `efrit-reload' installs no hook,
+;; starts no timer and reads no file.
+
+(defvar efrit-session--context-restored nil
+  "Non-nil once `efrit-context-init' read the persisted context.
+It is read once per Emacs: a second read would replace the unified
+context in memory and insert every ring item a second time.")
+
+(defun efrit-session-ensure ()
+  "Install the session subsystem's global state; a second call changes nothing.
+The metrics hooks and the auto-save timer (`efrit-session-metrics-ensure'),
+and the persisted unified context and context ring (`efrit-context-init',
+read once)."
+  (efrit-session-metrics-ensure)
+  (unless efrit-session--context-restored
+    (setq efrit-session--context-restored t)
+    (efrit-context-init)))
+
+(defun efrit-session-disable ()
+  "Remove the hooks and the timer `efrit-session-ensure' installed.
+The restored context stays in memory: reading it again would double
+the ring."
+  (efrit-session-metrics-disable))
 
 ;;; Public API: Session Continuation (from efrit-session-worklog)
 ;;

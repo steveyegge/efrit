@@ -51,6 +51,7 @@
 (declare-function efrit-agent-buffers "efrit-agent-core")
 (declare-function efrit-agent-display "efrit-agent-core")
 (declare-function efrit-agent-buffer-for "efrit-agent-core")
+(declare-function efrit-agent-turn-starts "efrit-agent-core" (&optional end))
 (declare-function efrit-repl-session-get "efrit-repl-session")
 (declare-function efrit-repl-session-buffer "efrit-repl-session")
 (declare-function efrit-repl-session-status "efrit-repl-session")
@@ -423,15 +424,10 @@ the full e\")."
             (efrit-repl-session-buffer s))))))
 
 (defun efrit-agent-ring--last-turn-start (buffer)
-  "Where the last user line of BUFFER starts, or nil."
+  "Where the last turn of BUFFER starts, or nil (`efrit-agent-turn-starts')."
   (with-current-buffer buffer
     (when (and efrit-agent--conversation-end (marker-position efrit-agent--conversation-end))
-      (let ((pos (point-min)) (last nil)
-            (end (marker-position efrit-agent--conversation-end)))
-        (while (setq pos (text-property-any pos end 'efrit-type 'user-message))
-          (setq last pos)
-          (setq pos (or (next-single-property-change pos 'efrit-type nil end) end)))
-        last))))
+      (car (last (efrit-agent-turn-starts (marker-position efrit-agent--conversation-end)))))))
 
 (defun efrit-agent-ring--viewing-p (buffer)
   "Non-nil when BUFFER is in the selected window of a focused frame, showing its reply.
@@ -603,7 +599,8 @@ exist across a reload (tzz, 2026-10-14: \"the text is still there\")."
   (remove-function after-focus-change-function #'efrit-agent-ring--view-changed)
   (efrit-agent-ring--stop-heartbeat))
 
-(efrit-agent-ring-install)
+;; `efrit-agent-ring-install' runs from `efrit-agent--ensure-global-hooks'
+;; (efrit-agent.el) with the first agent buffer, not at load.
 
 (provide 'efrit-agent-ring)
 

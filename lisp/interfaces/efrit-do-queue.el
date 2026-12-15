@@ -12,12 +12,13 @@
 ;; Command queueing integration for Efrit's async execution.
 ;; Allows users to queue multiple `efrit-do` commands for sequential execution.
 ;;
-;; When a session completes, the next queued command is automatically executed.
+;; When a session completes, `efrit-do' starts the next queued command
+;; (see `efrit-do--on-async-complete' in efrit-do.el).
 ;; Users can:
 ;; - Queue commands with `efrit-do-queue-command`
 ;; - View queue with `efrit-do-show-queue`
 ;; - Clear queue with `efrit-do-clear-queue`
-;; - Skip to next command with `efrit-do-next`
+;; - Run the next command now with `efrit-do-next`
 
 ;;; Code:
 
@@ -25,6 +26,8 @@
 (require 'efrit-log)
 (require 'efrit-common)
 (require 'efrit-session)
+
+(declare-function efrit-do "efrit-do" (command))
 
 ;;; Customization
 
@@ -48,9 +51,6 @@
 (defvar efrit-do-queue--global-queue nil
   "Global queue of pending commands (separate from per-session queues).
 Each entry is a command string.")
-
-(defvar efrit-do-queue--processing nil
-  "Flag indicating if a queued command is being processed.")
 
 ;;; Queue Management
 
@@ -155,43 +155,23 @@ Returns t if added successfully, nil if queue is full."
 
 ;;;###autoload
 (defun efrit-do-next ()
-  "Manually trigger execution of next queued command."
+  "Run the next queued command now with `efrit-do'.
+While a session runs the queue is left as it is and the message says
+so: `efrit-do' starts the next command itself when the session ends,
+and a command handed to it now would only be queued again, at the
+back."
   (interactive)
-  (let ((cmd (efrit-do-queue-pop-command)))
-    (if cmd
-        (progn
-          (message "Executing: %s" (efrit-truncate-string cmd 60))
-          ;; This would integrate with efrit-do to actually execute the command
-          ;; For now, we just log
-          (efrit-log 'info "Would execute: %s" cmd))
-      (message "No queued commands"))))
-
-;;; Queue Processing
-
-(defun efrit-do-queue-process-next (&optional session)
-  "Process next queued command for SESSION (or global if nil).
-Called automatically after session completes.
-Returns t if a command was started, nil if queue is empty."
-  (when efrit-do-queue-auto-process
-    (let ((cmd (efrit-do-queue-pop-command session)))
-      (if cmd
-          (progn
-            (efrit-log 'info "Processing queued command: %s"
-                       (efrit-truncate-string cmd 60))
-            ;; This would integrate with efrit-do to execute the command
-            ;; The actual execution is deferred to whoever calls this function
-            t)
-        nil))))
-
-(defun efrit-do-queue-on-session-complete (session stop-reason)
-  "Hook called when SESSION completes.
-Automatically processes next queued command if available.
-STOP-REASON indicates why the session ended."
-  (when (eq stop-reason 'end_turn)
-    ;; Only auto-process on normal completion, not on errors/interrupts
-    (efrit-log 'debug "Session %s completed, checking for queued commands"
-               (efrit-session-id session))
-    (efrit-do-queue-process-next session)))
+  (cond
+   ((null efrit-do-queue--global-queue)
+    (message "No queued commands"))
+   ((efrit-session-active)
+    (message "Efrit: a session is running; %d command%s stay queued"
+             (length efrit-do-queue--global-queue)
+             (if (= 1 (length efrit-do-queue--global-queue)) "" "s")))
+   (t
+    (let ((cmd (efrit-do-queue-pop-command)))
+      (message "Executing: %s" (efrit-truncate-string cmd 60))
+      (efrit-do cmd)))))
 
 (provide 'efrit-do-queue)
 

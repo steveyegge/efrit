@@ -102,6 +102,13 @@
   "Most project files offered by `@' completion; larger projects complete by prefix only."
   :type 'integer)
 
+(defcustom efrit-agent-mention-files-cache-seconds 5
+  "Seconds the project file listing of `@' completion is reused.
+Long enough for the keystrokes of one completion, short enough that a
+file created meanwhile is offered next time, whichever completion UI
+is in use."
+  :type 'number)
+
 (defcustom efrit-agent-mention-image-max-width 200
   "Pixel width of the preview an image mention gets in the input."
   :type 'integer)
@@ -318,8 +325,18 @@ message; `efrit-agent-mentions-expand' tells the model so."
 
 ;;;; @ completion over project files
 
+(cl-defstruct (efrit-agent-mention--listing (:constructor efrit-agent-mention--listing-make))
+  "The project file listing of one `@' completion."
+  root      ; the project root the files are relative to
+  time      ; `float-time' of the listing
+  files)    ; relative paths, at most `efrit-agent-mention-max-files'
+
 (defvar efrit-agent-mention--files-cache nil
-  "(ROOT . FILES) of the last listing, cleared when completion ends.")
+  "The last file listing, an `efrit-agent-mention--listing' or nil.
+Reused for its root within `efrit-agent-mention-files-cache-seconds'.
+Completion UIs that bypass `completion-in-region-mode' (company,
+corfu) never signal the end of a completion, so the listing expires
+by time rather than by a hook.")
 
 (defun efrit-agent-mention--walk-files (root limit)
   "Up to LIMIT files under ROOT, relative to it, breadth first.
@@ -346,23 +363,23 @@ under a dot directory was ever listed."
 
 (defun efrit-agent-mention--project-files ()
   "Relative paths of the project's files, cached for this completion.
-At most `efrit-agent-mention-max-files', from the VCS listing or a walk."
-  (let ((root (ignore-errors (efrit-tool--get-project-root))))
+At most `efrit-agent-mention-max-files', from the VCS listing or a walk.
+A listing of the same root younger than
+`efrit-agent-mention-files-cache-seconds' is reused."
+  (let ((root (ignore-errors (efrit-tool--get-project-root)))
+        (cache efrit-agent-mention--files-cache))
     (when root
-      (if (equal root (car efrit-agent-mention--files-cache))
-          (cdr efrit-agent-mention--files-cache)
+      (if (and cache
+               (equal root (efrit-agent-mention--listing-root cache))
+               (< (- (float-time) (efrit-agent-mention--listing-time cache))
+                  efrit-agent-mention-files-cache-seconds))
+          (efrit-agent-mention--listing-files cache)
         (let* ((default-directory root)
                (files (or (seq-take (efrit-vcs-files root) efrit-agent-mention-max-files)
                           (efrit-agent-mention--walk-files root efrit-agent-mention-max-files))))
-          (setq efrit-agent-mention--files-cache (cons root files))
+          (setq efrit-agent-mention--files-cache
+                (efrit-agent-mention--listing-make :root root :time (float-time) :files files))
           files)))))
-
-(defun efrit-agent-mention--forget-files ()
-  "Drop the file listing when completion is over."
-  (unless completion-in-region-mode
-    (setq efrit-agent-mention--files-cache nil)))
-
-(add-hook 'completion-in-region-mode-hook #'efrit-agent-mention--forget-files)
 
 (defun efrit-agent-mention--at-word-start-p (pos)
   "Non-nil when POS is at the start of a word: input start, or after whitespace."
@@ -798,15 +815,15 @@ Every paste key the user has reaches `yank' in the end (C-y,
 `clipboard-yank'), so this is the one place to look, and efrit binds
 no paste keys of its own (tzz, 2026-10-19: \"Efrit shouldn't need
 special code if I already have that as paste\").  A prefix argument
-means the plain yank, with its own meaning kept."
+means the plain yank, with its own meaning kept.  The advice is
+installed by `efrit-agent--ensure-global-hooks' (efrit-agent.el) with
+the first agent buffer."
   (if (and (null current-prefix-arg)
            (derived-mode-p 'efrit-agent-mode)
            (efrit-agent--in-input-region-p)
            (efrit-agent-paste--clipboard-has-image-p))
       (progn (efrit-agent-paste-enable) (yank-media))
     (apply orig args)))
-
-(advice-add 'yank :around #'efrit-agent-paste--around-yank)
 
 (defun efrit-agent-paste--clipboard-has-image-p ()
   "Non-nil when the clipboard offers an image type Emacs can read."

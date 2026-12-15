@@ -147,7 +147,7 @@
           (when (and (require 'efrit-tool-last-error nil t) (fboundp 'efrit-last-error-list))
             (when-let* ((last (car (efrit-last-error-list))))
               (row "Last Emacs error" 'info
-                   (truncate-string-to-width (format "%s" (or (plist-get last :message) last)) 100 nil nil "…")))))))
+                   (truncate-string-to-width (format "%s" (or (plist-get last :error) last)) 100 nil nil "…")))))))
     (nreverse rows)))
 
 (defun efrit-agent-diagnose--face (severity)

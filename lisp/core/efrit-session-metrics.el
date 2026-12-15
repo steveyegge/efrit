@@ -87,6 +87,7 @@ else ever trimmed it.")
 (defun efrit-session-start ()
   "Start a new Efrit metrics tracking session."
   (interactive)
+  (efrit-session-metrics-ensure)
   (setq efrit-session-id (efrit-session-generate-id))
   ;; a float, not a Lisp time: the summary is written as JSON, and
   ;; `json-encode' cannot take the (TICKS . HZ) pair `current-time'
@@ -297,29 +298,12 @@ else ever trimmed it.")
   (unless efrit-session-id
     (efrit-session-start)))
 
-;;; Auto-Save
-
-(defun efrit-session-start-auto-save ()
-  "Start automatic session saving."
-  (when efrit-session-save-timer
-    (cancel-timer efrit-session-save-timer))
-  (setq efrit-session-save-timer
-        (run-with-timer efrit-session-save-interval
-                        efrit-session-save-interval
-                        'efrit-session-save)))
-
-(defun efrit-session-stop-auto-save ()
-  "Stop automatic session saving."
-  (when efrit-session-save-timer
-    (cancel-timer efrit-session-save-timer)
-    (setq efrit-session-save-timer nil)))
-
-;;; Hooks
-
-(defun efrit-session-setup-hooks ()
-  "Setup hooks for session tracking integration."
-  (add-hook 'kill-emacs-hook 'efrit-session-end)
-  (add-hook 'after-change-major-mode-hook 'efrit-session-track-mode-change))
+;;; Hooks and the auto-save timer
+;;
+;; Installed by `efrit-session-metrics-ensure' when a session starts
+;; (`efrit-session-ensure' from efrit-do and the agent buffer, or
+;; `efrit-session-start'), not when the file loads: a `require', a
+;; byte-compile or `efrit-reload' must leave no hook or timer behind.
 
 (defun efrit-session-track-mode-change ()
   "Track major mode changes for new buffers."
@@ -327,10 +311,26 @@ else ever trimmed it.")
              (string-prefix-p "*efrit-" (buffer-name)))
     (efrit-session-track-buffer-created (buffer-name))))
 
-;;; Initialize
+(defun efrit-session-metrics-ensure ()
+  "Install the metrics hooks and the auto-save timer; a second call changes nothing.
+`efrit-session-end' runs on `kill-emacs-hook', efrit buffers are
+counted from `after-change-major-mode-hook', and `efrit-session-save'
+runs every `efrit-session-save-interval' seconds."
+  (add-hook 'kill-emacs-hook #'efrit-session-end)
+  (add-hook 'after-change-major-mode-hook #'efrit-session-track-mode-change)
+  (unless (memq efrit-session-save-timer timer-list)
+    (setq efrit-session-save-timer
+          (run-with-timer efrit-session-save-interval
+                          efrit-session-save-interval
+                          #'efrit-session-save))))
 
-(efrit-session-setup-hooks)
-(efrit-session-start-auto-save)
+(defun efrit-session-metrics-disable ()
+  "Remove the metrics hooks and the auto-save timer."
+  (remove-hook 'kill-emacs-hook #'efrit-session-end)
+  (remove-hook 'after-change-major-mode-hook #'efrit-session-track-mode-change)
+  (when (timerp efrit-session-save-timer)
+    (cancel-timer efrit-session-save-timer))
+  (setq efrit-session-save-timer nil))
 
 (provide 'efrit-session-metrics)
 
