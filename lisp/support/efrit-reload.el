@@ -57,6 +57,58 @@ a fix to the reloader takes effect in the same invocation.")
 (defvar efrit-reload--self-reloaded nil
   "Non-nil while `efrit-reload' runs its freshly loaded self.")
 
+;;; Which loaded files are older than their sources
+;;
+;; A file edited (or pulled) after this Emacs loaded it runs stale until
+;; the next reload, and a lazily autoloaded neighbour runs the NEW code
+;; against it: the doctor's 0.39.0 button called the 0.38.0
+;; `efrit-settings-trust-project' with one argument too many.  The
+;; doctor and the test drive both report that state through
+;; `efrit-reload-stale-features'; the load times it compares against
+;; come from `after-load-functions' (installed when this file loads,
+;; the one hook this library keeps at load time: a time nobody
+;; recorded cannot be recovered later), from the last `efrit-reload',
+;; or, for everything loaded before either, from `before-init-time'.
+
+(defvar efrit-reload--load-times nil
+  "Alist (FEATURE . TIME): when each efrit file was loaded, once this file watched.")
+
+(defvar efrit-reload--last-time nil
+  "When `efrit-reload' last ran, or nil; the load time of every efrit
+feature loaded before `efrit-reload--load-times' knew it.")
+
+(defun efrit-reload--note-load (file)
+  "Record the load time of FILE when it is one of efrit's."
+  (let ((base (file-name-base file)))
+    (when (string-prefix-p efrit-reload--feature-prefix base)
+      (setf (alist-get (intern base) efrit-reload--load-times) (current-time)))))
+
+(add-hook 'after-load-functions #'efrit-reload--note-load)
+
+(defun efrit-reload-loaded-at (feature)
+  "The best known time FEATURE's file was loaded into this Emacs."
+  (or (cdr (assq feature efrit-reload--load-times))
+      efrit-reload--last-time
+      before-init-time))
+
+(defun efrit-reload-stale-features ()
+  "The loaded efrit features whose source changed after they were loaded.
+A list of (FEATURE . SOURCE-FILE), oldest-loaded first.  A `.el' newer
+than the time its feature was loaded counts; a `.elc' older than its
+`.el' counts too, since `load' of the bare name would run it."
+  (let ((out nil))
+    (dolist (feature (efrit-reload-features))
+      (when-let* ((base (efrit-reload--library-file feature))
+                  (el (concat base ".el"))
+                  ((file-exists-p el))
+                  (mtime (file-attribute-modification-time (file-attributes el))))
+        (let ((elc (concat base ".elc")))
+          (when (or (time-less-p (efrit-reload-loaded-at feature) mtime)
+                    (and (file-exists-p elc)
+                         (time-less-p (file-attribute-modification-time (file-attributes elc)) mtime)))
+            (push (cons feature el) out)))))
+    (nreverse out)))
+
 (defun efrit-reload-features ()
   "The loaded efrit features, oldest first (the order to reload them in).
 `features' lists the newest first."
@@ -289,6 +341,9 @@ re-run either)."
         (failed nil)
         (gone nil)
         (start (float-time)))
+    ;; every feature loads again below: files loaded before the load
+    ;; times were kept count as loaded now
+    (setq efrit-reload--last-time (current-time))
     ;; Let keymap defvars re-run (see Commentary)
     (let ((maps (efrit-reload--unbind-keymaps))
           (defaults (efrit-reload-option-defaults))

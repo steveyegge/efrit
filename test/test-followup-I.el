@@ -17,6 +17,7 @@
 (require 'efrit-sandbox-ui)
 (require 'efrit-permissions-ui)
 (require 'efrit-do-dispatch)
+(require 'efrit-reload)
 
 (defvar efrit-project-root)
 
@@ -212,6 +213,38 @@ waits as it always did."
     ;; and the signal still fires for the caller's own prompt when busy
     (let ((efrit-prompt--owner "fi-b") (efrit-prompt-when-busy 'signal))
       (should-error (efrit-with-prompt-turn "test" nil t) :type 'efrit-prompt-busy))))
+
+;;;; Loaded code older than its source is named
+
+(ert-deftest test-followup-i-stale-loaded-features-are-named-until-reloaded ()
+  "`efrit-reload-stale-features' names a loaded efrit feature whose
+source changed after it was loaded, and forgets it once the file loads
+again.  A doctor button autoloaded from the new tree called the old
+`efrit-settings-trust-project' with one argument too many; the doctor
+now warns about that state up front."
+  (let* ((dir (file-name-as-directory (make-temp-file "efrit-fi-stale-" t)))
+         (file (expand-file-name "efrit-zz-stale-probe.el" dir))
+         (feature 'efrit-zz-stale-probe))
+    (unwind-protect
+        (let ((efrit-reload--load-times nil)
+              (efrit-reload--last-time nil))
+          (with-temp-file file
+            (insert "(provide 'efrit-zz-stale-probe)\n"))
+          (load file nil t)
+          (should (memq feature features))
+          ;; loaded just now, source older: not stale
+          (should-not (assq feature (efrit-reload-stale-features)))
+          ;; the source changes after the load (the load was two
+          ;; minutes ago, the edit is now)
+          (setf (alist-get feature efrit-reload--load-times) (time-subtract (current-time) 120))
+          (set-file-times file (current-time))
+          (should (equal file (cdr (assq feature (efrit-reload-stale-features)))))
+          ;; loading it again (what efrit-reload does) clears it
+          (load file nil t)
+          (should-not (assq feature (efrit-reload-stale-features))))
+      (setq features (delq feature features))
+      (setq efrit-reload--load-times (assq-delete-all feature efrit-reload--load-times))
+      (delete-directory dir t))))
 
 ;;;; Every top-level form of the main file is at top level
 

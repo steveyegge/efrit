@@ -53,6 +53,7 @@
 (require 'efrit-settings)
 (require 'efrit-review)
 (require 'efrit-instructions)
+(require 'efrit-reload)
 
 (declare-function efrit-api-request-async "efrit-api")
 (declare-function efrit-sandbox-store-forget "efrit-sandbox-store")
@@ -184,7 +185,18 @@ Otherwise the live model/caching checks run only with a prefix arg."
             (efrit-doctor--warn (format "%d stale .elc file(s)" (length stale))
                                 "Byte-compiled files are older than their sources; Emacs will load the stale code."
                                 "Delete stale .elc"
-                                (lambda () (dolist (f stale) (delete-file (concat f "c"))))))))
+                                (lambda () (dolist (f stale) (delete-file (concat f "c")))))))
+        ;; Loaded code older than its source: the mixed state after a
+        ;; pull or an edit, where a file autoloaded later runs the new
+        ;; code against neighbours that still run the old
+        (let ((stale (efrit-reload-stale-features)))
+          (when stale
+            (efrit-doctor--warn
+             (format "%d efrit file(s) changed on disk after this Emacs loaded them" (length stale))
+             (format "%s.  Anything autoloaded from now on runs the new code against the old; a wrong-number-of-arguments error from a button or a tool is this.  M-x efrit-reload (or a restart when structs changed) brings them in line."
+                     (mapconcat (lambda (e) (symbol-name (car e))) stale ", "))
+             "Reload efrit now"
+             (lambda () (efrit-reload))))))
       (if (version<= "28.1" emacs-version)
           (efrit-doctor--ok (format "Emacs %s" emacs-version))
         (efrit-doctor--fail (format "Emacs %s too old" emacs-version) "28.1 or later is required."))

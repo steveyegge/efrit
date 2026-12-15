@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.39.1] - 2026-12-15
+
+### Added
+- `M-x efrit-doctor` warns when efrit files changed on disk after this
+  Emacs loaded them, names them, and offers "Reload efrit now". Code
+  autoloaded later runs the new version against neighbours that still
+  run the old (a `wrong-number-of-arguments` from a button or a tool is
+  the symptom). The test drive's code line uses the same check
+  (`efrit-reload-stale-features`).
+
 ## [0.39.0] - 2026-12-15
 
 The leftovers of 0.38.0 and the last prompts that waited on another

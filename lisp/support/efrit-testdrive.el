@@ -50,6 +50,7 @@
 (require 'subr-x)
 (require 'efrit-log)
 (require 'efrit-config)   ; efrit-config-data-file, for the saved log
+(require 'efrit-reload)   ; efrit-reload-stale-features, for the report's code line
 (require 'efrit-events)
 (require 'efrit-sandbox)
 (require 'efrit-review)
@@ -3716,20 +3717,11 @@ buffer and session timers, and the session grants made on the project."
                             efrit-testdrive--root
                             (if (> killed 0) (format " with %d visiting buffer(s)" killed) "")))))
 
-(defvar efrit-testdrive--load-times nil
-  "Alist (FEATURE . TIME) of when efrit files were loaded, from `after-load-functions'.")
-
 (defun efrit-testdrive--code-line ()
   "One line saying which efrit code is running: version, source directory,
 newest source mtime, and the files whose source changed after they were
-loaded.  A tour on 2026-09-30 reported failures from a stale load; the
-report must make that visible at the top.
-
-`load-history' holds the loaded file name; its mtime is compared with
-the time the file was loaded (`efrit-testdrive--load-times', filled by
-`after-load-functions' from then on) or, for files loaded before this
-one, with the Emacs start time.  A `.elc' older than its `.el' is also
-reported."
+loaded (`efrit-reload-stale-features').  A tour reported failures from
+a stale load once; the report must make that visible at the top."
   (let* ((entries (cl-remove-if-not
                    (lambda (e) (and (stringp (car e))
                                     (string-match-p "/efrit[^/]*\\.elc?\\'" (car e))))
@@ -3737,35 +3729,19 @@ reported."
          (dir (and entries (abbreviate-file-name
                             (file-name-directory (directory-file-name
                                                   (file-name-directory (caar entries)))))))
-         (newest nil) (stale nil))
+         (newest nil)
+         (stale (mapcar (lambda (entry) (symbol-name (car entry))) (efrit-reload-stale-features))))
     (dolist (e entries)
-      (let* ((path (car e))
-             (el (concat (file-name-sans-extension path) ".el"))
-             (elc (concat (file-name-sans-extension path) ".elc"))
-             (base (intern (file-name-base path)))
-             (mtime (and (file-exists-p el) (file-attribute-modification-time (file-attributes el))))
-             (loaded (or (cdr (assq base efrit-testdrive--load-times)) before-init-time)))
-        (when (and mtime (or (null newest) (time-less-p newest mtime))) (setq newest mtime))
-        (when (and mtime
-                   (or (time-less-p loaded mtime)
-                       (and (string-suffix-p ".elc" path)
-                            (time-less-p (file-attribute-modification-time (file-attributes elc)) mtime))))
-          (push (symbol-name base) stale))))
+      (let* ((el (concat (file-name-sans-extension (car e)) ".el"))
+             (mtime (and (file-exists-p el) (file-attribute-modification-time (file-attributes el)))))
+        (when (and mtime (or (null newest) (time-less-p newest mtime))) (setq newest mtime))))
     (format "efrit %s from %s (%d files loaded), sources last modified %s%s"
             efrit-version (or dir "?") (length entries)
             (if newest (format-time-string "%F %T" newest) "?")
             (if stale
                 (format ".  **Stale in this Emacs (source newer than what was loaded): %s.  Reload before trusting the results.**"
-                        (mapconcat #'identity (nreverse stale) ", "))
+                        (mapconcat #'identity stale ", "))
               ""))))
-
-(defun efrit-testdrive--note-load (file)
-  "Record the load time of FILE when it is one of efrit's."
-  (let ((base (file-name-base file)))
-    (when (string-prefix-p "efrit" base)
-      (setf (alist-get (intern base) efrit-testdrive--load-times) (current-time)))))
-
-(add-hook 'after-load-functions #'efrit-testdrive--note-load)
 
 (defun efrit-testdrive--begin (title turns)
   "Start a report for TITLE, ask consent for TURNS model turns, make the project.
