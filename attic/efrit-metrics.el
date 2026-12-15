@@ -1,5 +1,12 @@
 ;;; efrit-metrics.el --- Session metrics EIEIO class -*- lexical-binding: t -*-
 
+;; Parked 2026-12-14 (adversarial review, finding D23).  Nothing under
+;; lisp/ required this module or called any of its functions; only its
+;; own test did.  The live metrics are the alist in
+;; lisp/core/efrit-session-metrics.el, which this class was written to
+;; replace and never did.  Test: attic/test/test-efrit-metrics.el.
+;; See attic/README.md.
+
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>

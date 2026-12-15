@@ -58,7 +58,8 @@ persists and accumulates conversation context.")
 ;;; Question Display
 
 (declare-function efrit-choice-open "efrit-choice")
-(declare-function efrit-choice-close "efrit-choice")
+(declare-function efrit-choice-close "efrit-choice" (&optional key))
+(declare-function efrit-choice-open-p "efrit-choice" (&optional key))
 (declare-function efrit-review-answer-escalation "efrit-review")
 (defvar transient--prefix)
 (eieio-declare-slots command)
@@ -250,21 +251,25 @@ suffix runs, so `transient-active-prefix' is the check."
   (efrit-agent--cancel-question-menu-timer)
   ;; `efrit-choice-close' is idempotent: it drops the chooser's
   ;; callback (a stale one after C-g deferred every later menu) and
-  ;; quits the menu when it is showing.  `transient--prefix' is read
-  ;; directly, not through `transient-active-prefix': that one is nil
-  ;; while the popup is still delayed by `transient-show-popup' (0.5 s
-  ;; for tzz), so an answer inside that window left the menu to come
-  ;; up over an idle buffer and eat every key after (drive 2026-09-30:
-  ;; `1' bound to the menu four sections later, then a hang).
-  (when (fboundp 'efrit-choice-close) (efrit-choice-close))
-  (when (and (boundp 'transient--prefix)
-             transient--prefix
-             (eq (oref transient--prefix command) 'efrit-choice-menu))
-    ;; `transient-quit-one' is an empty command: the exit happens in
-    ;; transient's pre-command hook when the USER invokes it.  Called
-    ;; from Lisp it did nothing and the menu stayed up (2026-09-26).
-    ;; This is what transient itself uses to tear down asynchronously.
-    (transient--emergency-exit 'efrit)))
+  ;; quits the menu when it is showing.  Keyed by this buffer: another
+  ;; session's chooser on screen or waiting its turn is not ours to
+  ;; take down.  `transient--prefix' is read directly, not through
+  ;; `transient-active-prefix': that one is nil while the popup is
+  ;; still delayed by `transient-show-popup' (0.5 s for tzz), so an
+  ;; answer inside that window left the menu to come up over an idle
+  ;; buffer and eat every key after (drive 2026-09-30: `1' bound to
+  ;; the menu four sections later, then a hang).
+  (let ((closed (and (fboundp 'efrit-choice-close) (efrit-choice-close (current-buffer)))))
+    (when (and (boundp 'transient--prefix)
+               transient--prefix
+               (eq (oref transient--prefix command) 'efrit-choice-menu)
+               ;; ours, or a menu no chooser owns any more
+               (or closed (not (and (fboundp 'efrit-choice-open-p) (efrit-choice-open-p)))))
+      ;; `transient-quit-one' is an empty command: the exit happens in
+      ;; transient's pre-command hook when the USER invokes it.  Called
+      ;; from Lisp it did nothing and the menu stayed up (2026-09-26).
+      ;; This is what transient itself uses to tear down asynchronously.
+      (transient--emergency-exit 'efrit))))
 
 (defun efrit-agent--close-question-on-kill ()
   "On `kill-buffer-hook': take down the menu of this buffer's open question.
@@ -348,7 +353,7 @@ MULTI makes the options toggles with RET to submit."
       (efrit-choice-open question
                          (mapcar (lambda (o) (list nil o o)) options)
                          (lambda (answer) (efrit-agent--question-menu-answered answer buffer))
-                         :multi multi))))
+                         :multi multi :key buffer))))
 
 (defun efrit-agent--set-input-prompt (text)
   "Replace the input prompt with TEXT.

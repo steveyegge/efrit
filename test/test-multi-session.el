@@ -253,21 +253,23 @@ remembers them in a frame parameter; a second toggle restores them."
 (ert-deftest test-ms-killing-a-waiting-buffer-takes-its-question-menu-down ()
   "The question menu lives in the minibuffer area: a buffer killed with
 its question open must close the menu, or it stands with nothing to
-answer to.  A buffer with no question leaves any menu alone."
-  (let ((closed 0)
+answer to.  A buffer with no question leaves any menu alone.  The close
+is keyed by the killed buffer, so another session's chooser stays."
+  (let ((closed nil)
         (efrit-agent-auto-show nil)
         (kill-buffer-query-functions nil)
         (a (test-ms--agent-buffer " *ms-q-a*" temporary-file-directory))
         (b (test-ms--agent-buffer " *ms-q-b*" temporary-file-directory)))
     (unwind-protect
-        (cl-letf (((symbol-function 'efrit-choice-close) (lambda () (cl-incf closed))))
+        (cl-letf (((symbol-function 'efrit-choice-close)
+                   (lambda (&optional key) (push key closed) t)))
           (with-current-buffer a
             (setq efrit-agent--pending-question (list "Which?" '("x" "y") nil nil)
                   efrit-agent--status 'waiting))
           (kill-buffer b)
-          (should (= closed 0))
+          (should (null closed))
           (kill-buffer a)
-          (should (= closed 1)))
+          (should (equal (list a) closed)))
       (dolist (buf (list a b))
         (when (buffer-live-p buf) (kill-buffer buf))))))
 

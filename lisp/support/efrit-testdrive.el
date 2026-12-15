@@ -2001,13 +2001,30 @@ was failing every time.)"
           (with-current-buffer buf (ignore-errors (efrit-agent-cancel)))
           (kill-buffer buf))
         (delete-directory other t))))
-  (efrit-testdrive--step 9 "A standing sandbox denial in one session does not reach another"
-    (let ((efrit-sandbox--turn-state (make-hash-table :test 'equal)))
-      (efrit-with-session "drive-A" (efrit-sandbox-deny-rest-of-turn))
+  (efrit-testdrive--step 9 "A standing sandbox denial in one session does not reach another; B's request defers while A's prompt is open"
+    (let* ((efrit-sandbox--turn-state (make-hash-table :test 'equal))
+           (deny-all-ok (progn
+                          (efrit-with-session "drive-A" (efrit-sandbox-deny-rest-of-turn))
+                          (and (eq 'deny-all (efrit-with-session "drive-A" (efrit-sandbox-turn-answer)))
+                               (null (efrit-with-session "drive-B" (efrit-sandbox-turn-answer))))))
+           ;; A's prompt is up (the owner is bound; no menu opens);
+           ;; B's unusual request under a loop that can pause is kept
+           ;; for the user instead of waiting on A's menu: B's prompt
+           ;; function is never called and the request says why
+           (efrit-prompt--owner "drive-A")
+           (efrit-deferred-supported t)
+           (asked nil)
+           (efrit-sandbox-request-function (lambda (_req) (setq asked t) nil))
+           (outcome (efrit-with-session "drive-B"
+                      (condition-case err
+                          (progn (efrit-sandbox-check 'write "/nowhere/drive/outside.txt" "edit_file") 'allowed)
+                        (efrit-sandbox-denied (cadr err)))))
+           (why (and (efrit-sandbox-request-p outcome) (efrit-sandbox-request-deferred outcome))))
+      (efrit-deferred-take "drive-B")
       (efrit-testdrive--check
-       (and (eq 'deny-all (efrit-with-session "drive-A" (efrit-sandbox-turn-answer)))
-            (null (efrit-with-session "drive-B" (efrit-sandbox-turn-answer))))
-       "A deny-all, B nil")))
+       (and deny-all-ok (eq why 'prompt-busy) (not asked))
+       (format "A deny-all and B nil: %s; B's request deferred for %S, B's prompt function called: %S"
+               (and deny-all-ok t) why asked))))
   (efrit-testdrive--step 9 "Expected requests pass with a note; unusual ones ask; a repo grant holds from any root"
     ;; The six requests of one real turn (2026-09-30 22:26, root ~/):
     ;; write ~/work/.../claude.org, read under the Emacs install, shell

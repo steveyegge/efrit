@@ -159,7 +159,7 @@ the traditional progress buffer."
   :type 'boolean
   :group 'efrit-do)
 
-;; Context configuration moved to efrit-context.el
+;; Context configuration moved to efrit-session-context.el
 
 ;; efrit-do-max-retries and efrit-do-retry-on-errors are now aliases
 ;; to the shared config in efrit-config.el for backward compatibility.
@@ -199,7 +199,7 @@ the traditional progress buffer."
 ;; Budget hints, tool schemas -> efrit-do-schema.el
 ;; Circuit breaker, error loop detection -> efrit-do-circuit-breaker.el
 
-;;; Context system - delegates to efrit-context.el
+;;; Context system - delegates to efrit-session-context.el
 
 ;;; Context ring management
 ;; NOTE: efrit-do--session-protocol-instructions moved to efrit-do-prompt.el

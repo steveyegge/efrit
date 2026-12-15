@@ -7,7 +7,7 @@
 - **efrit-test-simple.sh** - Basic functionality smoke tests
 
 ### Integration Tests (Real API Calls) 🔥
-- **test-api-dashboard-integration.sh** - API + Dashboard integration test with real API calls
+- **test-api-dashboard-integration.sh** - API + Dashboard integration test with real API calls (parked under attic/test/ with the legacy dashboard)
 - **test-dashboard-integration-minimal.el** - Dashboard integration test (no API calls)
 - **efrit-basic-integration-test.el** - Basic integration scenarios
 - **efrit-integration-tests.el** - Original integration test suite
@@ -40,7 +40,6 @@ cd test && emacs --batch --no-init-file --load test-comprehensive.el
 cd test && emacs --batch --no-init-file --load test-final-validation.el
 
 # Run integration tests with REAL API calls (uses tokens!)
-cd test && ./test-api-dashboard-integration.sh      # API + Dashboard integration
 cd test && ./run-integration-tests.sh               # Original integration tests
 
 # Quick integration check (minimal API usage)

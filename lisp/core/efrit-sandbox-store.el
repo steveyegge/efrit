@@ -35,14 +35,11 @@
 (require 'efrit-settings)
 (require 'efrit-log)
 
-(defconst efrit-sandbox-store--file-name "sandbox.json")
-(defconst efrit-sandbox-store--dir ".efrit")
 (defconst efrit-sandbox-store--version 1)
 
 (defun efrit-sandbox-store-file (root)
   "Path of the grants file for project ROOT."
-  (expand-file-name efrit-sandbox-store--file-name
-                    (expand-file-name efrit-sandbox-store--dir root)))
+  (efrit-settings-project-file root efrit-settings-grants-file-name))
 
 ;;; Validation
 
@@ -126,24 +123,25 @@ deserializes to (shell NAME...).  Command names cannot contain spaces.")
 
 ;;; Load / save
 
-(defvar efrit-sandbox-store--untrusted-warned nil
-  "Roots whose unregistered grants file was already named in a warning.")
+(defvar efrit-sandbox-store--loaded (make-hash-table :test 'equal)
+  "Roots whose grants file was read this session (`efrit-sandbox-store-ensure-loaded').")
 
 (defun efrit-sandbox-store-load (root)
   "Load ROOT's project grants from disk into the sandbox; return them.
-The file counts only when ROOT is in the project registry
-\(`efrit-settings-trusted-p'): efrit registers a root when it saves a
-grant there, so a `.efrit/sandbox.json' that came with a checkout
-grants nothing until the user runs `efrit-settings-trust-project'."
+The file counts only when `efrit-settings-file-honoured-p' says so:
+the root is in the project registry (efrit registers a root when it
+saves a grant there) and the content is the one confirmed, so a
+`.efrit/sandbox.json' that came with a checkout, or one a pull
+rewrote, grants nothing until the user confirms it.  A file nobody
+could be asked about now (`efrit-settings-confirm-inhibited': a report
+or a listing is reading) leaves ROOT unloaded, so the next check reads
+it again and asks."
   (let* ((file (efrit-sandbox-store-file root))
-         (trusted (efrit-settings-trusted-p root))
-         (grants (and trusted (file-readable-p file) (efrit-sandbox-store--parse file))))
-    (when (and (not trusted) (file-readable-p file)
-               (not (member root efrit-sandbox-store--untrusted-warned)))
-      (push root efrit-sandbox-store--untrusted-warned)
-      (efrit-log 'warn "sandbox: %s ignored; the project is not registered (M-x efrit-settings-trust-project)"
-                 (abbreviate-file-name file)))
+         (honoured (efrit-settings-file-honoured-p root efrit-settings-grants-file-name))
+         (grants (and honoured (efrit-sandbox-store--parse file))))
     (puthash root grants efrit-sandbox--project-grants)
+    (when (and (not honoured) efrit-settings-confirm-inhibited)
+      (remhash root efrit-sandbox-store--loaded))
     grants))
 
 (defun efrit-sandbox-store-save (root)
@@ -158,10 +156,11 @@ state on the user's explicit instruction, never a tool acting."
         ;; rewritten (possibly to no grants) and never removed by efrit.
         (progn (efrit-log 'debug "sandbox: no project grants for %s; %s not created" root (file-name-nondirectory file))
                nil)
-      ;; a file efrit writes is the user's own: the root is registered so
-      ;; `efrit-sandbox-store-load' reads it back
-      (efrit-settings-register-project root)
-      (efrit-sandbox-store--write file grants))))
+      (prog1 (efrit-sandbox-store--write file grants)
+        ;; a file efrit writes is the user's own: the root is registered
+        ;; and the content recorded as confirmed, so
+        ;; `efrit-sandbox-store-load' reads it back
+        (efrit-settings-record-file root efrit-settings-grants-file-name)))))
 
 (defun efrit-sandbox-store--write (file grants)
   "Write GRANTS to FILE as JSON (mode 0600)."
@@ -182,8 +181,6 @@ state on the user's explicit instruction, never a tool acting."
     file))
 
 ;;; Auto-load per project
-
-(defvar efrit-sandbox-store--loaded (make-hash-table :test 'equal))
 
 (defun efrit-sandbox-store-ensure-loaded (&optional root)
   "Load ROOT's grants once per session (idempotent)."

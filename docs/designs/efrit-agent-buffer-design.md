@@ -383,6 +383,7 @@ And update as completed:
 ### Avoid Full Re-renders
 
 Current problem: `efrit-agent--render` erases and redraws everything.
+(Done: the full-buffer renderer is parked under `attic/efrit-agent-legacy-renderer.el`.)
 
 Solution:
 1. **Append-only for messages** - Just insert at `efrit-agent--conversation-end`

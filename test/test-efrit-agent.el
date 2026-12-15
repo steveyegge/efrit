@@ -6,12 +6,12 @@
 ;; Comprehensive tests for the efrit-agent buffer module.
 ;; Tests cover:
 ;; - Buffer creation and mode activation
-;; - Header rendering with all status types
-;; - Task section with various TODO states
-;; - Activity section with tool calls
 ;; - Input section interaction
 ;; - Session lifecycle
 ;; - Status transitions
+;; The tests of the old full-buffer renderer (header box, task and
+;; activity sections drawn by `efrit-agent--render') moved with it to
+;; attic/test/test-efrit-agent-legacy-renderer.el.
 
 ;;; Code:
 
@@ -1295,211 +1295,6 @@ animate.  thinking-stop clears both."
           (should-not efrit-agent--spinner-timer))
       (efrit-agent--spinner-stop))))
 
-;;; Status rendering tests
-
-(ert-deftest test-efrit-agent-status-idle ()
-  "Test idle status rendering."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'idle)
-    (efrit-agent--render)
-    (should (string-match-p "Idle" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-status-working ()
-  "Test working status rendering."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'working)
-    (setq efrit-agent--start-time (current-time))
-    (efrit-agent--render)
-    (should (string-match-p "Working" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-status-waiting ()
-  "Test waiting status rendering."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'waiting)
-    (setq efrit-agent--start-time (current-time))
-    (efrit-agent--render)
-    (should (string-match-p "Waiting" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-status-complete ()
-  "Test complete status rendering."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'complete)
-    (efrit-agent--render)
-    (should (string-match-p "Complete" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-status-failed ()
-  "Test failed status rendering."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'failed)
-    (efrit-agent--render)
-    (should (string-match-p "Failed" (buffer-string)))))
-
-;;; Task section tests
-
-(ert-deftest test-efrit-agent-no-tasks ()
-  "Test rendering with no tasks."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--todos nil)
-    (efrit-agent--render)
-    (should (string-match-p "No tasks yet" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-tasks-complete ()
-  "Test rendering completed tasks."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--todos
-          (list '(:id "1" :content "Task one" :status completed)))
-    (efrit-agent--render)
-    (should (string-match-p "Task one" (buffer-string)))
-    (should (string-match-p "1/1 complete" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-tasks-in-progress ()
-  "Test rendering in-progress tasks."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--todos
-          (list '(:id "1" :content "Current task" :status in_progress)))
-    (efrit-agent--render)
-    (should (string-match-p "Current task" (buffer-string)))
-    (should (string-match-p "<- current" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-tasks-mixed ()
-  "Test rendering mixed task states."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--todos
-          (list '(:id "1" :content "Done task" :status completed)
-                '(:id "2" :content "Current task" :status in_progress)
-                '(:id "3" :content "Pending task" :status pending)))
-    (efrit-agent--render)
-    (should (string-match-p "Done task" (buffer-string)))
-    (should (string-match-p "Current task" (buffer-string)))
-    (should (string-match-p "Pending task" (buffer-string)))
-    (should (string-match-p "1/3 complete" (buffer-string)))))
-
-;;; Activity section tests
-
-(ert-deftest test-efrit-agent-no-activity ()
-  "Test rendering with no activity."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--activities nil)
-    (efrit-agent--render)
-    (should (string-match-p "No activity yet" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-tool-activity ()
-  "Test rendering tool call activity."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--activities
-          (list (list :id "tool-1"
-                      :type 'tool
-                      :tool "read_file"
-                      :result "file contents"
-                      :success t
-                      :timestamp (current-time))))
-    (efrit-agent--render)
-    (should (string-match-p "read_file" (buffer-string)))
-    (should (string-match-p "file contents" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-message-activity ()
-  "Test rendering Claude message activity."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--activities
-          (list (list :id "msg-1"
-                      :type 'message
-                      :text "I'll help you with that"
-                      :timestamp (current-time))))
-    (efrit-agent--render)
-    (should (string-match-p "I'll help you with that" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-error-activity ()
-  "Test rendering error activity."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--activities
-          (list (list :id "err-1"
-                      :type 'error
-                      :text "Something went wrong"
-                      :timestamp (current-time))))
-    (efrit-agent--render)
-    (should (string-match-p "Something went wrong" (buffer-string)))))
-
-;;; Input section tests
-
-(ert-deftest test-efrit-agent-input-hidden-when-not-waiting ()
-  "Test that input section is hidden when not in waiting state."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'working)
-    (efrit-agent--render)
-    (should-not (string-match-p "Input" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-input-shown-when-waiting ()
-  "Test that input section appears when waiting."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'waiting)
-    (setq efrit-agent--start-time (current-time))
-    (efrit-agent--render)
-    (should (string-match-p "Input" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-input-shows-question ()
-  "Test that pending question is displayed."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'waiting)
-    (setq efrit-agent--start-time (current-time))
-    (setq efrit-agent--pending-question
-          '("Which approach?" nil "2025-01-01T00:00:00"))
-    (efrit-agent--render)
-    (should (string-match-p "Question:" (buffer-string)))
-    (should (string-match-p "Which approach?" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-input-shows-options ()
-  "Test that options are displayed when available."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'waiting)
-    (setq efrit-agent--start-time (current-time))
-    (setq efrit-agent--pending-question
-          '("Which one?" ("Option A" "Option B" "Option C") "2025-01-01T00:00:00"))
-    (efrit-agent--render)
-    (should (string-match-p "Options:" (buffer-string)))
-    (should (string-match-p "\\[1\\] Option A" (buffer-string)))
-    (should (string-match-p "\\[2\\] Option B" (buffer-string)))
-    (should (string-match-p "\\[3\\] Option C" (buffer-string)))))
-
-;;; Status transition tests
-
-(ert-deftest test-efrit-agent-status-transition-working-to-waiting ()
-  "Test transition from working to waiting state."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'working)
-    (setq efrit-agent--start-time (current-time))
-    (efrit-agent--render)
-    (should (string-match-p "Working" (buffer-string)))
-
-    ;; Transition to waiting
-    (setq efrit-agent--status 'waiting)
-    (setq efrit-agent--pending-question '("Continue?" nil "ts"))
-    (efrit-agent--render)
-    (should (string-match-p "Waiting" (buffer-string)))
-    (should (string-match-p "Input" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-status-transition-working-to-complete ()
-  "Test transition from working to complete state."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'working)
-    (setq efrit-agent--start-time (current-time))
-    (efrit-agent--render)
-    (should (string-match-p "Working" (buffer-string)))
-
-    ;; Transition to complete
-    (efrit-agent-end-session t)
-    (should (string-match-p "Complete" (buffer-string)))))
-
-(ert-deftest test-efrit-agent-status-transition-working-to-failed ()
-  "Test transition from working to failed state."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--status 'working)
-    (setq efrit-agent--start-time (current-time))
-    (efrit-agent--render)
-
-    ;; Transition to failed
-    (efrit-agent-end-session nil)
-    (should (string-match-p "Failed" (buffer-string)))))
-
 ;;; API function tests
 
 (ert-deftest test-efrit-agent-add-activity ()
@@ -1553,34 +1348,6 @@ animate.  thinking-stop clears both."
     (should (eq efrit-agent-verbosity 'verbose))
     (efrit-agent-cycle-verbosity)
     (should (eq efrit-agent-verbosity 'minimal))))
-
-;;; Expansion tests
-
-(ert-deftest test-efrit-agent-expand-collapse ()
-  "Test tool call expansion and collapse."
-  (with-efrit-agent-test-buffer
-    (setq efrit-agent--activities
-          (list (list :id "tool-1"
-                      :type 'tool
-                      :tool "test_tool"
-                      :input "{\"key\": \"value\"}"
-                      :result "output"
-                      :success t
-                      :timestamp (current-time))))
-    (efrit-agent--render)
-
-    ;; Initially collapsed
-    (should-not (gethash "tool-1" efrit-agent--expanded-items))
-
-    ;; Expand
-    (puthash "tool-1" t efrit-agent--expanded-items)
-    (efrit-agent--render)
-    (should (string-match-p "Input:" (buffer-string)))
-
-    ;; Collapse
-    (remhash "tool-1" efrit-agent--expanded-items)
-    (efrit-agent--render)
-    (should-not (string-match-p "Input:" (buffer-string)))))
 
 ;;; Elapsed time formatting tests
 

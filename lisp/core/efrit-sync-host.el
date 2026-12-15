@@ -98,7 +98,13 @@ a peer re-renders the whole message each time."
   handshake            ; `efrit-sync-handshake' until done
   record               ; the device record once authenticated
   (subscriptions nil)  ; session ids this peer receives
+  (capabilities nil)   ; what its hello announced that we have too (`efrit-sync-capabilities-of')
+  (outdated nil)       ; its hello had no capabilities array: a peer from before the list
   (connected (current-time)))
+
+(defun efrit-sync-peer-capable-p (peer capability)
+  "Whether PEER announced CAPABILITY (a string of `efrit-sync-capabilities')."
+  (and (member capability (efrit-sync-peer-capabilities peer)) t))
 
 (defvar efrit-sync-host--peers nil
   "The live peers.")
@@ -208,14 +214,26 @@ peer."
      (efrit-sync-host--bye peer "internal-error"))))
 
 (defun efrit-sync-host--handshake-step (peer frame)
+  "Advance PEER's handshake with FRAME.
+The capabilities ride on the handshake frames: the `hello' announces
+the peer's, the `welcome' carries ours.  They are read and added here,
+around `efrit-sync-auth-host-step', which owns the authentication."
+  (when (equal (efrit-sync-wire-type frame) "hello")
+    (setf (efrit-sync-peer-capabilities peer) (efrit-sync-capabilities-of frame)
+          (efrit-sync-peer-outdated peer) (not (efrit-sync-capabilities-announced-p frame))))
   (pcase-let ((`(,reply . ,status) (efrit-sync-auth-host-step (efrit-sync-peer-handshake peer) frame)))
+    (when (equal (efrit-sync-wire-type reply) "welcome")
+      (setq reply (efrit-sync-with-capabilities reply)))
     (when reply (efrit-sync-host--send peer reply))
     (pcase status
       ('failed (efrit-sync-host--drop peer "handshake"))
       ('done
        (setf (efrit-sync-peer-record peer) (efrit-sync-handshake-record (efrit-sync-peer-handshake peer))
              (efrit-sync-peer-handshake peer) nil)
-       (efrit-log 'info "efrit-sync: peer %s connected" (efrit-sync-host--peer-name peer))
+       (efrit-log 'info "efrit-sync: peer %s connected%s" (efrit-sync-host--peer-name peer)
+                  (if (efrit-sync-peer-outdated peer)
+                      " (an older efrit-sync: no capabilities)"
+                    (format " (capabilities: %s)" (string-join (efrit-sync-peer-capabilities peer) " "))))
        (efrit-publish 'sync-peer-joined `((:label . ,(efrit-sync-host--peer-name peer))
                                           (:device . ,(alist-get 'id (efrit-sync-peer-record peer)))))))))
 
@@ -720,14 +738,17 @@ closed after that stayed out of its list until it reconnected
 \(2026-12-10 live, phase 2: the host's new scratch agent was missing
 from the peer's list; `efrit-sync-sessions' offered the old ones).
 Called on `session-opened' and after a session is forgotten; sends
-nothing when the set of ids is what the peers already have."
+nothing when the set of ids is what the peers already have.  A peer
+with the `expect' capability takes no list it did not ask for: it
+gets `sessions.changed' and asks."
   (when efrit-sync-host--server
     (let ((ids (mapcar #'efrit-repl-session-id (efrit-sync-host-sessions))))
       (unless (equal ids efrit-sync-host--announced)
-        (let ((frame (efrit-sync-host--sessions-frame)))
+        (let ((frame (efrit-sync-host--sessions-frame))
+              (changed (efrit-sync-wire-frame "sessions.changed")))
           (dolist (peer (efrit-sync-host-peers))
             (when (efrit-sync-auth-allowed-p (efrit-sync-peer-record peer) "session:read")
-              (efrit-sync-host--send peer frame))))))))
+              (efrit-sync-host--send peer (if (efrit-sync-peer-capable-p peer "expect") changed frame)))))))))
 
 (defun efrit-sync-host--on-session-forgotten (session-id)
   "`efrit-session-forget-functions': drop SESSION-ID's log and stream; tell the peers.
@@ -921,7 +942,20 @@ log) still hears it."
                                            (:options . ,(plist-get open :options)))))))
         (efrit-sync-host--send peer (efrit-sync-wire-frame "synchronized" "session" id))
         (efrit-log 'info "efrit-sync: %s subscribed to %s (%d replayed)"
-                   (efrit-sync-host--peer-name peer) id (length entries)))))))
+                   (efrit-sync-host--peer-name peer) id (length entries))
+        (when (efrit-sync-peer-outdated peer)
+          (efrit-sync-host--note-outdated-peer peer session)))))))
+
+(defun efrit-sync-host--note-outdated-peer (peer session)
+  "A transcript line in SESSION's buffer: PEER runs an efrit-sync from before capabilities.
+Such a peer gets the base protocol only (no epochs, sequence numbers
+or request-then-expect on its shared buffers); the host's user is the
+one who can update it."
+  (when-let* ((buffer (efrit-repl-session-buffer session)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (efrit-sync-host--note (format "%s runs an older efrit-sync (no capabilities); update it"
+                                       (efrit-sync-host--peer-name peer)))))))
 
 (defun efrit-sync-host--cmd-unsubscribe (peer frame)
   (let ((id (efrit-sync-wire-get frame "session")))

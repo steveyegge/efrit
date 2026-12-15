@@ -7,18 +7,33 @@
 # so arbitrary code needs no shell/elisp escaping.
 #
 # Usage:
-#   efrit ping                         Check the channel is alive
+#   efrit ping                         Check the channel is alive; says the eval mode
 #   efrit eval '<elisp>'               Eval code, return result + snapshot
 #   efrit eval -                       Read elisp from stdin (heredoc-friendly)
 #   efrit snapshot                     Return editor state only
 #   efrit reload                       Force-reload efrit-channel.el
 #   efrit start                        Start the 'efrit' daemon explicitly
-#   efrit stop                         Kill the named daemon (never the default session)
+#   efrit stop                         Stop the named daemon (never the default session)
 #
 # Options:
 #   -s NAME          emacsclient socket name (or $EFRIT_SOCKET)
-#   -t SECONDS       timeout, default 30 (or $EFRIT_TIMEOUT)
+#   -t SECONDS       timeout, default 30, 0 = none (or $EFRIT_TIMEOUT); see below
 #   --no-snapshot    omit the snapshot from eval responses
+#
+# Eval modes ("sandbox" in every eval and ping envelope):
+#   efrit   The Emacs has efrit loaded.  The code runs as one call of
+#           efrit's eval_sexp tool: the eval walker, the grants, the
+#           circuit breaker and the audit apply as they do to the model,
+#           and efrit may ask the user in Emacs before the code runs.
+#           "value" is the tool's text; a denial is "ok": false with the
+#           denial text in "value" and "error".  stop asks the same way.
+#           eval and stop wait without a timeout in this mode unless -t
+#           or $EFRIT_TIMEOUT is given: a question to the user must not
+#           be cut off (the request would still run once answered, with
+#           nobody left to receive the result).
+#   none    A bare Emacs (the -Q daemon this script starts, a test
+#           harness): the code runs as it is.  efrit is never loaded to
+#           change this; not loading it was the user's choice.
 #
 # Socket resolution: $EFRIT_SOCKET / -s if given; otherwise the default
 # emacsclient socket (your running Emacs); otherwise the 'efrit' daemon,
@@ -31,12 +46,15 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LISP_DIR="$(cd "$SCRIPT_DIR/../lisp" && pwd)"
 CHANNEL_EL="$LISP_DIR/efrit-channel.el"
-TIMEOUT="${EFRIT_TIMEOUT:-30}"
+DEFAULT_TIMEOUT=30
+TIMEOUT="${EFRIT_TIMEOUT:-$DEFAULT_TIMEOUT}"
+TIMEOUT_EXPLICIT="${EFRIT_TIMEOUT:+yes}"
 SOCKET="${EFRIT_SOCKET:-}"
 SOCKET_EXPLICIT="${EFRIT_SOCKET:+yes}"
 NO_SNAPSHOT=""
+ALARM="$TIMEOUT"
 
-usage() { sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 err_json() { # $1 = type, $2 = message
   printf '{"ok":false,"error":{"type":"%s","message":"%s"}}\n' "$1" \
@@ -49,7 +67,7 @@ ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -s) SOCKET="$2"; SOCKET_EXPLICIT=yes; shift 2 ;;
-    -t) TIMEOUT="$2"; shift 2 ;;
+    -t) TIMEOUT="$2"; TIMEOUT_EXPLICIT=yes; shift 2 ;;
     --no-snapshot) NO_SNAPSHOT=yes; shift ;;
     -h|--help) usage ;;
     *) ARGS+=("$1"); shift ;;
@@ -58,6 +76,7 @@ done
 set -- "${ARGS[@]:-}"
 CMD="${1:-}"
 [ -z "$CMD" ] && usage 1
+ALARM="$TIMEOUT"
 
 # --- socket discovery -----------------------------------------------------
 
@@ -100,32 +119,64 @@ resolve_socket() {
 
 # --- transport ------------------------------------------------------------
 
-ec() { # eval an expression with timeout; prints emacsclient stdout
+ec() { # eval an expression under the $ALARM (0 = none); prints emacsclient stdout
   local args=()
   [ -n "$SOCKET" ] && args=(-s "$SOCKET")
-  perl -e 'alarm shift @ARGV; exec @ARGV' "$TIMEOUT" \
+  perl -e 'alarm shift @ARGV; exec @ARGV' "$ALARM" \
     emacsclient "${args[@]}" --eval "$1" 2>&1
 }
 
-call() { # $1 = elisp expression returning a base64 string
+request() { # $1 = elisp expression returning a base64 string
+  # Sets REPLY to the decoded JSON and returns 0, or sets REPLY_ERROR to
+  # an error envelope and returns 1.  Prints nothing.
   local bootstrap out status
+  REPLY="" REPLY_ERROR=""
   bootstrap="(unless (fboundp 'efrit-channel-eval-b64) (load \"$CHANNEL_EL\" nil t))"
   out=$(ec "(progn $bootstrap $1)")
   status=$?
   if [ $status -eq 142 ]; then
-    err_json "timeout" "no response from Emacs within ${TIMEOUT}s (still busy?)"
-    exit 1
+    REPLY_ERROR=$(err_json "timeout" "no response from Emacs within ${ALARM}s: still busy, or waiting for you to answer efrit's prompt (the request stays pending in Emacs; raise -t)")
+    return 1
   elif [ $status -ne 0 ]; then
-    err_json "emacsclient" "$out"
-    exit 1
+    REPLY_ERROR=$(err_json "emacsclient" "$out")
+    return 1
   fi
   out="${out%\"}"; out="${out#\"}"
-  if ! printf '%s' "$out" | base64 -d 2>/dev/null; then
-    err_json "bad-response" "$out"
+  if ! REPLY=$(printf '%s' "$out" | base64 -d 2>/dev/null); then
+    REPLY_ERROR=$(err_json "bad-response" "$out")
+    return 1
+  fi
+}
+
+call() { # $1 = elisp expression returning a base64 string; prints the envelope
+  if request "$1"; then
+    printf '%s\n' "$REPLY"
+  else
+    printf '%s\n' "$REPLY_ERROR"
     exit 1
   fi
-  echo
 }
+
+sandbox_mode() { # prints "efrit" or "none", from a ping; "none" when the ping fails
+  if ALARM="$DEFAULT_TIMEOUT" request "(efrit-channel-ping-b64)"; then
+    case "$REPLY" in
+      *'"sandbox":"efrit"'*) printf 'efrit' ;;
+      *) printf 'none' ;;
+    esac
+  else
+    printf 'none'
+  fi
+}
+
+set_alarm_for_eval() {
+  # An eval under efrit may wait on a question to the user: no alarm
+  # then, unless one was asked for.  A bare Emacs keeps the default.
+  if [ -z "$TIMEOUT_EXPLICIT" ] && [ "$(sandbox_mode)" = efrit ]; then
+    ALARM=0
+  fi
+}
+
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 
 # --- commands -------------------------------------------------------------
 
@@ -147,9 +198,9 @@ case "$CMD" in
       err_json "usage" "efrit eval requires elisp code (arg or stdin)"
       exit 1
     fi
-    B64=$(printf '%s' "$CODE" | base64 | tr -d '\n')
     NOSNAP=nil; [ -n "$NO_SNAPSHOT" ] && NOSNAP=t
-    call "(efrit-channel-eval-b64 \"$B64\" $NOSNAP)"
+    set_alarm_for_eval
+    call "(efrit-channel-eval-b64 \"$(b64 "$CODE")\" $NOSNAP)"
     ;;
   reload)
     call "(progn (load \"$CHANNEL_EL\" nil t) (efrit-channel-ping-b64))"
@@ -163,7 +214,16 @@ case "$CMD" in
       err_json "usage" "refusing to kill the default Emacs session; pass -s NAME"
       exit 1
     fi
-    ec "(kill-emacs)" >/dev/null
+    # (kill-emacs) goes the way an eval goes: a bare daemon dies at
+    # once, an Emacs with efrit loaded asks its user first.  Success is
+    # the server going away under emacsclient, so the reply is read
+    # only when the server is still there (a denial, an error).
+    set_alarm_for_eval
+    request "(efrit-channel-eval-b64 \"$(b64 '(kill-emacs)')\" t)"
+    if probe "$SOCKET"; then
+      printf '%s\n' "${REPLY:-$REPLY_ERROR}"
+      exit 1
+    fi
     echo "efrit: stopped daemon '$SOCKET'" >&2
     ;;
   *)

@@ -1,5 +1,13 @@
 ;;; efrit-context.el --- Context builder using EIEIO and builder pattern -*- lexical-binding: t; -*-
 
+;; Parked 2026-12-14 (adversarial review, finding D23).  No file under
+;; lisp/ required this module or called any of its functions; only its
+;; own test did.  The live context path is lisp/core/efrit-session-context.el
+;; (the `efrit-context-item' struct and the unified context ring).
+;; Note the builder returns messages newest-first (line 118 prepends,
+;; line 167 does not reverse) against what its own comments say.
+;; Test: attic/test/efrit-context-test.el.  See attic/README.md.
+
 ;; Copyright (C) 2025 Free Software Foundation, Inc.
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>

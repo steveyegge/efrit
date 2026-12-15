@@ -23,9 +23,9 @@
 ;; Conditional requires for efrit subsystems
 (declare-function efrit-do "efrit-do")
 (declare-function efrit-execute "efrit-executor")
-(declare-function efrit-do--execute-tool "efrit-do-dispatch" (tool-item))
+(declare-function efrit-do-execute-tool-as-turn "efrit-do-dispatch" (session-id tool-name tool-input origin))
 (declare-function efrit-tool-spec-get "efrit-tool-spec" (name))
-(declare-function efrit-registered-tool-get "efrit-tool-registry" (name))
+(declare-function efrit-registered-tool-get "efrit-tool-registry" (name &optional root))
 (declare-function efrit-tool-result-text "efrit-result-struct" (result))
 
 ;; Forward declarations for efrit-session functions
@@ -202,13 +202,28 @@ Requests and responses carry tool results and file contents."
   (let ((id (and (hash-table-p request) (gethash "id" request))))
     (if (efrit-remote-queue--valid-id-p id) id "unknown")))
 
+(defconst efrit-remote-queue-partial-suffix ".tmp"
+  "What a queue file is called while it is being written.
+Both sides write `NAME.json.tmp' in the queue directory and rename it
+to `NAME.json' once it is whole, so the reader (the MCP client polling
+for a response, this watcher for a request) never parses a half-written
+file.  A name with this suffix is not a request or a response.")
+
+(defun efrit-remote-queue--queue-file-p (filename)
+  "Whether FILENAME (no directory) is a finished queue file: `*.json', not hidden, not partial."
+  (and (string-match-p "\\.json\\'" filename)
+       (not (string-prefix-p "." filename))))
+
 (defun efrit-remote-queue--write-response-file (request-id response-data)
   "Write RESPONSE-DATA to a response file for REQUEST-ID; return the file's path.
 Nil when nothing was written: the id is checked again here, and the
 path must stay inside the responses directory, so a request cannot
-name a file elsewhere (`expand-file-name' folds `..' away)."
+name a file elsewhere (`expand-file-name' folds `..' away).  The
+bytes go to the file's `efrit-remote-queue-partial-suffix' name first
+and are renamed into place, so the client never reads a part of them."
   (let* ((responses (efrit-remote-queue--get-directory "responses"))
          (response-file (expand-file-name (format "resp_%s.json" request-id) responses))
+         (partial-file (concat response-file efrit-remote-queue-partial-suffix))
          (json-encoding-pretty-print t))
     (cond
      ((not (and (efrit-remote-queue--valid-id-p request-id)
@@ -220,10 +235,12 @@ name a file elsewhere (`expand-file-name' folds `..' away)."
       (condition-case err
           (progn
             (with-file-modes #o600
-              (with-temp-file response-file
+              (with-temp-file partial-file
                 (insert (json-encode response-data))))
+            (rename-file partial-file response-file t)
             response-file)
         (error
+         (ignore-errors (delete-file partial-file))
          (when efrit-remote-queue-debug
            (message "Error writing response file %s: %s" response-file (error-message-string err)))
          nil))))))
@@ -267,7 +284,8 @@ Moves file to archive directory instead of deleting."
     (dolist (subdir '("processing" "requests" "responses"))
       (let ((dir (efrit-remote-queue--get-directory subdir)))
         (when (file-directory-p dir)
-          (dolist (file (directory-files dir t "\\.json$"))
+          ;; a partial file is a writer that died mid-way: as stale as any
+          (dolist (file (directory-files dir t (concat "\\.json\\(?:" (regexp-quote efrit-remote-queue-partial-suffix) "\\)?\\'")))
             (when (file-regular-p file)
               ;; Clean up files older than cleanup delay
               (let* ((file-time (nth 5 (file-attributes file)))
@@ -463,12 +481,20 @@ Returns the result string."
 
    (t (error "Neither efrit-execute nor efrit-do available"))))
 
+(defconst efrit-remote-queue-session-id "efrit-remote-queue"
+  "The session the queue's tool calls run as.
+One session for the channel: its per-turn state, breaker and tool
+counters start afresh at every call (`efrit-do-execute-tool-as-turn'),
+and a grant for the session is a grant to the queue's clients.")
+
 (defun efrit-remote-queue--execute-tool (content)
   "Run one tool of the catalog for a `tool' request with CONTENT.
 CONTENT is JSON text {\"name\": TOOL, \"input\": OBJECT}, the shape
-of a tool call from the model.  The call goes through
-`efrit-do--execute-tool', so the circuit breaker, the consent prompt
-and the sandbox treat it as they treat the model's; the result is the
+of a tool call from the model.  The call is a turn of its own
+\(`efrit-do-execute-tool-as-turn' under `efrit-remote-queue-session-id',
+origin \"mcp\"): the circuit breaker, the consent prompt and the
+sandbox treat it as they treat the model's, the transcript says who
+called, and no state of an earlier call reaches it; the result is the
 tool's text.  A name that is neither a built-in tool nor a registered
 one is an error before anything runs."
   (require 'efrit-do-dispatch)
@@ -482,9 +508,9 @@ one is an error before anything runs."
     (unless (or (efrit-tool-spec-get name) (efrit-registered-tool-get name))
       (error "unknown tool: %s" name))
     (unless (hash-table-p input)
-      (setq input (make-hash-table :test 'equal))
-      (puthash "input" input item))
-    (efrit-tool-result-text (efrit-do--execute-tool item))))
+      (setq input (make-hash-table :test 'equal)))
+    (efrit-tool-result-text
+     (efrit-do-execute-tool-as-turn efrit-remote-queue-session-id name input "mcp"))))
 
 (defun efrit-remote-queue--execute-status (_content)
   "Execute a status query request.
@@ -561,15 +587,19 @@ Returns a JSON-encodable hash table with session and queue status."
 
 (defun efrit-remote-queue--on-file-event (event)
   "Handle file system EVENT in the requests directory.
-Uses debouncing to prevent timer accumulation under heavy file I/O."
+Uses debouncing to prevent timer accumulation under heavy file I/O.
+A client writes `req_ID.json.tmp' and renames it to `req_ID.json'
+once whole: that arrives as a `renamed' event whose new name is the
+request, while the `created' and `changed' events of the partial name
+are not."
   (let* ((event-type (nth 1 event))
-         (file-path (nth 2 event))
-         (filename (file-name-nondirectory file-path)))
-    
-    (when (and (member event-type '(created changed))
-               (string-match-p "\\.json$" filename)
-               (not (string-match-p "^\\." filename))) ; Ignore hidden files
-      
+         (file-path (if (eq event-type 'renamed) (nth 3 event) (nth 2 event)))
+         (filename (and (stringp file-path) (file-name-nondirectory file-path))))
+
+    (when (and filename
+               (member event-type '(created changed renamed))
+               (efrit-remote-queue--queue-file-p filename))
+
       (when efrit-remote-queue-debug
         (message "Queue event: %s on %s" event-type filename))
       

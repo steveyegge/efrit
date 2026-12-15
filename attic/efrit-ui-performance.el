@@ -1,5 +1,12 @@
 ;;; efrit-ui-performance.el --- Performance optimization for Efrit -*- lexical-binding: t -*-
 
+;; Parked 2026-12-14 with the efrit-ui-* stack (adversarial review,
+;; finding Q16).  No caller anywhere under lisp/; the three
+;; `efrit-context-state-*' functions it declares exist in no file.
+;; Session memory and context budgets live in
+;; lisp/core/efrit-session-core.el and lisp/core/efrit-budget.el.
+;; See attic/README.md.
+
 ;; Copyright (C) 2025 Steven Yegge
 
 ;; Author: Steven Yegge

@@ -58,7 +58,6 @@ The definition tools themselves, and the two that end or pause a
 turn: they close every turn of some models and are no part of a
 routine worth a tool.")
 
-(defconst efrit-tool-defs-file-name "tools.json")
 (defconst efrit-tool-defs-classes '("read" "write" "exec" "net"))
 (defconst efrit-tool-defs-kinds '("elisp" "template"))
 (defconst efrit-tool-defs-package 'efrit-tool-defs
@@ -85,14 +84,17 @@ routine worth a tool.")
 
 (defun efrit-tool-defs-global-file ()
   "The global definitions file."
-  (efrit-config-data-file efrit-tool-defs-file-name))
+  (efrit-config-data-file efrit-settings-tools-file-name))
+
+(defun efrit-tool-defs--root (&optional root)
+  "ROOT, or the current project's root, as a directory name; nil when there is none."
+  (when-let* ((root (or root (ignore-errors (efrit-tool--get-project-root)))))
+    (file-name-as-directory (expand-file-name root))))
 
 (defun efrit-tool-defs-project-file (&optional root)
   "ROOT's definitions file (the current project's when nil)."
-  (let ((root (or root (ignore-errors (efrit-tool--get-project-root)))))
-    (when root
-      (expand-file-name efrit-tool-defs-file-name
-                        (expand-file-name efrit-settings-dir root)))))
+  (when-let* ((root (efrit-tool-defs--root root)))
+    (efrit-settings-project-file root efrit-settings-tools-file-name)))
 
 (defun efrit-tool-defs--read-file (file)
   "The definitions in FILE as a list of hash tables; nil when absent or broken."
@@ -116,12 +118,15 @@ routine worth a tool.")
     (let ((obj (make-hash-table :test 'equal)))
       (puthash "version" 1 obj)
       (puthash "tools" (vconcat (mapcar #'efrit-settings--serializable defs)) obj)
-      (efrit-settings-write-json file obj)
-      ;; a project file efrit wrote here is one the user approved at the
-      ;; define_tool prompt: register the root so it is read back
-      (let ((dir (directory-file-name (file-name-directory file))))
-        (when (equal (file-name-nondirectory dir) efrit-settings-dir)
-          (efrit-settings-register-project (file-name-directory dir))))))
+      (efrit-settings-write-json file obj)))
+  ;; a project file efrit wrote here holds what the user approved at the
+  ;; define_tool prompt: the root is registered and the content recorded
+  ;; as confirmed, so it is read back.  The global file is not a
+  ;; project's, even when the data directory is itself named `.efrit'.
+  (let ((dir (directory-file-name (file-name-directory file))))
+    (when (and (equal (file-name-nondirectory dir) efrit-settings-dir)
+               (not (equal (expand-file-name file) (expand-file-name (efrit-tool-defs-global-file)))))
+      (efrit-settings-record-file (file-name-directory dir) efrit-settings-tools-file-name)))
   file)
 
 ;;;; Validation
@@ -150,8 +155,10 @@ routine worth a tool.")
       (length (json-serialize (efrit-settings--serializable schema)))
     (error nil)))
 
-(defun efrit-tool-defs-validate (def)
-  "Nil when DEF (a hash table) is a usable definition, else why not."
+(defun efrit-tool-defs-validate (def &optional root)
+  "Nil when DEF (a hash table) is a usable definition, else why not.
+ROOT is the project the definition would be registered for (the
+current one when nil): a name another package offers there is refused."
   (let* ((name (efrit-tool-defs--get def "name"))
          (class (efrit-tool-defs--get def "class"))
          (body (efrit-tool-defs--get def "body"))
@@ -165,10 +172,10 @@ routine worth a tool.")
      ((efrit-tool-registry--builtin-p name) (format "%s is one of efrit's own tools" name))
      ;; a definition may not take over a tool another package offers
      ;; (the registry replaces a name silently)
-     ((let ((other (efrit-registered-tool-get name)))
+     ((let ((other (and (stringp name) (efrit-registered-tool-get name root))))
         (and other (not (eq (efrit-registered-tool-package other) efrit-tool-defs-package))))
       (format "%s is already registered by %s" name
-              (efrit-registered-tool-package (efrit-registered-tool-get name))))
+              (efrit-registered-tool-package (efrit-registered-tool-get name root))))
      ((not (stringp (efrit-tool-defs--get def "description"))) "description (a string) is required")
      ((> (length (efrit-tool-defs--get def "description")) efrit-tool-defs-description-max-chars)
       (format "description is longer than %d characters" efrit-tool-defs-description-max-chars))
@@ -246,60 +253,75 @@ routine worth a tool.")
       (_ (format "\n[Error: %s has an unknown body kind %s]" name kind)))))
 
 ;;;; Loading into the registry
+;;
+;; One set of definitions per file: the global file's under the key
+;; nil, each project's under its root.  A session's turn start loads
+;; its own root's set and leaves the other roots' alone, so two agent
+;; buffers in two projects keep their tools; the registry shows each
+;; session the global set plus its own root's
+;; (`efrit-tool-registry-visible').
 
-(defvar efrit-tool-defs--loaded nil
-  "((FILE . MTIME) ...) of the files last loaded, to reload only on change.")
+(defvar efrit-tool-defs--loaded-by-root (make-hash-table :test 'equal)
+  "ROOT (nil for the global file) -> modification time of its file at the last load.
+A root whose file was absent at the last load maps to nil; one never
+loaded has no entry.")
 
-(defvar efrit-tool-defs--active nil
-  "The definitions in force: alist of (NAME . (DEF . SCOPE)), SCOPE `project' or `global'.")
+(defvar efrit-tool-defs--active-by-root (make-hash-table :test 'equal)
+  "ROOT (nil for the global file) -> alist of (NAME . (DEF . SCOPE)) in force from its file.")
 
-(defvar efrit-tool-defs--untrusted-warned nil
-  "Project files already named in an \"untrusted\" warning this session.")
+(defun efrit-tool-defs--project-file-honoured (root)
+  "ROOT's definitions file when it may be read, else nil.
+The one gate every `.efrit/' file goes through
+\(`efrit-settings-file-honoured-p'): the root is registered and the
+content is the one the user confirmed.  A `tools.json' defines tools
+whose bodies run Lisp or a shell line, so one that came with a
+checkout, or that a pull rewrote, defines nothing until then."
+  (when-let* ((root (efrit-tool-defs--root root))
+              (file (efrit-tool-defs-project-file root)))
+    (and (efrit-settings-file-honoured-p root efrit-settings-tools-file-name)
+         file)))
 
 (defun efrit-tool-defs--files (&optional root)
-  "The files that apply to ROOT: global first, then the project's.
-The project's file counts only when ROOT is in the project registry
-\(`efrit-settings-trusted-p'): a `.efrit/tools.json' that came with a
-checkout defines tools whose bodies run Lisp or a shell line, and the
-registry is what says efrit on this machine wrote it or the user
-trusted it (`efrit-settings-trust-project')."
-  (let* ((project (efrit-tool-defs-project-file root))
-         (project-root (and project (file-name-directory
-                                     (directory-file-name (file-name-directory project))))))
-    (when (and project (file-exists-p project)
-               (not (efrit-settings-trusted-p project-root)))
-      (unless (member project efrit-tool-defs--untrusted-warned)
-        (push project efrit-tool-defs--untrusted-warned)
-        (efrit-log 'warn "tool definitions: %s ignored; the project is not registered (M-x efrit-settings-trust-project)"
-                   (abbreviate-file-name project)))
-      (setq project nil))
-    (delq nil (list (efrit-tool-defs-global-file) project))))
+  "The files that apply to ROOT: the global one, then the project's when honoured."
+  (delq nil (list (efrit-tool-defs-global-file) (efrit-tool-defs--project-file-honoured root))))
 
-(defun efrit-tool-defs--mtimes (files)
-  (mapcar (lambda (f) (cons f (and (file-exists-p f) (file-attribute-modification-time (file-attributes f)))))
-          files))
+(defun efrit-tool-defs--mtime (file)
+  "FILE's modification time, or nil when FILE is nil or absent."
+  (and file (file-exists-p file) (file-attribute-modification-time (file-attributes file))))
+
+(defun efrit-tool-defs--load-file (file root force)
+  "Register the definitions of FILE (nil: none) under ROOT (nil: global).
+Re-read only when the modification time changed since the last load,
+unless FORCE; a FILE that went away or stopped being honoured
+withdraws what it had registered."
+  (let ((mtime (efrit-tool-defs--mtime file))
+        (loaded (gethash root efrit-tool-defs--loaded-by-root 'never)))
+    (when (or force (eq loaded 'never) (not (equal mtime loaded)))
+      (efrit-tool-registry-withdraw efrit-tool-defs-package root)
+      (remhash root efrit-tool-defs--active-by-root)
+      (when mtime
+        (dolist (def (efrit-tool-defs--read-file file))
+          (let ((why (efrit-tool-defs-validate def root)))
+            (if why
+                (efrit-log 'warn "tool definition %s in %s skipped: %s"
+                           (or (efrit-tool-defs--get def "name") "?") (abbreviate-file-name file) why)
+              (efrit-tool-defs--register def (if root 'project 'global) file root)))))
+      (puthash root mtime efrit-tool-defs--loaded-by-root)
+      (efrit-log 'debug "tool definitions: %d in force from %s"
+                 (length (gethash root efrit-tool-defs--active-by-root))
+                 (if file (abbreviate-file-name file) (or root "the global file"))))))
 
 (defun efrit-tool-defs-load (&optional root force)
   "Register the definitions that apply to ROOT; a project one shadows a global one.
-Reads the files only when their modification time changed, unless
-FORCE.  Returns the names in force."
+ROOT defaults to the current project.  Other roots' definitions are
+left as they are.  Reads the files only when their modification time
+changed, unless FORCE.  Returns the names in force for ROOT."
   (when efrit-tool-defs-enabled
-    (let* ((files (efrit-tool-defs--files root))
-           (mtimes (efrit-tool-defs--mtimes files)))
-      (when (or force (not (equal mtimes efrit-tool-defs--loaded)))
-        (efrit-unregister-package-tools efrit-tool-defs-package)
-        (setq efrit-tool-defs--active nil)
-        (cl-loop for file in files
-                 for scope in '(global project)
-                 do (dolist (def (efrit-tool-defs--read-file file))
-                      (let ((why (efrit-tool-defs-validate def)))
-                        (if why
-                            (efrit-log 'warn "tool definition %s in %s skipped: %s"
-                                       (or (efrit-tool-defs--get def "name") "?") (abbreviate-file-name file) why)
-                          (efrit-tool-defs--register def scope file)))))
-        (setq efrit-tool-defs--loaded mtimes)
-        (efrit-log 'debug "tool definitions: %d in force" (length efrit-tool-defs--active))))
-    (mapcar #'car efrit-tool-defs--active)))
+    (let ((root (efrit-tool-defs--root root)))
+      (efrit-tool-defs--load-file (efrit-tool-defs-global-file) nil force)
+      (when root
+        (efrit-tool-defs--load-file (efrit-tool-defs--project-file-honoured root) root force))
+      (mapcar #'car (efrit-tool-defs-active nil root)))))
 
 (defvar efrit-tool-defs--class-raised-files nil
   "Project files whose raised classes were logged already, one warning per file.")
@@ -316,10 +338,12 @@ class: the user approved it at the define_tool prompt."
         'exec
       class)))
 
-(defun efrit-tool-defs--register (def scope &optional file)
-  "Put DEF (SCOPE `global' or `project') into the registry and the active list.
-FILE, when given, names the file DEF came from for the one warning a
-raised class gets."
+(defun efrit-tool-defs--register (def scope &optional file root)
+  "Put DEF (SCOPE `global' or `project') into the registry and the active set of ROOT.
+ROOT is a directory name, or nil for the global set: it is never
+defaulted to the current project here, or a global definition would
+land in whichever project loaded it.  FILE, when given, names the file
+DEF came from for the one warning a raised class gets."
   (let* ((name (efrit-tool-defs--get def "name"))
          (class (efrit-tool-defs--effective-class def scope)))
     (unless (eq class (intern (efrit-tool-defs--get def "class")))
@@ -337,8 +361,11 @@ raised class gets."
                                               h)))
                          :function (lambda (input) (efrit-tool-defs--run def input))
                          :class class
-                         :package efrit-tool-defs-package)
-    (setf (alist-get name efrit-tool-defs--active nil nil #'equal) (cons def scope))))
+                         :package efrit-tool-defs-package
+                         :root root)
+    (let ((active (gethash root efrit-tool-defs--active-by-root)))
+      (setf (alist-get name active nil nil #'equal) (cons def scope))
+      (puthash root active efrit-tool-defs--active-by-root))))
 
 (defun efrit-tool-defs--schema->alist (value)
   "VALUE (parsed JSON: hash tables and lists) in the alist/vector shape of the schema.
@@ -356,19 +383,38 @@ false is `:json-false' and its null is nil, where the parser gave
    ((eq value :null) nil)
    (t value)))
 
-(defun efrit-tool-defs-active (&optional name)
-  "The active definitions as (NAME DEF SCOPE) lists, or the one called NAME."
-  (if name
-      (when-let* ((e (assoc name efrit-tool-defs--active)))
-        (list name (cadr e) (cddr e)))
-    (mapcar (lambda (e) (list (car e) (cadr e) (cddr e))) (reverse efrit-tool-defs--active))))
+(defun efrit-tool-defs-active (&optional name root)
+  "The definitions in force for ROOT as (NAME DEF SCOPE) lists, or the one called NAME.
+ROOT defaults to the current project.  The project's definitions
+come first, then the global ones not shadowed by a project one of
+the same name."
+  (let* ((root (efrit-tool-defs--root root))
+         (own (reverse (and root (gethash root efrit-tool-defs--active-by-root))))
+         (global (cl-remove-if (lambda (e) (assoc (car e) own))
+                               (reverse (gethash nil efrit-tool-defs--active-by-root))))
+         (entries (append own global)))
+    (if name
+        (when-let* ((e (assoc name entries)))
+          (list name (cadr e) (cddr e)))
+      (mapcar (lambda (e) (list (car e) (cadr e) (cddr e))) entries))))
 
 ;;;; Defining, undefining, listing (the model's tools)
 
 (defun efrit-tool-defs--scope-file (scope)
+  "The file a define or undefine in SCOPE (\"project\" or \"global\") rewrites.
+A project file that is present but not honoured (the root is not
+registered, or the content was not confirmed) is refused: the
+rewrite would carry its definitions over and record the whole file
+as confirmed, so a tool nobody read would come into force behind a
+prompt that showed only the new one."
   (pcase scope
     ("global" (efrit-tool-defs-global-file))
-    ("project" (or (efrit-tool-defs-project-file) (error "no project root for a project-scoped tool")))
+    ("project"
+     (let ((root (or (efrit-tool-defs--root) (error "no project root for a project-scoped tool"))))
+       (when (memq (efrit-settings-file-status root efrit-settings-tools-file-name) '(untrusted unconfirmed))
+         (error "%s is not confirmed on this machine: confirm it from M-x efrit-doctor first, or use the global scope"
+                (abbreviate-file-name (efrit-tool-defs-project-file root))))
+       (efrit-tool-defs-project-file root)))
     (_ (error "scope must be \"project\" or \"global\""))))
 
 (defun efrit-tool-defs--json (def)
@@ -427,21 +473,22 @@ what gets defined (validated again).  A denial signals
       (format "Removed %s from %s." name (abbreviate-file-name file)))))
 
 (defun efrit-tool-defs-list-text ()
-  "The active definitions as text for the model or the user."
+  "The definitions in force for the current project as text for the model or the user."
   (efrit-tool-defs-load)
-  (if (null efrit-tool-defs--active)
-      "No user-defined tools. define_tool creates one; docs/designs/user-defined-tools.md describes the format."
-    (mapconcat
-     (lambda (entry)
-       (pcase-let* ((`(,name ,def ,scope) entry)
-                    (origin (efrit-tool-defs--get def "origin")))
-         (format "- %s [%s, %s]: %s%s"
-                 name scope (efrit-tool-defs--effective-class def scope) (efrit-tool-defs--get def "description")
-                 (if (hash-table-p origin)
-                     (format " (defined %s%s)" (or (gethash "when" origin) "?")
-                             (if (gethash "pattern" origin) (format " from %s" (gethash "pattern" origin)) ""))
-                   ""))))
-     (efrit-tool-defs-active) "\n")))
+  (let ((entries (efrit-tool-defs-active)))
+    (if (null entries)
+        "No user-defined tools. define_tool creates one; docs/designs/user-defined-tools.md describes the format."
+      (mapconcat
+       (lambda (entry)
+         (pcase-let* ((`(,name ,def ,scope) entry)
+                      (origin (efrit-tool-defs--get def "origin")))
+           (format "- %s [%s, %s]: %s%s"
+                   name scope (efrit-tool-defs--effective-class def scope) (efrit-tool-defs--get def "description")
+                   (if (hash-table-p origin)
+                       (format " (defined %s%s)" (or (gethash "when" origin) "?")
+                               (if (gethash "pattern" origin) (format " from %s" (gethash "pattern" origin)) ""))
+                     ""))))
+       entries "\n"))))
 
 ;;;; Tool handlers (dispatch table entries)
 
@@ -681,7 +728,7 @@ sessions, and the note landed in the completion message after its
 Sources line (2026-12-11 live)."
   (when (and efrit-tool-defs-enabled
              (not (member tool efrit-tool-defs-unwatched-tools))
-             (not (assoc tool efrit-tool-defs--active)))
+             (not (efrit-tool-defs-active tool)))
     (let* ((id (or session-id (bound-and-true-p efrit-current-session-id)))
            (keys (cons (efrit-tool-defs--call-key tool input) (gethash id efrit-tool-defs--recent))))
       (puthash id (seq-take keys efrit-tool-defs--recent-max) efrit-tool-defs--recent)

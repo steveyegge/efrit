@@ -40,18 +40,38 @@ agent → bin/efrit → emacsclient --eval → efrit-channel.el → JSON back
   the `efrit` daemon, auto-starting it if nothing is reachable. The
   elisp side is auto-loaded on first use; `efrit reload` after editing.
 - **Timeouts fail loudly**: if Emacs is busy past `-t SECONDS` (default
-  30), you get `{"error":{"type":"timeout"}}`, exit 1 — never a hang.
+  30 in a bare Emacs), you get `{"error":{"type":"timeout"}}`, exit 1 —
+  never a hang.  With efrit loaded there is no default timeout: efrit
+  may be asking the user about the form, and the answer must not be
+  cut off.  Give `-t` to set one anyway.
 
 `lisp/efrit-channel.el` is standalone — it requires nothing from the
 rest of efrit and loads into any Emacs ≥ 28.
+
+## Two eval modes
+
+The envelope's `sandbox` field says which one answered:
+
+- `"efrit"`: efrit is loaded in that Emacs.  The form runs as one call
+  of efrit's `eval_sexp` tool, as if the model had sent it: the eval
+  walker, the grants, the sandbox prompt, the circuit breaker and the
+  audit all apply, and the agent buffer shows a note that the call came
+  from `bin/efrit`, not from the model.  `value` is the tool's text; a
+  denial is `"ok": false` with `"error": {"type": "denied", ...}` and
+  the denial text in `value`; a `q` at the prompt is type `"quit"`.
+  `efrit stop` goes through the same path and asks the same way.
+- `"none"`: a bare Emacs (the `-Q` daemon this script starts, a test
+  harness).  The form runs as it is.  The channel never loads efrit to
+  change this: not loading it was the user's choice.
 
 ## Envelope
 
 ```json
 {
   "ok": true,
-  "value": "42",                      // prin1 of last form's value
+  "value": "42",                      // prin1 of last form's value, or the tool's text
   "error": null,                      // or {"type": ..., "message": ...}
+  "sandbox": "efrit",                 // or "none"
   "messages": "Wrote /tmp/foo\n",     // new *Messages* output
   "snapshot": {
     "buffer":  {"name": ..., "file": ..., "mode": ..., "line": ..., "column": ...,

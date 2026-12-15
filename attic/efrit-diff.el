@@ -1,5 +1,14 @@
 ;;; efrit-diff.el --- Diff abstraction and extraction -*- lexical-binding: t -*-
 
+;; Parked 2026-12-14 (adversarial review, finding F20).  Nothing under
+;; lisp/ required this module or called any of its functions; only its
+;; own test did.  The commentary says efrit-agent-tools uses it; that
+;; file renders diffs on its own (lisp/interfaces/efrit-agent-tools.el,
+;; `efrit-agent--format-diff-content'), and the diff preview is
+;; lisp/tools/efrit-tool-show-diff-preview.el.  Known defect:
+;; `efrit-diff-additions-count' counts `+++' headers as additions.
+;; Test: attic/test/test-efrit-diff.el.  See attic/README.md.
+
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>

@@ -39,7 +39,7 @@
           (efrit-sandbox--project-grants (make-hash-table :test 'equal))
           (efrit-sandbox--turn-state (make-hash-table :test 'equal))
           (efrit-sandbox-store--loaded (make-hash-table :test 'equal))
-          (efrit-sandbox-store--untrusted-warned nil)
+          (efrit-settings--untrusted-warned nil)
           (efrit-sandbox-expected-read-roots nil)
           (efrit-sandbox-expected-write-roots nil)
           (efrit-sandbox-expected-shell-commands nil)
@@ -91,8 +91,7 @@ recorded as an answer about the narrow command pattern."
   "A .efrit/tools.json in an unregistered root defines nothing; the file
 efrit writes there registers the root, and so does the user's trust."
   (test-adv-int--in-project
-    (let* ((file (efrit-tool-defs-project-file root))
-           (efrit-tool-defs--untrusted-warned nil))
+    (let ((file (efrit-tool-defs-project-file root)))
       (make-directory (file-name-directory file) t)
       (with-temp-file file
         (insert "{\"version\":1,\"tools\":[{\"name\":\"stray_tool\",\"description\":\"x\",\"class\":\"read\",\"input_schema\":{\"type\":\"object\",\"properties\":{}},\"body\":{\"kind\":\"template\",\"template\":\"echo hi\"}}]}"))

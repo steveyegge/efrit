@@ -26,6 +26,7 @@
 (require 'efrit-tool-registry)
 (require 'efrit-do-schema)
 (require 'efrit-tool-utils)   ; efrit-json-bool
+(require 'efrit-tools)   ; efrit-tools--reset-rate-limits
 
 (defvar efrit-repl-loop--tool-session)
 (declare-function efrit-repl-session-id "efrit-repl-session")
@@ -276,6 +277,50 @@ Applies circuit breaker limits to prevent infinite loops."
       (efrit-do--classify-result
        (and tool-item (gethash "name" tool-item))
        text efrit-do--denied-by-dispatch))))
+
+;;; One tool call from outside a model loop
+;;
+;; bin/efrit's channel runs Lisp an external agent sends.  Until it
+;; took this path it evaluated the form bare, next to the guarded
+;; eval_sexp: no catalog, no eval walker, no prompt, no breaker, no
+;; audit.  The call now comes through here and is treated as the
+;; model's would be.  There is no loop around it, so what a loop does
+;; per turn is done per call.
+
+(defvar efrit-deferred-supported)
+
+(defun efrit-do-execute-tool-as-turn (session-id tool-name tool-input origin)
+  "Run TOOL-NAME on TOOL-INPUT as the only call of a turn of SESSION-ID.
+For a caller outside a model loop; ORIGIN names it (\"bin/efrit\") in
+the log and in the transcript note written before the call.  The call
+takes the model's path (`efrit-do--execute-tool': catalog, input
+check, circuit breaker, permission check, sandbox with its prompt,
+audit) and returns its `efrit-tool-result'.
+
+SESSION-ID keys the per-turn state and the session-local counters, so
+the call shares neither with a loop's session, and the turn begins and
+ends here as it does in the loops (`efrit-sandbox-begin-turn', the
+breaker and the tool counters reset): a standing N or q, a once grant,
+a tripped breaker or a spent eval budget from an earlier call does not
+reach the next one.  The call never pauses on a deferred question
+\(`efrit-deferred-supported' nil): nothing would resume it, so such a
+request is denied with a result that says why."
+  (efrit-with-session session-id
+    (let ((efrit-deferred-supported nil)
+          (efrit-repl-loop--tool-session nil)
+          (efrit-sandbox-request-origin origin)
+          (item (make-hash-table :test 'equal)))
+      (puthash "name" tool-name item)
+      (puthash "input" tool-input item)
+      (efrit-log 'info "Tool %s called by %s, outside a model loop" tool-name origin)
+      (efrit-publish 'note `((:text . ,(format "⛨ %s: called by %s, not by the model" tool-name origin))
+                             (:face . warning) (:kind . sandbox)))
+      (efrit-sandbox-begin-turn)
+      (efrit-do--circuit-breaker-reset)
+      (efrit-tools--reset-rate-limits)
+      (unwind-protect
+          (efrit-do--execute-tool item)
+        (efrit-sandbox-end-turn)))))
 
 (defun efrit-do--execute-tool-string (tool-item)
   "The handler string for TOOL-ITEM; see `efrit-do--execute-tool'."

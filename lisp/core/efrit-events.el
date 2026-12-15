@@ -265,14 +265,26 @@ any enclosing `with-timeout'.  Nested uses count the time once."
 ;; `recursive-edit'.  Process sentinels keep running inside it, so a
 ;; second session's tool can want its own prompt while the first is
 ;; still up; the two would share the menu's state, and the second
-;; runs inside the first's command loop.  It waits there with
-;; `sit-for', which still reads the first menu's keys, so the first
-;; prompt can be answered; then the second opens.  Until 2026-10-03
+;; runs inside the first's command loop.  A sandbox request does not
+;; wait there: the sandbox keeps the question for the user
+;; (efrit-deferred) and the turn pauses until the first prompt is
+;; closed, see `efrit-prompt-held-by-other-p'.  The other prompts (the
+;; limits menu, the diff preview, a question) still wait with a poll;
+;; a remote answer to the first prompt ends the wait, a key on this
+;; keyboard cannot reach the first menu meanwhile.  Until 2026-10-03
 ;; the second was refused with DEFAULT instead; tzz: a prompt is
 ;; answered by the user or not at all.
 
 (defvar efrit-prompt--owner nil
   "The session id (or t) whose modal prompt is up, or nil.")
+
+(defun efrit-prompt-held-by-other-p (&optional me)
+  "Non-nil when a modal prompt is open and it is not ME's.
+ME is the id `efrit-with-prompt-turn' would use for this code: the
+current session's, or t outside any session; nil means that.  A
+nested prompt of the same session is not held (it opens at once)."
+  (and efrit-prompt--owner
+       (not (equal efrit-prompt--owner (or me efrit-current-session-id t)))))
 
 (defvar efrit-prompt-policy-function nil
   "When non-nil, a function (LABEL DEFAULT) that may answer a prompt unattended.
@@ -331,9 +343,11 @@ pending: this wait runs on top of the first prompt's command loop
 \(the second session's tool arrived through a timer), so a key pressed
 for the first menu stays unread and the loop would spin on it.  With
 input pending the poll yields to process output and timers instead,
-which is where a remote answer to the first prompt arrives."
+which is where a remote answer to the first prompt arrives.  A sandbox
+request never gets here while another session's prompt is open: the
+sandbox defers it instead (`efrit-prompt-held-by-other-p')."
   (let ((said nil))
-    (while (and efrit-prompt--owner (not (equal efrit-prompt--owner me)))
+    (while (efrit-prompt-held-by-other-p me)
       (unless said
         (setq said t)
         (efrit-log 'info "prompt for %s waits: another session's prompt is open" label)

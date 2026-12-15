@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Maintainer: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.36.4
+;; Version: 0.37.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience, ai, assistant, claude
 ;; URL: https://github.com/steveyegge/efrit
@@ -208,6 +208,7 @@ Use M-x efrit-help for more information."
 
 ;; Forward declarations for lazily-loaded functions
 (declare-function efrit-common-get-api-key "efrit-common")
+(defvar efrit-version)
 
 (defun efrit-version ()
   "Display Efrit version and perform health checks.
@@ -215,7 +216,6 @@ Shows version, installation status, and basic connectivity."
   (interactive)
   (require 'efrit-config)
   (require 'efrit-common)
-  (defvar efrit-version)
   (let* ((version efrit-version)
          (api-key (condition-case nil
                       (efrit-common-get-api-key)

@@ -1,5 +1,12 @@
 ;;; efrit-ui-faces.el --- Face definitions for Efrit UI -*- lexical-binding: t -*-
 
+;; Parked 2026-12-14 with the efrit-ui-* stack (adversarial review,
+;; finding Q16).  The six `efrit-progress-*' faces below are a second
+;; copy of the ones in lisp/core/efrit-progress.el, which is where
+;; every live user finds them.  The `efrit-todos-*' and
+;; `efrit-modeline-*' faces had no user outside efrit-ui-todos.el.
+;; See attic/README.md.
+
 ;; Copyright (C) 2025 Steven Yegge
 
 ;; Author: Steven Yegge

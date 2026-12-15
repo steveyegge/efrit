@@ -50,6 +50,13 @@
 ;;
 ;; - The agent buffer gets a one-line record of each grant and denial,
 ;;   so reading back a transcript shows where the fence moved.
+;;
+;; - `efrit-sandbox-ui-confirm-project-file' is installed as
+;;   `efrit-settings-confirm-function': when a registered project's
+;;   `.efrit/settings.json', `sandbox.json' or `tools.json' differs
+;;   from the content last confirmed (a pull rewrote it), it shows the
+;;   diff against that content and asks yes / no / open the file.
+;;   Until a yes, the file is not honoured.
 
 ;;; Code:
 
@@ -60,11 +67,14 @@
 (eieio-declare-slots command)
 (require 'efrit-sandbox)
 (require 'efrit-sandbox-store)
+(require 'efrit-settings)
 (require 'efrit-events)
+(require 'efrit-tool-utils)   ; efrit-tool-visit-file-for-read
 
 (defvar transient-post-exit-hook)
 (declare-function efrit-sandbox-ask "efrit-sandbox-ui")
 (declare-function efrit-show-preview "efrit-ui-helpers")
+(declare-function efrit-vcs-diff-strings "efrit-vcs" (old new &optional old-label new-label))
 
 (defgroup efrit-sandbox-ui nil
   "Sandbox prompts and listing."
@@ -153,6 +163,7 @@ Toggled by ? in the menu; reset for each new request.")
     (concat
      (propertize (format "Efrit: %s wants to %s" tool (efrit-sandbox-ui--scope-word req))
                  'face 'efrit-sandbox-prompt-face)
+     (efrit-sandbox-ui--origin-line req)
      ;; why this one was not waved through (expected requests never
      ;; reach the menu, see `efrit-sandbox-expected-p')
      (propertize (format "\n  unusual: %s" (efrit-sandbox-ui--why-unusual req)) 'face 'shadow)
@@ -162,6 +173,15 @@ Toggled by ? in the menu; reset for each new request.")
       ((and detail (not (string-empty-p detail)))
        (concat "\n" (efrit-sandbox-ui--detail-block detail))))
      "\n")))
+
+(defun efrit-sandbox-ui--origin-line (req)
+  "A line naming the external caller of REQ, or \"\" when the model asked.
+A form from `bin/efrit' or the MCP queue looks like any other in the
+menu; the caller is the one fact that tells the two apart."
+  (if-let* ((origin (efrit-sandbox-request-origin req)))
+      (propertize (format "\n  asked by %s, an external agent, not by the model" origin)
+                  'face 'warning)
+    ""))
 
 (defun efrit-sandbox-ui--why-unusual (req)
   "One phrase on why REQ did not count as expected."
@@ -582,7 +602,8 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
   (let* ((tool (or (efrit-sandbox-request-tool req) "a tool"))
          (once-only (efrit-sandbox-request-once-only-p req))
          (exact-line (efrit-sandbox-request-exact-line-p req))
-         (header (format "Efrit (%s) wants to %s\n" tool (efrit-sandbox-ui--scope-word req)))
+         (header (format "Efrit (%s) wants to %s%s\n" tool (efrit-sandbox-ui--scope-word req)
+                         (efrit-sandbox-ui--origin-line req)))
          (legend (if once-only
                      (if exact-line
                          "[o]nce (this line is always asked)  [n]o  [N]o to all this turn  [q]abort turn  [?]details "
@@ -626,11 +647,14 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
 (defun efrit-sandbox-ui-prompt (req)
   "Ask the user about REQ; return `once', `session', `project', or nil."
   (let* ((tool (or (efrit-sandbox-request-tool req) "a tool"))
-         (what (efrit-sandbox-ui--scope-word req)))
+         (what (efrit-sandbox-ui--scope-word req))
+         (via (if-let* ((origin (efrit-sandbox-request-origin req)))
+                  (format " (via %s)" origin)
+                "")))
     ;; One line in the transcript per request: "asks to …" while the
     ;; menu is up, rewritten with the outcome when it closes.  Two
     ;; lines (ask, then grant) repeated the scope text (2026-09-30).
-    (efrit-sandbox-ui--note (format "%s asks to %s" tool what) 'efrit-sandbox-prompt-face req)
+    (efrit-sandbox-ui--note (format "%s%s asks to %s" tool via what) 'efrit-sandbox-prompt-face req)
     (let* ((answer (efrit-with-prompt-turn (format "%s's sandbox request" tool) nil
                      (if (efrit-sandbox-ui-use-menu-p)
                          (efrit-sandbox-ui--ask-with-menu req)
@@ -687,8 +711,9 @@ With FONTIFY, an elisp form is fontified as Emacs Lisp (for display)."
                 ((and fontify (eq cap 'elisp)) (efrit-sandbox-ui--fontify-lisp detail))
                 (t detail))))
     (concat
-     (format "%s wants to %s\nProject: %s" (or tool "a tool") (efrit-sandbox-ui--scope-word req)
-             (efrit-sandbox-abbreviate (efrit-sandbox-project-root)))
+     (format "%s wants to %s" (or tool "a tool") (efrit-sandbox-ui--scope-word req))
+     (efrit-sandbox-ui--origin-line req)
+     (format "\nProject: %s" (efrit-sandbox-abbreviate (efrit-sandbox-project-root)))
      (cond
       ((and (stringp target) (not (eq cap 'elisp)))
        (format "\nGrant:   %s" (efrit-sandbox-abbreviate target)))
@@ -752,6 +777,84 @@ menu is gone; answering the menu removes it too."
 ;; Install as the default prompt
 (unless efrit-sandbox-request-function
   (setq efrit-sandbox-request-function #'efrit-sandbox-ui-prompt))
+
+;;; Confirming a project's .efrit files
+
+(defconst efrit-sandbox-ui--project-file-meanings
+  `((,efrit-settings-file-name . "the review policy, the loop limits and the default sandbox grants of this project")
+    (,efrit-settings-grants-file-name . "what the model may read, write, run or fetch in this project without asking")
+    (,efrit-settings-tools-file-name . "tools the model can call; their bodies evaluate Lisp or run a shell line"))
+  "What each file under .efrit/ decides, for the confirmation prompt.")
+
+(defconst efrit-sandbox-ui--project-file-choices
+  '((?y "yes, honour it" "record this content as confirmed; it applies from now on")
+    (?n "no" "ignore the file until it changes again or M-x efrit-doctor confirms it")
+    (?o "open the file" "visit it in another window (safe locals only), then ask again"))
+  "The answers of `efrit-sandbox-ui--ask-about-project-file', for `read-multiple-choice'.")
+
+(defconst efrit-sandbox-ui--project-file-buffer "*efrit-project-file*"
+  "Popup showing the changed project file, or its diff, while the question is up.")
+
+(defun efrit-sandbox-ui--project-file-preview (file old-hash)
+  "What to show for FILE: (TEXT . MODE), the diff against the confirmed copy when one is kept.
+OLD-HASH names that copy (`efrit-settings-confirmed-copy'); without
+one, or when the copy is gone, the whole file is shown."
+  (let* ((new (decode-coding-string (or (efrit-settings-read-bytes file) "") 'utf-8))
+         (old (and old-hash (efrit-settings-confirmed-copy old-hash))))
+    (if (null old)
+        (cons new 'js-json-mode)
+      (require 'efrit-vcs)
+      (cons (efrit-vcs-diff-strings (decode-coding-string old 'utf-8) new "confirmed" "on disk")
+            'diff-mode))))
+
+(defun efrit-sandbox-ui--show-project-file (file old-hash)
+  "Pop up FILE's preview beside the prompt, not selected (the prompt reads the keys)."
+  (require 'efrit-ui-helpers)
+  (pcase-let ((`(,text . ,mode) (efrit-sandbox-ui--project-file-preview file old-hash)))
+    (efrit-show-preview efrit-sandbox-ui--project-file-buffer text mode)))
+
+(defun efrit-sandbox-ui--hide-project-file ()
+  "Remove the project file popup, if shown."
+  (when-let* ((buf (get-buffer efrit-sandbox-ui--project-file-buffer))
+              (win (get-buffer-window buf t)))
+    (ignore-errors (quit-window nil win))))
+
+(defun efrit-sandbox-ui--ask-about-project-file (root file kind old-hash)
+  "Ask whether ROOT's FILE (KIND, its name under .efrit/) may be honoured; non-nil for yes.
+The preview (diff against the content of OLD-HASH, or the whole file)
+stays up while the question is asked; `o' visits the file the way a
+read tool would (`efrit-tool-visit-file-for-read': safe locals, no
+eval) and asks again.  Only `y' is a yes: C-g is a no."
+  (let* ((project (abbreviate-file-name (directory-file-name root)))
+         (prompt (format "Efrit: %s/.efrit/%s %s; it decides %s. Honour it?"
+                         project kind
+                         (if old-hash "changed since you confirmed it" "was never confirmed on this machine")
+                         (or (cdr (assoc kind efrit-sandbox-ui--project-file-meanings)) "what efrit reads from it")))
+         (answer nil)
+         (asking t))
+    (unwind-protect
+        (progn
+          (efrit-sandbox-ui--show-project-file file old-hash)
+          (while asking
+            (pcase (car (read-multiple-choice prompt efrit-sandbox-ui--project-file-choices))
+              (?y (setq answer t asking nil))
+              (?o (pop-to-buffer (efrit-tool-visit-file-for-read file)))
+              (_ (setq asking nil)))))
+      (efrit-sandbox-ui--hide-project-file))
+    answer))
+
+(defun efrit-sandbox-ui-confirm-project-file (root file kind old-hash _new-hash)
+  "The `efrit-settings-confirm-function': ask the user about ROOT's changed FILE.
+KIND is the file's name under .efrit/, OLD-HASH the hash of the
+content last confirmed (nil when none).  Returns non-nil when the
+user said yes.  One session's prompt at a time, and answered by
+policy when nobody is here (`efrit-with-prompt-turn' with a nil
+default: unattended means not honoured)."
+  (efrit-with-prompt-turn (format "the %s confirmation" kind) nil
+    (efrit-sandbox-ui--ask-about-project-file root file kind old-hash)))
+
+(unless efrit-settings-confirm-function
+  (setq efrit-settings-confirm-function #'efrit-sandbox-ui-confirm-project-file))
 
 ;;; Listing and editing live in efrit-permissions-ui (`M-x efrit-sandbox',
 ;;; `M-x efrit-permissions').  Loaded lazily from the prompt's `l' key.

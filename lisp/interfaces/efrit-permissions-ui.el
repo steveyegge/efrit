@@ -147,6 +147,19 @@ root with session grants in memory."
     (cond ((eq tg t) (if (eq (plist-get grant :cap) 'shell) "any command" "—"))
           (t (efrit-sandbox--target-label tg)))))
 
+(defun efrit-permissions--ignored-files-note (root)
+  "One line naming ROOT's `.efrit/' files that are present but not honoured.
+Empty when every file present is confirmed."
+  (let ((ignored nil))
+    (dolist (name efrit-settings-project-file-names)
+      (let ((status (efrit-settings-file-status root name)))
+        (when (memq status '(untrusted unconfirmed))
+          (push (format "%s %s" name status) ignored))))
+    (if ignored
+        (format "ignored until confirmed: %s (M-x efrit-doctor)"
+                (mapconcat #'identity (nreverse ignored) ", "))
+      "")))
+
 (defun efrit-permissions--project-rows (root)
   "The rows for ROOT: heading, defaults, grants, review, limits."
   (efrit-sandbox-store-ensure-loaded root)
@@ -163,7 +176,9 @@ root with session grants in memory."
                 (vector "" (propertize (abbreviate-file-name (directory-file-name root))
                                        'face (if current 'efrit-permissions-project-current
                                                'efrit-permissions-project))
-                        "" "" ""))
+                        "" ""
+                        (propertize (efrit-permissions--ignored-files-note root)
+                                    'face 'efrit-permissions-wide)))
           rows)
     ;; implicit defaults
     (push (list (list :kind 'default :root root)
@@ -266,8 +281,14 @@ root with session grants in memory."
                  "global" "legacy consent layer, sandbox off only"))))
 
 (defun efrit-permissions--entries ()
-  (append (cl-mapcan #'efrit-permissions--project-rows (efrit-permissions--projects))
-          (unless efrit-permissions--only-focus (efrit-permissions--global-rows))))
+  "Every row of the listing.
+A listing is not a turn: an unconfirmed `.efrit/' file in any listed
+project must not open the confirmation prompt from inside the refresh,
+so the reads run with `efrit-settings-confirm-inhibited' and the
+project heading says which files are ignored."
+  (let ((efrit-settings-confirm-inhibited t))
+    (append (cl-mapcan #'efrit-permissions--project-rows (efrit-permissions--projects))
+            (unless efrit-permissions--only-focus (efrit-permissions--global-rows)))))
 
 ;;; Mode
 

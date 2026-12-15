@@ -1,5 +1,13 @@
 ;;; efrit-ui-todos.el --- TODO buffer and mode line for Efrit -*- lexical-binding: t -*-
 
+;; Parked 2026-12-14 with the efrit-ui-* stack (adversarial review,
+;; finding Q16).  Nothing under lisp/ required it; `efrit-todos-show'
+;; and `efrit-modeline-enable' were reachable only through generated
+;; autoloads, and loading it installed an :after advice on `todo_write'
+;; that popped a window on every call.  The live todo display is the
+;; agent buffer's task section (lisp/interfaces/efrit-agent*.el over
+;; lisp/core/efrit-todo.el).  See attic/README.md.
+
 ;; Copyright (C) 2025 Steven Yegge
 
 ;; Author: Steven Yegge

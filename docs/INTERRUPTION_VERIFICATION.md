@@ -93,7 +93,7 @@ For complete verification, perform these manual tests:
 
 ### 3. No Ghost Sessions
 - [ ] Interrupt a session (C-g)
-- [ ] Check `M-x efrit-dashboard` or `M-x efrit-progress-list-buffers`
+- [ ] Check `M-x efrit-agent-dashboard` or `M-x efrit-progress-list-buffers` (the old `efrit-dashboard` is parked under attic/)
 - [ ] Verify: Progress buffer is archived (renamed with timestamp)
 - [ ] Verify: No orphaned session in active session list
 - [ ] Verify: Next command has clean session

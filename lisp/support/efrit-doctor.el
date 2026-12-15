@@ -50,10 +50,13 @@
 (require 'efrit-permissions)
 (require 'efrit-tool-utils)
 (require 'efrit-sandbox)
+(require 'efrit-settings)
 (require 'efrit-review)
 (require 'efrit-instructions)
 
 (declare-function efrit-api-request-async "efrit-api")
+(declare-function efrit-sandbox-store-forget "efrit-sandbox-store")
+(declare-function efrit-tool-defs-load "efrit-tool-defs")
 (declare-function efrit-api-build-headers "efrit-api")
 (declare-function efrit-api-cacheable-system "efrit-api")
 (declare-function efrit-tool--get-project-root "efrit-tool-utils")
@@ -433,7 +436,25 @@ carries a cache_control block, which is the caching probe."
                                  (lambda () (efrit-config--ensure-directories))))
             ((not (file-writable-p d))
              (efrit-doctor--fail "Data directory not writable" d))
-            (t (efrit-doctor--ok (format "Data directory: %s" (abbreviate-file-name d))))))))
+            (t (efrit-doctor--ok (format "Data directory: %s" (abbreviate-file-name d))))))
+    (efrit-doctor--check-old-image-cache)))
+
+(defconst efrit-doctor--old-image-cache-name "efrit-images"
+  "Name of the image cache directory under `temporary-file-directory' before it moved.")
+
+(defun efrit-doctor--check-old-image-cache ()
+  "Say so when the image cache's former place still holds files.
+The cache lives under `efrit-data-directory'/images now; what is left
+in the shared temporary directory is dead weight nobody prunes."
+  (let* ((old (expand-file-name efrit-doctor--old-image-cache-name temporary-file-directory))
+         (files (and (file-directory-p old) (directory-files old t "\\`[^.]" t))))
+    (when files
+      (efrit-doctor--warn (format "The image cache moved to %s"
+                                  (abbreviate-file-name (expand-file-name "images" efrit-data-directory)))
+                          (format "%d file(s) are left in the old cache %s; efrit no longer reads or prunes them."
+                                  (length files) (abbreviate-file-name old))
+                          "Delete the old cache"
+                          (lambda () (delete-directory old t))))))
 
 ;;; 8. Tramp
 
@@ -476,6 +497,7 @@ carries a cache_control block, which is the caching probe."
              (project (cl-remove-if-not (lambda (g) (eq (plist-get g :scope) 'project)) grants))
              (session (cl-remove-if-not (lambda (g) (eq (plist-get g :scope) 'session)) grants)))
         (efrit-doctor--ok (format "Sandbox on: read inside %s by default" (abbreviate-file-name root)))
+        (efrit-doctor--check-project-files root)
         (efrit-doctor--info (format "%d project grant(s) in %s, %d session grant(s)"
                                     (length project)
                                     (if (file-exists-p file) (abbreviate-file-name file) "(no file yet)")
@@ -511,6 +533,53 @@ carries a cache_control block, which is the caching probe."
                               (lambda () (require 'efrit-sandbox-ui)
                                 (setq efrit-sandbox-request-function #'efrit-sandbox-ui-prompt))))
         (efrit-doctor--check-trusted-content root)))))
+
+(defun efrit-doctor--refresh-project-file (root name)
+  "Make the reader of ROOT's `.efrit/NAME' read it again at its next use."
+  (cond
+   ((equal name efrit-settings-file-name) (efrit-settings-forget root))
+   ((equal name efrit-settings-grants-file-name)
+    (require 'efrit-sandbox-store)
+    (efrit-sandbox-store-forget root))
+   ((equal name efrit-settings-tools-file-name)
+    (require 'efrit-tool-defs)
+    (efrit-tool-defs-load root t))))
+
+(defun efrit-doctor--confirm-project-file (root name)
+  "Ask about ROOT's `.efrit/NAME' and, on a yes, make its reader read it again."
+  (when (efrit-settings-confirm-project-file root name)
+    (efrit-doctor--refresh-project-file root name)))
+
+(defun efrit-doctor--check-project-files (root)
+  "One row per `.efrit/' file of ROOT that efrit has but does not honour.
+A file in an unregistered project is ignored until the project is
+registered; one whose content is not the content last confirmed is
+ignored until the user confirms it (`efrit-settings-file-honoured-p').
+Each row's fix leads to the confirmation prompt, which shows the
+file: the register button does not bless the files unseen, it
+registers the root and then asks about each file present."
+  (dolist (name efrit-settings-project-file-names)
+    (let ((shown (abbreviate-file-name (efrit-settings-project-file root name))))
+      (pcase (efrit-settings-file-status root name)
+        ('untrusted
+         (efrit-doctor--warn (format "%s is present but the project is not registered: it is ignored" shown)
+                             (format "efrit registers a project when it saves a grant or a setting there; a file that came with the checkout counts for nothing until then.  The button registers %s and asks about each .efrit file, showing it; M-x efrit-settings-trust-project does the same without asking."
+                                     (abbreviate-file-name root))
+                             "Register this project and confirm its files"
+                             (lambda ()
+                               (efrit-settings-register-project root)
+                               (dolist (n efrit-settings-project-file-names)
+                                 (when (file-exists-p (efrit-settings-project-file root n))
+                                   (efrit-doctor--confirm-project-file root n))))))
+        ('unconfirmed
+         (let ((confirmed-before (efrit-settings-confirmed-hash root name)))
+           (efrit-doctor--warn (format "%s %s: it is ignored until confirmed" shown
+                                       (if confirmed-before "changed since it was confirmed" "was never confirmed"))
+                               (if confirmed-before
+                                   "The content differs from the one you confirmed (a pull, or a hand edit outside efrit).  The confirmation prompt shows the difference; a no leaves it ignored."
+                                 "The project is registered but this file was not confirmed on this machine.  The confirmation prompt shows the file; a no leaves it ignored.")
+                               "Confirm now"
+                               (lambda () (efrit-doctor--confirm-project-file root name)))))))))
 
 (declare-function trusted-content-p "files")
 
@@ -946,25 +1015,28 @@ endpoint, model and prompt-caching setting work end to end."
   (interactive "P")
   (setq live (or live efrit-doctor-live-checks))
   (setq efrit-doctor--findings nil)
-  (efrit-doctor--check-install)
-  (efrit-doctor--check-variables)
-  (efrit-doctor--check-credentials)
-  (efrit-doctor--check-endpoint)
-  (when live
-    ;; Only worth the tokens if nothing above already failed
-    (if (cl-some (lambda (f) (eq (car f) 'fail)) efrit-doctor--findings)
-        (efrit-doctor--info "Live request skipped: fix the failures above first")
-      (efrit-doctor--check-live)))
-  (efrit-doctor--check-transport)
-  (efrit-doctor--check-sandbox)
-  (efrit-doctor--check-sandbox-scope)
-  (efrit-doctor--check-review)
-  (efrit-doctor--check-tramp)
-  (efrit-doctor--check-permissions)
-  (efrit-doctor--check-context)
-  (efrit-doctor--check-emacs-index)
-  (efrit-doctor--check-ui)
-  (efrit-doctor--check-sync)
+  ;; the checks read the project's .efrit files; an unconfirmed one must
+  ;; not open its prompt from inside the report, its row offers that
+  (let ((efrit-settings-confirm-inhibited t))
+    (efrit-doctor--check-install)
+    (efrit-doctor--check-variables)
+    (efrit-doctor--check-credentials)
+    (efrit-doctor--check-endpoint)
+    (when live
+      ;; Only worth the tokens if nothing above already failed
+      (if (cl-some (lambda (f) (eq (car f) 'fail)) efrit-doctor--findings)
+          (efrit-doctor--info "Live request skipped: fix the failures above first")
+        (efrit-doctor--check-live)))
+    (efrit-doctor--check-transport)
+    (efrit-doctor--check-sandbox)
+    (efrit-doctor--check-sandbox-scope)
+    (efrit-doctor--check-review)
+    (efrit-doctor--check-tramp)
+    (efrit-doctor--check-permissions)
+    (efrit-doctor--check-context)
+    (efrit-doctor--check-emacs-index)
+    (efrit-doctor--check-ui)
+    (efrit-doctor--check-sync))
   (with-current-buffer (get-buffer-create "*efrit-doctor*")
     (let ((inhibit-read-only t))
       (erase-buffer)

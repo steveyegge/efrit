@@ -99,6 +99,9 @@
   (cursors (make-hash-table :test 'equal))       ; session id -> last seq
   (state 'connecting)  ; connecting | ready | closed | reconnecting
   (pending nil)        ; (REF . FN) replies awaited by `efrit-sync-link-request'
+  (capabilities nil)   ; what the host's welcome announced that we have too (`efrit-sync-capabilities-of')
+  (host-outdated nil)  ; the welcome had no capabilities array: a host from before the list
+  (expectations nil)   ; (KIND . KEY) payloads asked for and not yet received (`efrit-sync-peer-expect')
   ;; reconnecting (0.33.0): how this link was opened, so it can be
   ;; opened again; how many times in a row that failed; the timers
   spec                 ; plist (:tls (HOST PORT PREFIX)) | (:local t) | (:host H :forwarded t)
@@ -111,6 +114,46 @@
 
 (defvar efrit-sync-peer--links nil
   "The live links, newest first.")
+
+(defun efrit-sync-link-capable-p (link capability)
+  "Whether LINK's host announced CAPABILITY (a string of `efrit-sync-capabilities')."
+  (and (member capability (efrit-sync-link-capabilities link)) t))
+
+;;;; Request, then expect
+;;
+;; A payload the peer asks for (a session's `snapshot', a shared
+;; buffer's `buf.snapshot', the `sessions' list) is recorded as an
+;; expectation before the request goes out, and taken when it arrives.
+;; With a host that announced `expect', a payload with no expectation
+;; behind it is logged and dropped: the host pushes none on its own
+;; \(it invites with `buf.stale' and `sessions.changed' instead), so an
+;; unasked one is late, repeated or wrong.  A host from before the
+;; capability pushes, and its payloads are taken as they come.  The
+;; shared-buffer snapshot's expectation is the replica's own
+;; `efrit-sync-share--awaiting-snapshot'; the two kinds here are the
+;; link's.
+
+(defun efrit-sync-peer-expect (link kind key)
+  "Record on LINK that a payload of KIND (a frame type) for KEY was asked for.
+Call it before the request is sent: a send can run the process filter
+while it waits for room in the socket, and the reply would find no
+expectation."
+  (push (cons kind key) (efrit-sync-link-expectations link)))
+
+(defun efrit-sync-peer--take-expected (link kind key)
+  "Take one expectation of KIND for KEY off LINK; non-nil when the payload may be used.
+Always non-nil for a host without the `expect' capability (nothing
+was promised about what it pushes)."
+  ;; the element itself, so `delq' takes this one and not a twin
+  (let ((cell (car (member (cons kind key) (efrit-sync-link-expectations link)))))
+    (when cell
+      (setf (efrit-sync-link-expectations link) (delq cell (efrit-sync-link-expectations link))))
+    (cond
+     (cell t)
+     ((not (efrit-sync-link-capable-p link "expect")) t)
+     (t (efrit-log 'warn "efrit-sync: %s sent a %s for %s nobody asked for; dropped"
+                   (efrit-sync-link-name link) kind key)
+        nil))))
 
 ;;;; Reconnecting
 ;;
@@ -249,13 +292,23 @@ The replicas of shared buffers subscribe themselves, from
 `efrit-sync-link-state-functions'."
   (maphash (lambda (id buf)
              (when (buffer-live-p buf)
-               (efrit-sync-peer--send link (efrit-sync-wire-frame
-                                            "session.subscribe" "session" id
-                                            "after" (gethash id (efrit-sync-link-cursors link) 0)))
+               (efrit-sync-peer--subscribe-session link id)
                (with-current-buffer buf
                  (efrit-sync-peer--note (format "reconnected to %s" (efrit-sync-link-name link)))
                  (efrit-sync-peer--set-prompt))))
            (efrit-sync-link-subscriptions link)))
+
+(defun efrit-sync-peer--subscribe-session (link session-id)
+  "Ask LINK's host for SESSION-ID from this link's cursor; its `snapshot' is expected."
+  (efrit-sync-peer-expect link "snapshot" session-id)
+  (efrit-sync-peer--send link (efrit-sync-wire-frame
+                               "session.subscribe" "session" session-id
+                               "after" (gethash session-id (efrit-sync-link-cursors link) 0))))
+
+(defun efrit-sync-peer--ask-sessions (link)
+  "Ask LINK's host for its session list; the `sessions' frame is expected."
+  (efrit-sync-peer-expect link "sessions" t)
+  (efrit-sync-peer--send link (efrit-sync-wire-frame "session.list")))
 
 (defun efrit-sync-peer--fail-pending (link reason)
   "Answer every reply LINK still owes with a `denied' frame saying REASON.
@@ -343,6 +396,9 @@ dead process."
   (unless (eq (efrit-sync-link-state link) 'closed)
     (efrit-sync-peer--cancel-timers link)
     (efrit-sync-peer--tear-down link)
+    ;; nothing asked for over the dead transport will come; a
+    ;; reconnect asks again
+    (setf (efrit-sync-link-expectations link) nil)
     (let ((again (efrit-sync-peer--reconnectable-p link reason)))
       (if again
           (efrit-sync-peer--set-state link 'reconnecting reason)
@@ -509,9 +565,13 @@ untracked chain would go on polling into the next attempt."
                                (unless (string-match-p "open" event)
                                  (efrit-sync-peer--close link (string-trim event)))))
   (efrit-sync-peer--start-handshake-timer link)
-  (let ((hello (efrit-sync-auth-client-hello (efrit-sync-link-handshake link))))
+  (let ((hello (efrit-sync-peer--hello link)))
     (setf (efrit-sync-link-key link) (efrit-sync-client-handshake-key (efrit-sync-link-handshake link)))
     (efrit-sync-peer--send link hello)))
+
+(defun efrit-sync-peer--hello (link)
+  "LINK's opening frame: the handshake's hello with this Emacs's capabilities."
+  (efrit-sync-with-capabilities (efrit-sync-auth-client-hello (efrit-sync-link-handshake link))))
 
 ;;;; Reading
 
@@ -533,6 +593,9 @@ handled under its own `condition-case'."
     (error (efrit-log 'warn "efrit-sync: peer error: %s" (error-message-string err)))))
 
 (defun efrit-sync-peer--handshake-step (link frame)
+  "Advance LINK's handshake with FRAME from the host.
+The `welcome' carries the host's capabilities; they are read here,
+beside `efrit-sync-auth-client-step', which owns the authentication."
   (pcase-let ((`(,reply . ,status) (efrit-sync-auth-client-step (efrit-sync-link-handshake link) frame)))
     (when reply (efrit-sync-peer--send link reply))
     (pcase status
@@ -544,8 +607,13 @@ handled under its own `condition-case'."
          (setf (efrit-sync-link-host-id link) (efrit-sync-client-handshake-host-id hs)
                (efrit-sync-link-identity link) (efrit-sync-client-handshake-identity hs)
                (efrit-sync-link-scopes link) (efrit-sync-client-handshake-scopes hs)
+               (efrit-sync-link-capabilities link) (efrit-sync-capabilities-of frame)
+               (efrit-sync-link-host-outdated link) (not (efrit-sync-capabilities-announced-p frame))
                (efrit-sync-link-handshake link) nil
                (efrit-sync-link-attempts link) 0)
+         (when (efrit-sync-link-host-outdated link)
+           (efrit-log 'warn "efrit-sync: %s runs an older efrit-sync (no capabilities); update it"
+                      (efrit-sync-link-name link)))
          ;; the first welcome names the host this link belongs to from now on
          (unless (efrit-sync-auth-known-host (efrit-sync-link-name link))
            (efrit-sync-auth-remember-host (efrit-sync-link-name link) (efrit-sync-link-host-id link)))
@@ -558,13 +626,18 @@ handled under its own `condition-case'."
          (efrit-publish 'sync-link-ready `((:name . ,(efrit-sync-link-name link)) (:again . ,again)))
          (when again (efrit-sync-peer--resubscribe link))
          ;; ask for the list at once
-         (efrit-sync-peer--send link (efrit-sync-wire-frame "session.list")))))))
+         (efrit-sync-peer--ask-sessions link))))))
 
 (defun efrit-sync-peer--dispatch (link frame)
   (pcase (efrit-sync-wire-type frame)
     ("sessions"
-     (setf (efrit-sync-link-sessions link) (append (efrit-sync-wire-get frame "sessions") nil)))
-    ("snapshot" (efrit-sync-peer--on-snapshot link frame))
+     (when (efrit-sync-peer--take-expected link "sessions" t)
+       (setf (efrit-sync-link-sessions link) (append (efrit-sync-wire-get frame "sessions") nil))))
+    ;; the host's list changed: it says so, and the peer asks
+    ("sessions.changed" (efrit-sync-peer-refresh-sessions link))
+    ("snapshot"
+     (when (efrit-sync-peer--take-expected link "snapshot" (efrit-sync-wire-get frame "session"))
+       (efrit-sync-peer--on-snapshot link frame)))
     ("synchronized"
      (when-let* ((buf (gethash (efrit-sync-wire-get frame "session") (efrit-sync-link-subscriptions link))))
        (with-current-buffer buf (efrit-sync-peer--note "synchronized with the host"))))
@@ -622,7 +695,7 @@ The host sends the list on its own when a session opens or closes
 \(0.35.10); this is for a caller that wants to be sure, and for a
 host that predates that."
   (when (eq (efrit-sync-link-state link) 'ready)
-    (efrit-sync-peer--send link (efrit-sync-wire-frame "session.list"))))
+    (efrit-sync-peer--ask-sessions link)))
 
 (defun efrit-sync-sessions (link)
   "Pick one of LINK's sessions and open it here.
@@ -649,9 +722,7 @@ host's prompts and questions with `session:approve'."
   (let ((buf (or (gethash session-id (efrit-sync-link-subscriptions link))
                  (efrit-sync-peer--make-buffer link session-id))))
     (puthash session-id buf (efrit-sync-link-subscriptions link))
-    (efrit-sync-peer--send link (efrit-sync-wire-frame
-                                 "session.subscribe" "session" session-id
-                                 "after" (gethash session-id (efrit-sync-link-cursors link) 0)))
+    (efrit-sync-peer--subscribe-session link session-id)
     (pop-to-buffer buf)
     buf))
 
@@ -728,7 +799,10 @@ host's prompts and questions with `session:approve'."
         (efrit-sync-peer--apply-meta meta)
         (efrit-sync-peer--note (format "%s on %s · %s · %s · %s"
                                        (alist-get 'directory meta) (efrit-sync-link-name link)
-                                       (alist-get 'model meta) (alist-get 'approval meta) (alist-get 'status meta)))))))
+                                       (alist-get 'model meta) (alist-get 'approval meta) (alist-get 'status meta)))
+        (when (efrit-sync-link-host-outdated link)
+          (efrit-sync-peer--note (format "%s runs an older efrit-sync (no capabilities); update it"
+                                         (efrit-sync-link-name link))))))))
 
 (defun efrit-sync-peer--apply-meta (meta)
   "Keep the host's META on the buffer for the header."
@@ -799,21 +873,21 @@ host's prompts and questions with `session:approve'."
 
 (defvar efrit-sync-peer--ref-counter 0)
 
-(defun efrit-sync-peer--request (type &rest fields)
+(defun efrit-sync-peer--request (type fields &optional thunk)
   "Send a command of TYPE with FIELDS for this buffer's session; return its ref.
-The session id and a fresh ref are added.  When the reply comes,
-`efrit-sync-peer--on-reply' runs the thunk filed under the ref, if
-any (`efrit-sync-peer--expect')."
+FIELDS is a plist of string keys; the session id and a fresh ref are
+added.  THUNK, when given, runs with the host's reply
+\(`efrit-sync-peer--on-reply').  It is filed under the ref before the
+frame goes out: `process-send-string' runs process filters while it
+waits for room in the socket, and a reply dispatched then must find
+its thunk."
   (unless (and efrit-sync-peer--link (eq (efrit-sync-link-state efrit-sync-peer--link) 'ready))
     (user-error "efrit-sync: not connected to the host"))
   (let ((ref (format "r%d" (cl-incf efrit-sync-peer--ref-counter))))
+    (when thunk (push (cons ref thunk) efrit-sync-peer--pending))
     (efrit-sync-peer--send efrit-sync-peer--link
                            (apply #'efrit-sync-wire-frame type "session" efrit-agent--session-id "ref" ref fields))
     ref))
-
-(defun efrit-sync-peer--expect (ref thunk)
-  "Run THUNK with the host's reply to request REF when it arrives."
-  (push (cons ref thunk) efrit-sync-peer--pending))
 
 (defun efrit-sync-link-request (link frame callback)
   "Send FRAME (an alist, a fresh `ref' added) on LINK; CALLBACK gets the reply frame.
@@ -865,30 +939,29 @@ event, which is when it appears here; the draft stays until then."
         (efrit-agent--add-to-history input)
         (efrit-agent--reset-history-navigation)
         (let ((buf (current-buffer)) (text input))
-          (efrit-sync-peer--expect
-           (if propose
-               ;; the host's user decides: the line waits there with buttons
-               (efrit-sync-peer--request "session.propose" "text" input)
-             (efrit-sync-peer--request "session.send" "text" input "mode" (if queue "queue" "send")))
-         (lambda (reply)
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (if (equal (efrit-sync-wire-type reply) "ok")
-                   (progn
-                     ;; the host took it: the draft goes; the host's
-                     ;; `user-input' event draws the line
-                     (when (equal (efrit-agent--get-input) text) (efrit-agent--clear-input))
-                     (message "efrit-sync: %s" (pcase (efrit-sync-wire-get reply "did")
-                                                 ("sent" "sent to the host")
-                                                 ("steered" "steering the host's turn")
-                                                 ("queued" "queued on the host")
-                                                 ("answered" "answered the question")
-                                                 ("proposed" "proposed; the host's user decides")
-                                                 (d (format "host says %s" d))))
-                     (when (equal (efrit-sync-wire-get reply "did") "proposed")
-                       (efrit-sync-peer--note (format "proposed: %s" (truncate-string-to-width text 60 nil nil "…")))))
-                 (message "efrit-sync: the host refused the line: %s"
-                          (or (efrit-sync-wire-get reply "scope") (efrit-sync-wire-get reply "reason")))))))))))))
+          (efrit-sync-peer--request
+           ;; a proposal waits on the host with buttons: its user decides
+           (if propose "session.propose" "session.send")
+           (if propose (list "text" input) (list "text" input "mode" (if queue "queue" "send")))
+           (lambda (reply)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (if (equal (efrit-sync-wire-type reply) "ok")
+                     (progn
+                       ;; the host took it: the draft goes; the host's
+                       ;; `user-input' event draws the line
+                       (when (equal (efrit-agent--get-input) text) (efrit-agent--clear-input))
+                       (message "efrit-sync: %s" (pcase (efrit-sync-wire-get reply "did")
+                                                   ("sent" "sent to the host")
+                                                   ("steered" "steering the host's turn")
+                                                   ("queued" "queued on the host")
+                                                   ("answered" "answered the question")
+                                                   ("proposed" "proposed; the host's user decides")
+                                                   (d (format "host says %s" d))))
+                       (when (equal (efrit-sync-wire-get reply "did") "proposed")
+                         (efrit-sync-peer--note (format "proposed: %s" (truncate-string-to-width text 60 nil nil "…")))))
+                   (message "efrit-sync: the host refused the line: %s"
+                            (or (efrit-sync-wire-get reply "scope") (efrit-sync-wire-get reply "reason")))))))))))))
 
 (defun efrit-sync-peer-send-queue ()
   "Queue the input on the host for after its running turn (M-RET)."
@@ -899,15 +972,15 @@ event, which is when it appears here; the draft stays until then."
   "Cancel the host session's running turn (C-c C-k)."
   (interactive)
   (efrit-sync-peer--require-scope "session:drive" "cancel the turn")
-  (efrit-sync-peer--request "session.cancel")
+  (efrit-sync-peer--request "session.cancel" nil)
   (message "efrit-sync: asked the host to cancel the turn"))
 
 (defun efrit-sync-peer-set (key value)
   "Ask the host to set KEY (\"model\", \"approval\", \"directory\") of the session to VALUE."
   (efrit-sync-peer--require-scope "session:drive" (format "set the %s" key))
   (let ((buf (current-buffer)))
-    (efrit-sync-peer--expect
-     (efrit-sync-peer--request "session.set" "key" key "value" value)
+    (efrit-sync-peer--request
+     "session.set" (list "key" key "value" value)
      (lambda (reply)
        (when (buffer-live-p buf)
          (with-current-buffer buf
@@ -920,7 +993,7 @@ event, which is when it appears here; the draft stays until then."
   "Answer the host session's pending question with TEXT."
   (interactive "sAnswer: ")
   (efrit-sync-peer--require-scope "session:approve" "answer the question")
-  (efrit-sync-peer--request "session.answer-question" "text" text))
+  (efrit-sync-peer--request "session.answer-question" (list "text" text)))
 
 (defun efrit-sync-peer--ret-filter (cmd)
   "RET in a peer buffer: CMD in the input region, else nil (the row toggle)."
@@ -999,8 +1072,8 @@ one) is drawn once."
   "Answer the host's prompt ID with option NAME; the host says if it was first."
   (efrit-sync-peer--require-scope "session:approve" "answer the host's prompt")
   (let ((buf (current-buffer)))
-    (efrit-sync-peer--expect
-     (efrit-sync-peer--request "prompt.answer" "prompt" id "answer" name)
+    (efrit-sync-peer--request
+     "prompt.answer" (list "prompt" id "answer" name)
      (lambda (reply)
        (when (buffer-live-p buf)
          (with-current-buffer buf

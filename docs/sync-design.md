@@ -234,12 +234,20 @@ record with scopes.
 ### 3.4 Handshake and session
 
 ```
-peer → host   hello     protocol=1 device=<fp> nonce-p=<32 B>
+peer → host   hello     protocol=1 device=<fp> nonce-p=<32 B> capabilities=[…]
 host → peer   challenge nonce-h=<32 B> host=<fp> protocol=1
 peer → host   auth      sig = Sign(device-key, "efrit-sync-1" ‖ nonce-h ‖ nonce-p ‖ host-fp)
-host → peer   welcome   session=<id> scopes=(…) identity=<name> expires=<time>
+host → peer   welcome   session=<id> scopes=(…) identity=<name> expires=<time> capabilities=[…]
               or  bye   reason
 ```
+
+- `capabilities` lists what the sender can do beyond protocol 1
+  (`efrit-sync-capabilities`: `epoch`, `seq`, `expect`); each side keeps
+  the intersection and sends the fields below only to a peer that
+  announced them. A `hello` or `welcome` without the list is the old
+  protocol: the link works, and the transcript notes that the other end
+  is outdated. The protocol number stays 1 while the list carries the
+  negotiation.
 
 - Signature by `ssh-keygen -Y sign -n efrit-sync -f key` over the exact
   byte string; verified by `ssh-keygen -Y verify -n efrit-sync -f
@@ -481,18 +489,28 @@ holes.
   `after-change-functions` assigns ids to what came; any error in the
   hooks becomes a `desync` op instead of silently removing the hook.
   Edits made under `with-silent-modifications` are not seen; the host
-  sends a `buf.digest` (size + SHA-1) after each pause in typing
+  sends a `buf.digest` (size + SHA-1, plus `seen`: site → last op
+  sequence number taken) after each pause in typing
   (`efrit-sync-share-digest-seconds`, 5) and a replica whose digest
-  differs asks for a snapshot (`buffer.resync`).
+  differs asks for a snapshot (`buffer.resync`). A replica compares the
+  digest only once the host's `seen` covers its own last sent frame.
 - **Host** (`efrit-share-buffer`, `efrit-unshare-buffer`): the host is
   the sequencer. Commands `buffer.list`, `buffer.subscribe` → `ok
-  {site}` + `buf.snapshot {runs, mode, file, digest, sites}`,
-  `buffer.unsubscribe`, `buffer.resync`, `buffer.cursor` (scope
-  `buffer:read`); `buffer.op` (scope `buffer:write`): applied to the
-  host's own replica, then fanned out as `buf.op {site, …}` to the
-  other subscribers; an op that fails to apply gets `buf.reject` and a
-  fresh snapshot for the sender. `buf.sites` carries site → label;
-  `buf.unshared` turns replicas read-only.
+  {site, epoch}` + `buf.snapshot {runs, mode, file, digest, sites, epoch,
+  seen}`, `buffer.unsubscribe`, `buffer.resync`, `buffer.cursor` (scope
+  `buffer:read`); `buffer.op {epoch, seq, …}` (scope `buffer:write`):
+  applied to the host's own replica, then fanned out as `buf.op {site,
+  epoch, seq, …}` to the other subscribers; an op that fails to apply,
+  or arrives out of sequence, gets `buf.reject` and a fresh snapshot for
+  the sender (an invitation, `buf.stale`, for a peer with the `expect`
+  capability, which then asks). `epoch` counts the host's
+  identifications of the text (share start, every re-sync of all
+  replicas); an op from another epoch is dropped on both sides. `seq`
+  numbers a device's op frames per buffer; a gap or a repeat makes the
+  receiver ask for a snapshot. `buf.sites` carries site → label;
+  `buf.unshared` turns replicas read-only. A peer with `expect` accepts
+  `sessions`, `snapshot` and `buf.snapshot` only after asking for them;
+  the host sends `sessions.changed` and `buf.stale` instead of pushing.
 - **Peer** (`efrit-sync-buffers`, `efrit-sync-open-buffer`): a replica
   buffer `*NAME@LINK*` enters the host's major mode only when its name
   is in `efrit-sync-share-modes` (a symbol from the wire is looked up,

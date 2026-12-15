@@ -1,10 +1,14 @@
 ;;; test-efrit-metrics.el --- Tests for efrit-metrics module -*- lexical-binding: t -*-
 
+;; Parked 2026-12-14 with attic/efrit-metrics.el.  Not picked up by the
+;; test runner; run it by hand with the recipe in attic/README.md.
+
 (require 'ert)
 
-;; Add load paths
-(add-to-list 'load-path (expand-file-name "../lisp" (file-name-directory load-file-name)))
-(add-to-list 'load-path (expand-file-name "../lisp/core" (file-name-directory load-file-name)))
+;; Add load paths: the attic for the parked module, the checkout for the rest
+(add-to-list 'load-path (expand-file-name ".." (file-name-directory load-file-name)))
+(add-to-list 'load-path (expand-file-name "../../lisp" (file-name-directory load-file-name)))
+(add-to-list 'load-path (expand-file-name "../../lisp/core" (file-name-directory load-file-name)))
 
 (require 'efrit-metrics)
 

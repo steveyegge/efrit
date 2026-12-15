@@ -34,6 +34,16 @@
 ;; results in place of the ones that said they waited, so the API
 ;; history keeps one result per call (0.33.2).
 ;;
+;; The same path serves a second reason: another session's modal
+;; prompt is open (`efrit-prompt-held-by-other-p').  The second
+;; session's tool runs inside the first prompt's command loop, so a
+;; prompt of its own cannot open and a wait for the first one would
+;; freeze it; the request is kept for the user instead, and its
+;; question menu opens when the first prompt closes.  The record
+;; carries which reason it was (`away' or `prompt-busy'), so the
+;; result the model reads, the note and the question say the right
+;; thing.
+;;
 ;; Only a loop whose adapter can leave a turn `waiting' defers
 ;; (`efrit-deferred-supported'); the one-shot efrit-do loop denies as
 ;; before, since nobody would come back to answer it.
@@ -61,7 +71,18 @@ The agent buffer shows such a call as waiting, not as declined.")
 
 (defconst efrit-deferred-tool-result
   "nobody is here to grant %s; the turn pauses until the user answers, and this call runs again if they allow it. Do nothing more now."
-  "The tool result text (after `efrit-deferred-prefix') for a deferred call; %s is the request.")
+  "The tool result text (after `efrit-deferred-prefix') for a call kept because the user is away; %s is the request.")
+
+(defconst efrit-deferred-tool-result-prompt-busy
+  "the user is answering another session's prompt, so %s could not be asked for; the turn pauses until the user answers, and this call runs again if they allow it. Do nothing more now."
+  "The tool result text (after `efrit-deferred-prefix') for a call kept because another session's prompt is open; %s is the request.")
+
+(defun efrit-deferred-result-text (why description)
+  "The tool result text (after `efrit-deferred-prefix') for a call kept for the user.
+WHY is the reason, `away' or `prompt-busy' (see `efrit-deferred-note');
+DESCRIPTION is the request in the sandbox's words."
+  (format (if (eq why 'prompt-busy) efrit-deferred-tool-result-prompt-busy efrit-deferred-tool-result)
+          description))
 
 (defconst efrit-deferred-skipped-result
   "Error not run: an earlier call in this batch waits for the user's permission; it runs when they allow that, and is not run if they deny it."
@@ -88,20 +109,33 @@ Let-bound by `efrit-loop-execute-tools' from the adapter's
 (cl-defstruct (efrit-deferred (:constructor efrit-deferred-create) (:copier nil))
   cap target tool detail        ; the request
   uses                          ; the batch: list of (TOOL-ID NAME INPUT-ALIST)
-  tool-id)                      ; the call that deferred
+  tool-id                       ; the call that deferred
+  ;; why it was kept: `away' (prompts answered by policy, nobody
+  ;; here) or `prompt-busy' (another session's prompt is open).  For
+  ;; the texts written at the pause; the session file does not keep
+  ;; it, so a record read back from the file has nil here
+  why)
 
 (defun efrit-deferred-wanted-p ()
   "Non-nil when a request that would be denied unattended is deferred instead."
   (and efrit-deferred-enabled efrit-deferred-supported))
 
-(defun efrit-deferred-note (session-id cap target tool detail)
-  "Remember that TOOL's request for CAP on TARGET (DETAIL) deferred in SESSION-ID's round."
-  (puthash session-id (efrit-deferred-create :cap cap :target target :tool tool :detail detail)
-           efrit-deferred--pending)
-  (efrit-log 'info "deferred %s: %s on %s (%s) waits for the user" session-id cap target tool)
-  (efrit-publish 'note `((:session-id . ,session-id) (:kind . sandbox) (:face . warning)
-                         (:text . ,(format "⛨ %s: nobody is here to grant %s; the turn will pause for you"
-                                           (or tool "a tool") (efrit-deferred-describe cap target))))))
+(defun efrit-deferred-note (session-id cap target tool detail &optional why)
+  "Remember that TOOL's request for CAP on TARGET (DETAIL) deferred in SESSION-ID's round.
+WHY is `away' (the default: nobody is here) or `prompt-busy' (another
+session's prompt is open); the note in the agent buffer says which."
+  (let ((why (or why 'away)))
+    (puthash session-id (efrit-deferred-create :cap cap :target target :tool tool :detail detail :why why)
+             efrit-deferred--pending)
+    (efrit-log 'info "deferred %s: %s on %s (%s) waits for the user (%s)" session-id cap target tool why)
+    (efrit-publish 'note `((:session-id . ,session-id) (:kind . sandbox) (:face . warning)
+                           (:text . ,(format "⛨ %s: %s; the turn will pause for you"
+                                             (or tool "a tool")
+                                             (if (eq why 'prompt-busy)
+                                                 (format "another session's prompt is open, so %s waits its turn"
+                                                         (efrit-deferred-describe cap target))
+                                               (format "nobody is here to grant %s"
+                                                       (efrit-deferred-describe cap target)))))))))
 
 (defun efrit-deferred-take (session-id)
   "The request deferred in SESSION-ID's round, cleared; or nil."
@@ -169,12 +203,18 @@ The calls before it ran and keep their results."
 
 (defun efrit-deferred-question (deferred)
   "The question text for DEFERRED."
-  (format "While you were away, %s asked to %s%s. Nobody could grant it, so the turn paused. What now?"
+  (format "%s, %s asked to %s%s. %s, so the turn paused. What now?"
+          (if (eq (efrit-deferred-why deferred) 'prompt-busy)
+              "While another session's prompt was open"
+            "While you were away")
           (or (efrit-deferred-tool deferred) "a tool")
           (efrit-deferred-describe (efrit-deferred-cap deferred) (efrit-deferred-target deferred))
           (if (efrit-deferred-detail deferred)
               (format " (%s)" (truncate-string-to-width (efrit-deferred-detail deferred) 200 nil nil "…"))
-            "")))
+            "")
+          (if (eq (efrit-deferred-why deferred) 'prompt-busy)
+              "It could not ask you then"
+            "Nobody could grant it")))
 
 (defun efrit-deferred-target-json (target)
   "TARGET as a JSON-safe value that `efrit-deferred-target-from-json' turns back.

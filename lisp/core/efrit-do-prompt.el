@@ -24,8 +24,8 @@
 ;; Forward declarations for functions used from efrit-do.el
 (declare-function efrit-do--get-context-items "efrit-do")
 (declare-function efrit-do--build-error-context "efrit-do")
-(declare-function efrit-context-item-command "efrit-context")
-(declare-function efrit-context-item-result "efrit-context")
+(declare-function efrit-context-item-command "efrit-session-context")
+(declare-function efrit-context-item-result "efrit-session-context")
 
 ;; External variables
 (require 'efrit-provenance)   ; efrit-provenance-prompt-rule

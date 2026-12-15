@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 # Integration test for dashboard with real API calls
+#
+# Parked 2026-12-14 with attic/efrit-ui-dashboard.el.  The script
+# requires a feature `efrit-dashboard' that no file provides (the
+# dashboard file provides `efrit-ui-dashboard'), so it has not run
+# since that rename.  It makes paid API calls.  See attic/README.md.
 
 set -e
 

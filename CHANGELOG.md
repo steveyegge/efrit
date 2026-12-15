@@ -28,6 +28,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.37.0] - 2026-12-14
+
+The open items of the 2026-12 adversarial review, items 1 to 8.
+
+### Security
+- A registered project's `.efrit/settings.json`, `.efrit/sandbox.json`
+  and `.efrit/tools.json` count only while their content matches what
+  you confirmed: a pull that changes one opens a prompt with the diff;
+  until you say yes the file is ignored and a note in the agent buffer
+  says so. Files efrit writes are confirmed as written;
+  `M-x efrit-settings-trust-project` confirms the files present. After
+  this upgrade every registered project's existing files ask once;
+  `M-x efrit-doctor` lists them with a Confirm button so you can do it
+  before the next turn.
+- `define_tool` and `undefine_tool` refuse the project scope while the
+  project's `tools.json` is not confirmed, instead of rewriting it and
+  confirming what it held.
+- The model can never write efrit's project registry (`projects.json`),
+  the confirmed copies under `trusted/`, or rename or delete the data
+  directory itself, whatever path the data directory has; the rest of
+  the data directory stays a housekeeping place.
+- `bin/efrit eval` runs through efrit's `eval_sexp` tool when efrit is
+  loaded: the eval walker, the grants, the sandbox prompt, the circuit
+  breaker and the audit apply as they do to the model, and the envelope
+  says `"sandbox": "efrit"`; a bare Emacs still evaluates directly and
+  says `"sandbox": "none"`. `bin/efrit stop` asks the same way. In the
+  efrit mode `eval` and `stop` wait for your answer without a timeout
+  unless `-t` is given. The sandbox prompt, its details and the
+  transcript line say that the form came from `bin/efrit` (or the MCP
+  queue), not from the model.
+- A `tool` request from the MCP queue runs as a turn of its own
+  (begin/end turn, breaker and rate limits reset, origin `mcp` in the
+  transcript).
+
+### Added
+- While one agent buffer's sandbox menu is open, another session's
+  unusual request no longer waits on that menu (which froze it): the
+  request is kept for you, the second turn pauses with a permission
+  question whose note and result say another session's prompt is open,
+  and `Allow it once and go on` runs the call when you get to it. Under
+  `efrit-do` the request is denied and the result says why.
+- User-defined tools are per project: two agent buffers in two projects
+  each see the global definitions plus their own project's, and one
+  project's turn start no longer drops the other's tools.
+- `M-x efrit-doctor` names a `.efrit/` file that is present but ignored
+  (project not registered, or not confirmed) with a button that
+  registers and confirms, or confirms, through the prompt, and an image
+  cache left in the old temporary location with a button that deletes
+  it. The doctor reads project files without opening the prompt, and so
+  does `M-x efrit-permissions`, whose project heading names the files
+  it ignores.
+- efrit-sync negotiates capabilities in the handshake: `hello` and
+  `welcome` carry a list, each side keeps the intersection, and a peer
+  or host from before the list gets the old protocol and a transcript
+  note that it is outdated. The protocol number stays 1.
+- Shared buffers carry an epoch: ops made before the host re-identified
+  its text are dropped instead of landing at random places, and edits
+  kept while a link was down are dropped when the host's epoch changed
+  meanwhile.
+- Shared-buffer op frames are numbered per device; host and replicas
+  detect a lost or repeated frame and re-sync, and a digest from before
+  the host took a replica's last frame no longer causes a spurious
+  re-sync.
+- A peer accepts a session snapshot, a shared-buffer snapshot or a
+  session list only when it asked for it; the host invites
+  (`buf.stale`, `sessions.changed`) instead of pushing to such a peer,
+  and a reply's handler is filed before the request is sent.
+- test/test-followup-K.el fails the build if a live file requires a
+  parked feature or `attic/` reaches `load-path`.
+
+### Changed
+- Dead code moves to a top-level `attic/` directory, outside every load
+  path: the EIEIO context builder, metrics and diff classes, the second
+  UI stack (`efrit-ui*`), the agent buffer's old full-buffer renderer,
+  and the executor's unused `url-retrieve` callback; each file says
+  when and why, and `attic/README.md` says how to run its tests or bring
+  it back. `M-x efrit-dashboard`, `efrit-todos-show` and
+  `efrit-modeline-enable` are no longer autoloaded; `efrit-agent-dashboard`
+  is the dashboard.
+- The remote queue writes responses to a `.tmp` name and renames them
+  into place, takes a request a client renamed into the directory,
+  ignores partial files and sweeps stale ones; the MCP client's cleanup
+  removes stale partial responses.
+
+### Fixed
+- A question menu held back while another session's sandbox prompt was
+  open now opens when that prompt closes (the reopen signalled and never
+  ran), and several sessions' menus open one after the other instead of
+  the newest replacing the rest. An answer typed in one agent buffer
+  closes that buffer's menu only, not another session's.
+- A `.efrit/` file in a project that is not registered is named once per
+  session in the agent buffer, not only in the log.
+- `make compile` passes its top-level lint again: the `defvar` inside
+  `efrit-version` moved to top level.
+
 ## [0.36.4] - 2026-12-14
 
 ### Fixed

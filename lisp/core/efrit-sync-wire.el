@@ -27,6 +27,33 @@
 ;; it.  `text-delta' is not an event on the wire: the host sends the
 ;; whole message so far as `message.updated' (coalesced), so a peer
 ;; that resumes or drops a frame still renders the right text.
+;;
+;; Capabilities: `hello' carries "capabilities", an array of strings
+;; from `efrit-sync-capabilities'; the host answers with its own list
+;; in `welcome'.  Each side keeps the intersection and sends the fields
+;; below only to a side that announced the capability.  A `hello'
+;; without the array is a peer from before the list existed: it gets
+;; no capability, and the transcript says it is outdated.
+;;
+;; "epoch": `buf.snapshot' and the `ok' of `buffer.share' carry
+;; "epoch", the number of times the host identified the buffer's text
+;; (a new epoch means new ids); `buf.op' and `buffer.op' carry the
+;; "epoch" their ops were made under, and an op from another epoch is
+;; dropped.
+;;
+;; "seq": each sender numbers its `buf.op'/`buffer.op' frames per
+;; buffer ("seq", from 1); `buf.snapshot' and `buf.digest' carry
+;; "seen", an array of [site seq] pairs with the last frame the host
+;; took from each site (its own under site 0).  A frame whose seq is
+;; not the next one for its site means a lost or repeated frame and
+;; the receiver asks for a snapshot.
+;;
+;; "expect": the host pushes nothing a peer did not ask for.  Instead
+;; of an unasked `buf.snapshot' it sends `buf.stale' {buffer, reason}
+;; and the peer sends `buffer.resync'; instead of an unasked
+;; `sessions' it sends `sessions.changed' and the peer sends
+;; `session.list'.  The peer drops a `snapshot', `buf.snapshot' or
+;; `sessions' it has no outstanding request for.
 
 ;;; Code:
 
@@ -52,7 +79,16 @@ so the budget before the handshake is done is small."
   :group 'efrit-sync)
 
 (defconst efrit-sync-protocol-version 1
-  "The wire protocol this Emacs speaks.  Sent in `hello'; the host refuses others.")
+  "The wire protocol this Emacs speaks.  Sent in `hello'; the host refuses others.
+What a side can do beyond the base protocol travels as
+`efrit-sync-capabilities', not as a number.")
+
+(defconst efrit-sync-capabilities '("epoch" "seq" "expect")
+  "What this Emacs can do beyond the base protocol, as strings.
+Announced in `hello' (peer) and `welcome' (host); each side keeps the
+intersection (`efrit-sync-capabilities-of') and sends a capability's
+fields only to a side that announced it.  See the Commentary for what
+each one puts on the wire.")
 
 (define-error 'efrit-sync-protocol-error "efrit-sync: protocol error")
 
@@ -143,6 +179,26 @@ so its keys may be interned now.  Any other VALUE comes back as is."
       (push (cons (intern (car fields)) (cadr fields)) out)
       (setq fields (cddr fields)))
     (nreverse out)))
+
+;;;; Capabilities
+
+(defun efrit-sync-capabilities-announced-p (frame)
+  "Whether FRAME (a `hello' or `welcome') carries a capabilities array at all.
+A side that sends none is from before the list existed."
+  (vectorp (efrit-sync-wire-get frame "capabilities")))
+
+(defun efrit-sync-capabilities-of (frame)
+  "The capabilities FRAME announces that this Emacs has too, a list of strings.
+Nil for a frame without the array, and for one that names nothing we
+know."
+  (let ((announced (efrit-sync-wire-get frame "capabilities")))
+    (when (vectorp announced)
+      (cl-remove-if-not (lambda (c) (and (stringp c) (member c efrit-sync-capabilities)))
+                        (append announced nil)))))
+
+(defun efrit-sync-with-capabilities (frame)
+  "FRAME with this Emacs's capabilities added (for a `hello' or `welcome')."
+  (append frame (list (cons 'capabilities (vconcat efrit-sync-capabilities)))))
 
 ;;;; Events
 

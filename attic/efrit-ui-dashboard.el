@@ -1,5 +1,13 @@
 ;;; efrit-ui-dashboard.el --- Dashboard UI for Efrit -*- lexical-binding: t -*-
 
+;; Parked 2026-12-14 with the efrit-ui-* stack (adversarial review,
+;; finding Q16).  Nothing under lisp/ required it; `efrit-dashboard'
+;; was reachable only through a generated autoload and reads the
+;; legacy efrit-do globals.  The live dashboard is
+;; lisp/interfaces/efrit-agent-dashboard.el (`efrit-agent-dashboard').
+;; Tests: attic/test/test-ui-dashboard.el and the token-burning script
+;; attic/test/test-api-dashboard-integration.sh.  See attic/README.md.
+
 ;; Copyright (C) 2025 Steven Yegge
 
 ;; Author: Steven Yegge

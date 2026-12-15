@@ -395,9 +395,6 @@ an exact-line target is never persisted."
   "Bad caps, relative targets, non-project scopes, and non-JSON are ignored."
   (test-sb--in-project
     (let ((file (efrit-sandbox-store-file root)))
-      ;; a hand-written file in a root efrit never registered is not read
-      ;; at all: register the root first, as a grant saved here would
-      (efrit-settings-register-project root)
       (make-directory (file-name-directory file) t)
       (with-temp-file file
         (insert "{\"version\":1,\"grants\":["
@@ -405,6 +402,10 @@ an exact-line target is never persisted."
                 "{\"cap\":\"root\",\"target\":true,\"scope\":\"project\"},"      ; unknown cap
                 "{\"cap\":\"write\",\"target\":\"rel/path\",\"scope\":\"project\"},"  ; relative
                 "{\"cap\":\"read\",\"target\":\"/tmp/ok/\",\"scope\":\"project\"}]}"))  ; valid
+      ;; a hand-written file in a root efrit never registered, or whose
+      ;; content efrit never confirmed, is not read at all: record it as
+      ;; a grant saved here would (`efrit-sandbox-store-save')
+      (efrit-settings-record-file root efrit-settings-grants-file-name)
       (clrhash efrit-sandbox--project-grants)
       (let ((g (efrit-sandbox-store-load root)))
         (should (= 1 (length g)))

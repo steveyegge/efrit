@@ -13,7 +13,10 @@
   `(let* ((root (file-name-as-directory (make-temp-file "efrit-set-" t)))
           (efrit-project-root root)
           (efrit-data-directory (expand-file-name "data" root))
-          (efrit-settings--cache (make-hash-table :test 'equal)))
+          (efrit-settings--cache (make-hash-table :test 'equal))
+          (efrit-settings--declined nil)
+          (efrit-settings--untrusted-warned nil)
+          (efrit-settings-confirm-function nil))
      (unwind-protect (progn ,@body)
        (delete-directory root t))))
 
@@ -49,12 +52,14 @@
 
 (ert-deftest test-settings-unknown-section-survives-a-save ()
   "A newer efrit's section is not dropped by an older one's save.
-The newer efrit registered the root when it wrote the file."
+The newer efrit registered the root and recorded the file as confirmed
+when it wrote the file (`efrit-settings-record-file', what every writer
+does)."
   (test-settings--in-project
     (let ((file (efrit-settings-file root)))
       (make-directory (file-name-directory file) t)
       (with-temp-file file (insert "{\"version\":1,\"future\":{\"x\":[1,2]}}"))
-      (efrit-settings-register-project root)
+      (efrit-settings-record-file root efrit-settings-file-name)
       (efrit-settings-put root "limits" (test-settings--obj "max-iterations" 5))
       (efrit-settings-forget)
       (should (equal (gethash "x" (efrit-settings-get root "future")) '(1 2))))))

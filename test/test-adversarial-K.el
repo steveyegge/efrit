@@ -4,8 +4,9 @@
 
 ;; One test per behaviour change in the test drive, the live harness,
 ;; the package review (library and list), the doctor, the reloader,
-;; the transcript statistics, the legacy dashboard and the dev
-;; scripts.  Everything runs in batch on throwaway directories: the
+;; the transcript statistics and the dev scripts (the legacy
+;; dashboard's test moved with it to attic/test/test-ui-dashboard.el).
+;; Everything runs in batch on throwaway directories: the
 ;; drive and the live steps themselves need a person and a model, so
 ;; only their helpers are exercised here.  The fixes that already have
 ;; a test in a module suite (the drive's own agent buffer, the event
@@ -34,7 +35,6 @@
 (require 'efrit-doctor)
 (require 'efrit-reload)
 (require 'efrit-transcript-stats)
-(require 'efrit-ui-dashboard)
 
 ;;;; Harness
 
@@ -534,27 +534,6 @@ dropped, not interned: the forms are model output."
     (should (memq 'car tokens))
     (should-not (intern-soft "zzz-k-never-interned-token-98765"))
     (should-not (intern-soft "zzz-k-never-interned-string-98765"))))
-
-;;;; efrit-ui-dashboard
-
-(ert-deftest test-adversarial-K-dashboard-tolerates-a-malformed-todos-file ()
-  "A todos.json that does not parse shows as no TODO data and is left
-as it is by `c'; neither path signals."
-  (let* ((efrit-data-directory (file-name-as-directory (make-temp-file "efrit-k-dash-" t)))
-         (context (expand-file-name "context" efrit-data-directory))
-         (file (expand-file-name "todos.json" context)))
-    (unwind-protect
-        (cl-letf (((symbol-function 'message) #'ignore))
-          (make-directory context t)
-          (with-temp-file file (insert "{not json"))
-          (with-temp-buffer
-            (efrit-dashboard-insert-todo-panel)
-            (should (string-match-p "No TODO data available" (buffer-string))))
-          (cl-letf (((symbol-function 'efrit-dashboard-refresh) #'ignore))
-            (efrit-dashboard-clear-todos))
-          (should (equal "{not json"
-                         (with-temp-buffer (insert-file-contents file) (buffer-string)))))
-      (delete-directory efrit-data-directory t))))
 
 ;;;; efrit.el commands and the dev scripts
 

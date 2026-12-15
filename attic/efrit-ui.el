@@ -1,5 +1,14 @@
 ;;; efrit-ui.el --- Unified UI, monitoring, and performance for Efrit -*- lexical-binding: t -*-
 
+;; Parked 2026-12-14 with the whole efrit-ui-* stack (adversarial
+;; review, finding Q16).  Nothing under lisp/ required any of the five
+;; files; they were reachable only through generated autoloads.  This
+;; file defines `efrit-data-directory' a second time, without the
+;; `defcustom' and its :set in lisp/core/efrit-config.el, and starts a
+;; timer at load.  The live UI is lisp/interfaces/efrit-agent*.el; the
+;; live dashboard is lisp/interfaces/efrit-agent-dashboard.el.
+;; See attic/README.md.
+
 ;; Copyright (C) 2025 Steven Yegge
 
 ;; Author: Steven Yegge

@@ -1,5 +1,8 @@
 ;;; efrit-context-test.el --- Tests for context builder -*- lexical-binding: t; -*-
 
+;; Parked 2026-12-14 with attic/efrit-context.el.  Not picked up by the
+;; test runner; run it by hand with the recipe in attic/README.md.
+
 ;; Copyright (C) 2025 Free Software Foundation, Inc.
 
 ;;; Commentary:
@@ -9,6 +12,12 @@
 ;;; Code:
 
 (require 'ert)
+
+;; Add load paths: the attic for the parked module, the checkout for the rest
+(add-to-list 'load-path (expand-file-name ".." (file-name-directory load-file-name)))
+(add-to-list 'load-path (expand-file-name "../../lisp" (file-name-directory load-file-name)))
+(add-to-list 'load-path (expand-file-name "../../lisp/core" (file-name-directory load-file-name)))
+
 (require 'efrit-context)
 
 ;;; API Context Tests

@@ -433,6 +433,13 @@ the default is noise in the user's repository (tzz, 2026-10-07)."
 ;; any grant with the same cap whose target is t or a prefix of the
 ;; request target.
 
+(defvar efrit-sandbox-request-origin nil
+  "Who is calling the tool when it is not the model: a string such as
+\"bin/efrit\" or \"mcp\", or nil for the model.  A caller outside a
+model loop binds it around the call; every request created meanwhile
+carries it, so the prompt and the transcript can say that the form
+came from an external agent.")
+
 (cl-defstruct (efrit-sandbox-request (:constructor efrit-sandbox-request-create))
   cap target tool detail
   ;; set by the prompt when the user edited the shell line or form
@@ -444,10 +451,15 @@ the default is noise in the user's repository (tzz, 2026-10-07)."
   ;; non-nil when the user saw a prompt (or a standing N answered it):
   ;; a refusal without it is efrit's rule, and the denial says so
   asked
-  ;; non-nil when nobody was there to ask and the question was kept
-  ;; for later instead of answered no: the turn pauses on it and the
-  ;; call is run again when the user answers (0.33.0)
-  deferred)
+  ;; non-nil when the question was kept for later instead of answered
+  ;; no: the turn pauses on it and the call is run again when the
+  ;; user answers (0.33.0).  The value is the reason: `away' (nobody
+  ;; was there to ask) or `prompt-busy' (another session's prompt was
+  ;; open), see `efrit-deferred-note'
+  deferred
+  ;; the external caller, from `efrit-sandbox-request-origin' at
+  ;; creation; nil when the model asked
+  (origin efrit-sandbox-request-origin))
 
 ;;; Per-turn state, per session
 ;;
@@ -729,16 +741,44 @@ used still says what it is after, so both spellings are tested
        (or (efrit-sandbox--always-denied-p (expand-file-name target))
            (efrit-sandbox--always-denied-p (efrit-sandbox-canonical target)))))
 
+(defun efrit-sandbox--trust-store-p (target)
+  "Non-nil when TARGET is the project registry, a confirmed copy of a project file, or the data directory itself.
+The registry (`efrit-settings-registry-file') and the copies
+\(`efrit-settings-trusted-copies-directory') hold efrit-settings's
+trust decisions: which roots are registered and the bytes of each
+`.efrit/' file the user confirmed.  A write there would confirm a
+file nobody read; a rename or delete of `efrit-data-directory' itself
+would swap them wholesale.  The contents of the data directory are
+otherwise a housekeeping place where a write passes without a prompt
+\(`efrit-sandbox--housekeeping-directories'), so this is tested
+before that rule, on the name as given and as resolved."
+  (and (stringp target)
+       (let* ((data (file-name-as-directory (expand-file-name efrit-data-directory)))
+              (registry (efrit-settings-registry-file))
+              (copies (file-name-as-directory
+                       (expand-file-name efrit-settings-trusted-copies-directory data))))
+         (cl-some (lambda (name)
+                    (or (equal (file-name-as-directory name) data)
+                        (equal (file-name-as-directory name) (efrit-sandbox-canonical data))
+                        (equal name (expand-file-name registry))
+                        (equal name (efrit-sandbox-canonical registry))
+                        (efrit-sandbox--under-p name copies)
+                        (efrit-sandbox--under-p name (efrit-sandbox-canonical copies))))
+                  (list (expand-file-name target) (efrit-sandbox-canonical target))))))
+
 (defun efrit-sandbox--write-denied-name-p (cap target)
-  "Non-nil when CAP is `write' and TARGET matches `efrit-sandbox-always-deny-write'.
-Both the name as given and its truename are tested, as
-`efrit-sandbox--always-denied-name-p' does."
+  "Non-nil when CAP is `write' and TARGET can never be written.
+TARGET matches `efrit-sandbox-always-deny-write', or it is efrit's own
+trust store (`efrit-sandbox--trust-store-p').  Both the name as given
+and its truename are tested, as `efrit-sandbox--always-denied-name-p'
+does."
   (and (eq cap 'write) (stringp target)
-       (let ((case-fold-search t))
-         (cl-some (lambda (re)
-                    (or (string-match-p re (expand-file-name target))
-                        (string-match-p re (efrit-sandbox-canonical target))))
-                  efrit-sandbox-always-deny-write))))
+       (or (efrit-sandbox--trust-store-p target)
+           (let ((case-fold-search t))
+             (cl-some (lambda (re)
+                        (or (string-match-p re (expand-file-name target))
+                            (string-match-p re (efrit-sandbox-canonical target))))
+                      efrit-sandbox-always-deny-write)))))
 
 (defun efrit-sandbox--denied-name-p (cap target)
   "Non-nil when CAP on TARGET can never be granted, whatever the grants say."
@@ -1635,6 +1675,27 @@ recommendation, and the model should have to justify it\")."
        (cl-some (lambda (name) (string-match-p "\\`\\(?:.*/\\)?emacs\\(?:-[0-9.]+\\)?\\'" name))
                 (efrit-sandbox-shell-commands line))))
 
+(defun efrit-sandbox--defer (cap ctarget root tool detail why)
+  "Keep TOOL's request for CAP on CTARGET (DETAIL) for the user; signal the deferred denial.
+WHY is `away' or `prompt-busy' (`efrit-deferred-note').  The request
+carries the target a prompt would have offered for ROOT, so the
+one-time grant on the user's allow covers what they are shown.  The
+call fails now with a result that says it waits; the loop pauses the
+turn on it and runs the batch again when the user answers
+\(efrit-deferred)."
+  (let ((req (efrit-sandbox-request-create
+              :cap cap :target (efrit-sandbox--suggest-target cap ctarget root)
+              :tool tool :detail detail :deferred why)))
+    (efrit-log 'info "sandbox: %s %s not covered and %s; deferred (%s)" cap
+               (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget)
+               (if (eq why 'prompt-busy) "another session's prompt is open" "nobody is here")
+               tool)
+    (efrit-deferred-note (bound-and-true-p efrit-current-session-id)
+                         cap (efrit-sandbox-request-target req) tool detail why)
+    (when (fboundp 'efrit-publish)
+      (efrit-publish 'sandbox-deferred `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool) (:why . ,why))))
+    (signal 'efrit-sandbox-denied (list req))))
+
 (defun efrit-sandbox-check (cap target &optional tool detail)
   "Ensure CAP on TARGET is allowed, asking to widen the scope if not.
 TOOL and DETAIL describe the caller for the prompt.  Returns t when
@@ -1767,16 +1828,30 @@ With `efrit-sandbox-enabled' nil this is a no-op that returns t."
              (efrit-deferred-wanted-p)
              (not (eq (efrit-sandbox-turn-answer) 'deny-all))
              (efrit-sandbox--request-function))
-        (let ((req (efrit-sandbox-request-create
-                    :cap cap :target (efrit-sandbox--suggest-target cap ctarget root)
-                    :tool tool :detail detail :deferred t)))
-          (efrit-log 'info "sandbox: %s %s not covered and nobody is here; deferred (%s)" cap
+        (efrit-sandbox--defer cap ctarget root tool detail 'away))
+       ;; another session's modal prompt is open.  This request's
+       ;; prompt cannot open on top of it (one menu at a time), and a
+       ;; wait for it would run on the first menu's command loop and
+       ;; freeze it (the tool arrived through a timer inside that
+       ;; menu's recursive edit).  Kept for the user the same way; the
+       ;; question menu opens when the other prompt closes.  A loop
+       ;; that cannot pause (efrit-do) is denied, and the result says
+       ;; why.  A standing N this turn denies below, without a prompt.
+       ((and (efrit-prompt-held-by-other-p)
+             (not (eq (efrit-sandbox-turn-answer) 'deny-all))
+             (efrit-sandbox--request-function))
+        (if (efrit-deferred-wanted-p)
+            (efrit-sandbox--defer cap ctarget root tool detail 'prompt-busy)
+          (efrit-log 'info "sandbox: %s %s not covered and another session's prompt is open; this turn cannot pause: denied (%s)" cap
                      (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget) tool)
-          (efrit-deferred-note (bound-and-true-p efrit-current-session-id)
-                               cap (efrit-sandbox-request-target req) tool detail)
           (when (fboundp 'efrit-publish)
-            (efrit-publish 'sandbox-deferred `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
-          (signal 'efrit-sandbox-denied (list req))))
+            (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,ctarget) (:tool . ,tool))))
+          (signal 'efrit-sandbox-denied
+                  (list (efrit-sandbox-request-create
+                         :cap cap :target ctarget :tool tool
+                         :detail (concat (or detail "")
+                                         (if detail "; " "")
+                                         "another session's prompt is open and this turn cannot pause until it closes, so the user was not asked"))))))
        (t
         (efrit-log 'debug "sandbox: %s %s not covered for %s; asking (%s)" cap
                    (if (stringp ctarget) (efrit-sandbox-abbreviate ctarget) ctarget)
@@ -1994,9 +2069,10 @@ the user refused with words (the prompt's `w'), those words are the
 instruction: the model follows them instead of giving up."
   (let ((feedback (efrit-sandbox-request-feedback req)))
     (if (efrit-sandbox-request-deferred req)
-        ;; nobody could answer: the call waits, the turn pauses on it
-        ;; (efrit-deferred, 0.33.0)
-        (format efrit-deferred-tool-result (efrit-sandbox-describe-request req))
+        ;; the question was kept for the user: the call waits, the
+        ;; turn pauses on it (efrit-deferred, 0.33.0)
+        (efrit-deferred-result-text (efrit-sandbox-request-deferred req)
+                                    (efrit-sandbox-describe-request req))
     (format "%s%s. %s%s"
             (efrit-sandbox-describe-request req)
             (if (efrit-sandbox-request-detail req)
