@@ -82,6 +82,14 @@
   :type 'integer
   :group 'efrit-tool-introspect)
 
+(defcustom efrit-tool-introspect-scan-max-seconds 10
+  "Wall-clock budget in seconds for one `buffer_scan', over all its buffers.
+The same budget the Elisp fallback of search_content has.  When it
+runs out the scan returns what it found so far, with a warning that
+tells the model to narrow the pattern or the buffers."
+  :type 'number
+  :group 'efrit-tool-introspect)
+
 (defcustom efrit-tool-key-bindings-max 200
   "Most bindings `key_bindings' lists for one keymap."
   :type 'integer
@@ -636,8 +644,10 @@ the clock."
 
 ;;;; buffer_scan
 
-(defun efrit-tool-introspect--scan-one (buf regexp context max from-end)
-  "Matches of REGEXP in BUF as alists, newest first when FROM-END, at most MAX."
+(defun efrit-tool-introspect--scan-one (buf regexp context max from-end &optional deadline)
+  "Matches of REGEXP in BUF as alists, newest first when FROM-END, at most MAX.
+The scan stops with what it has once the clock passes DEADLINE (a
+`float-time'; nil for no limit), see `efrit-tool-introspect-re-search'."
   (with-current-buffer buf
     (save-excursion
       (save-restriction
@@ -645,7 +655,7 @@ the clock."
         (let ((case-fold-search nil) (found nil) (n 0))
           (goto-char (if from-end (point-max) (point-min)))
           (while (and (< n max)
-                      (efrit-tool-introspect-re-search regexp from-end))
+                      (efrit-tool-introspect-re-search regexp from-end deadline))
             (cl-incf n)
             (let* ((line (line-number-at-pos (match-beginning 0)))
                    (bol (save-excursion (goto-char (match-beginning 0)) (line-beginning-position)))
@@ -683,12 +693,15 @@ ask about one).  Hidden buffers (names starting with a space) are
 skipped under a pattern.  Each buffer passes the sandbox's buffer check.
 The pattern is matched one line at a time unless it can match a
 newline (see `efrit-tool-introspect-re-search'); a nested quantifier
-is refused (`efrit-tool-introspect-check-regexp')."
+is refused (`efrit-tool-introspect-check-regexp').  The whole scan
+stops at `efrit-tool-introspect-scan-max-seconds' with what it found
+and a warning."
   (efrit-tool-execute buffer_scan args
     (let* ((regexp (or (alist-get 'pattern args) ""))
            (context (or (alist-get 'context args) 2))
            (max (min (or (alist-get 'max args) efrit-tool-buffer-scan-max-matches)
                      efrit-tool-buffer-scan-max-matches))
+           (deadline (+ (float-time) efrit-tool-introspect-scan-max-seconds))
            (from-end (let ((v (alist-get 'from_end args))) (and v (not (eq v :json-false)))))
            (include-remote (let ((v (alist-get 'include_remote args))) (and v (not (eq v :json-false)))))
            (name-re (alist-get 'buffer_regexp args))
@@ -704,30 +717,38 @@ is refused (`efrit-tool-introspect-check-regexp')."
                                    (buffer-list))
                                   efrit-tool-buffer-scan-max-buffers)
                       (list (efrit-tool-introspect--buffer (alist-get 'buffer args) "buffer_scan"))))
-           (left max) (results nil) (skipped nil))
+           (left max) (results nil) (skipped nil) (scanned 0) (out-of-time nil))
       (when (string-empty-p regexp) (signal 'user-error (list "pattern is required")))
       (efrit-tool-introspect-check-regexp regexp)
       (dolist (buf buffers)
-        (when (> left 0)
+        (when (and (> left 0) (not out-of-time))
           (if (condition-case nil (progn (efrit-sandbox-check-buffer buf "buffer_scan") t)
                 (efrit-sandbox-denied nil))
-              (let ((matches (efrit-tool-introspect--scan-one buf regexp context left from-end)))
+              (let ((matches (efrit-tool-introspect--scan-one buf regexp context left from-end deadline)))
+                (cl-incf scanned)
                 (cl-decf left (length matches))
                 (when matches
                   (push `((buffer . ,(buffer-name buf))
                           (file . ,(buffer-file-name buf))
                           (count . ,(length matches))
                           (matches . ,(vconcat matches)))
-                        results)))
+                        results))
+                ;; the search helper gives up between lines at the
+                ;; deadline; the buffer it was in counts as scanned
+                (when (> (float-time) deadline)
+                  (setq out-of-time t)))
             (push (buffer-name buf) skipped))))
       (efrit-tool-success
        `((pattern . ,regexp)
-         (buffers_scanned . ,(- (length buffers) (length skipped)))
+         (buffers_scanned . ,scanned)
          (total_matches . ,(- max left))
-         (truncated . ,(if (<= left 0) t :json-false))
+         (truncated . ,(if (or (<= left 0) out-of-time) t :json-false))
          (results . ,(vconcat (nreverse results))))
        (delq nil
-             (list (and skipped (format "not scanned (no buffer grant): %s" (string-join (nreverse skipped) ", ")))
+             (list (and out-of-time
+                        (format "Scan stopped after %ds time budget (%d of %d buffers scanned) - narrow the pattern, or the buffers with buffer= or buffer_regexp"
+                                efrit-tool-introspect-scan-max-seconds scanned (length buffers)))
+                   (and skipped (format "not scanned (no buffer grant): %s" (string-join (nreverse skipped) ", ")))
                    (and remote-skipped
                         (format "remote buffers not scanned (name them with buffer= or pass include_remote=true if one is clearly the right place): %s"
                                 (string-join (nreverse remote-skipped) ", ")))))))))

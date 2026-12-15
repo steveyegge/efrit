@@ -327,6 +327,7 @@ Applies circuit breaker limits to prevent infinite loops."
 ;; per turn is done per call.
 
 (defvar efrit-deferred-supported)
+(defvar efrit-session--active)
 
 (defun efrit-do-execute-tool-as-turn (session-id tool-name tool-input origin)
   "Run TOOL-NAME on TOOL-INPUT as the only call of a turn of SESSION-ID.
@@ -343,10 +344,15 @@ breaker and the tool counters reset): a standing N or q, a once grant,
 a tripped breaker or a spent eval budget from an earlier call does not
 reach the next one.  The call never pauses on a deferred question
 \(`efrit-deferred-supported' nil): nothing would resume it, so such a
-request is denied with a result that says why."
+request is denied with a result that says why.  An efrit-do command in
+flight is not this call's session either: the dispatcher reads the
+active efrit-do session (`efrit-session-active') for the permission
+check's session id and the work log, so it is nil for the call, as it
+is for every caller outside efrit-do."
   (efrit-with-session session-id
     (let ((efrit-deferred-supported nil)
           (efrit-repl-loop--tool-session nil)
+          (efrit-session--active nil)
           (efrit-sandbox-request-origin origin)
           (item (make-hash-table :test 'equal)))
       (puthash "name" tool-name item)

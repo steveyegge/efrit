@@ -309,7 +309,14 @@ Single choice returns one VALUE; MULTI returns the list of VALUEs
 toggled on at RET.  A typed answer (t, when ALLOW-TYPED) returns
 \(:typed . STRING).  Cancel (q, C-g) returns `cancelled'.  DETAIL is
 shown under the heading.  LABEL names the prompt for the prompt turn
-and notifications.  Waits as long as the user takes."
+and notifications.  Waits as long as the user takes.
+
+While another session's modal prompt is open this waits for it, like
+every prompt, unless the caller binds `efrit-prompt-when-busy' to
+`signal': then `efrit-prompt-busy' is signalled before anything opens
+and nothing here is touched.  A tool does that and keeps its question
+for the user instead (`efrit-sandbox-defer-question'), since its call
+runs inside the other prompt's command loop."
   (let* ((items (efrit-choice--assign-keys items))
          (label (or label heading)))
     (efrit-with-prompt-turn label nil

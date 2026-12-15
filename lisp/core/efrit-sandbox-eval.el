@@ -258,6 +258,17 @@ stub's error as a *Warnings* entry the user had to dismiss by hand.")
 (declare-function package-desc-p "package" (x))
 (declare-function package-desc-name "package" (x))
 
+(defvar efrit-sandbox-eval--tool nil
+  "The name of the tool whose form `efrit-sandbox-eval-form' is running.
+Bound for the evaluation; nil outside one.  The inspector and the
+run-time guards put it on the requests they make, so a prompt or a
+denial reached from a run_ert or probe_command form names that tool,
+not eval_sexp.")
+
+(defun efrit-sandbox-eval--tool-name ()
+  "The tool the running form belongs to: `efrit-sandbox-eval--tool', else eval_sexp."
+  (or efrit-sandbox-eval--tool "eval_sexp"))
+
 (defun efrit-sandbox-eval--guard-install (op orig &rest args)
   "Around package operation OP inside a sandboxed eval: refuse before anything downloads.
 The denial names OP and the package and tells the model to ask the
@@ -276,9 +287,9 @@ install, use-package's for one, cannot carry on past it."
            (why (format "the form reached `%s'%s at run time (through a macro or a reload the inspector could not see). A package operation freezes the user's Emacs and may prompt them from inside the eval. %s"
                         op (if what (format " for %s" what) "")
                         efrit-sandbox-eval-package-advice))
-           (req (efrit-sandbox-request-create :cap 'elisp :target t :tool "eval_sexp" :detail why)))
-      (efrit-log 'warn "sandbox: refused %s%s reached at run time inside eval_sexp" op
-                 (if what (format " for %s" what) ""))
+           (req (efrit-sandbox-request-create :cap 'elisp :target t :tool (efrit-sandbox-eval--tool-name) :detail why)))
+      (efrit-log 'warn "sandbox: refused %s%s reached at run time inside %s" op
+                 (if what (format " for %s" what) "") (efrit-sandbox-eval--tool-name))
       (setq efrit-sandbox-eval--denied req)
       (signal 'efrit-sandbox-denied (list req)))))
 
@@ -294,8 +305,9 @@ form must pass the same walk as any other."
   (when (efrit-sandbox-eval--protected-p symbol)
     (signal 'efrit-sandbox-denied
             (list (efrit-sandbox-request-create
-                   :cap 'elisp :target t :tool "eval_sexp"
-                   :detail (format "`%s' may not be rebound from eval_sexp, not even for the extent of a cl-letf" symbol)))))
+                   :cap 'elisp :target t :tool (efrit-sandbox-eval--tool-name)
+                   :detail (format "`%s' may not be rebound from %s, not even for the extent of a cl-letf"
+                                   symbol (efrit-sandbox-eval--tool-name))))))
   (let ((old (symbol-function symbol)))
     (unwind-protect
         (progn (fset symbol definition) (funcall body))
@@ -389,8 +401,9 @@ A `cl-letf' over the function cell of an ordinary symbol is allowed
               (if (cdr protected) "them" "it")
               (if (cdr protected) "them" "it")))
      (bad
-      (format "the form references %s, which the sandbox never permits from eval_sexp. Use the dedicated tools instead: read_file, edit_file, run_program; load_project_file to load a project .el file; run_ert to run tests. Or ask the user."
-              (mapconcat (lambda (s) (format "`%s'" s)) bad ", ")))
+      (format "the form references %s, which the sandbox never permits from %s. Use the dedicated tools instead: read_file, edit_file, run_program; load_project_file to load a project .el file; run_ert to run tests. Or ask the user."
+              (mapconcat (lambda (s) (format "`%s'" s)) bad ", ")
+              (efrit-sandbox-eval--tool-name)))
      (blocking
       (format "the form calls %s, which freezes the user's Emacs until it finishes and cannot be interrupted or timed out. %s"
               (mapconcat (lambda (s) (format "`%s'" s)) blocking ", ")
@@ -632,7 +645,7 @@ and what the index says that library touches."
          ((eq cap 'shell)
           ;; the command line is not recoverable from the handler
           ;; arguments in general; ask for the blanket grant
-          (efrit-sandbox-check 'shell t "eval_sexp" (format "%s" op)))
+          (efrit-sandbox-check 'shell t (efrit-sandbox-eval--tool-name) (format "%s" op)))
          ;; the native compiler writing its trampoline / eln: housekeeping
          ((efrit-sandbox-eval--native-comp-p) nil)
          (t
@@ -649,7 +662,7 @@ and what the index says that library touches."
               ;; expected-request rules and the prompt
               (let ((efrit-sandbox--asking-library (efrit-sandbox-eval--asking-library)))
                 (dolist (p paths)
-                  (efrit-sandbox-check cap p "eval_sexp"
+                  (efrit-sandbox-check cap p (efrit-sandbox-eval--tool-name)
                                        (efrit-sandbox-eval--access-detail op efrit-sandbox--asking-library))))))))))
     ;; A remote operation was checked above as the remote name.  What
     ;; TRAMP then does to carry it out (a local temp copy, a
@@ -753,7 +766,8 @@ it decides how the argv is read out of ARGS."
                (listp command) (stringp (car command))
                (efrit-sandbox-eval--this-emacs-p (car command)))
           (signal 'efrit-sandbox-denied
-                  (list (format "eval_sexp must not start another Emacs (%s). Do the work in this Emacs: evaluate the form here, use the tools, or run a shell command that is not Emacs."
+                  (list (format "%s must not start another Emacs (%s). Do the work in this Emacs: evaluate the form here, use the tools, or run a shell command that is not Emacs."
+                                (efrit-sandbox-eval--tool-name)
                                 (truncate-string-to-width (if (stringp line) line "process") 120 nil nil "…")))))
          ;; a shell line Emacs does natively (git status, cp, grep…)
          ;; from Lisp is refused the way shell_exec's is, with the
@@ -771,7 +785,7 @@ it decides how the argv is read out of ARGS."
                         (efrit-log 'info "sandbox: eval subprocess refused, Emacs does it: %s" line)
                         (signal 'efrit-sandbox-denied
                                 (list (efrit-sandbox-request-create
-                                       :cap 'shell :target line :tool "eval_sexp"
+                                       :cap 'shell :target line :tool (efrit-sandbox-eval--tool-name)
                                        :detail (efrit-sandbox-shell-emacs-refusal line)))))))))
          (t
           (let* ((this-emacs (and (listp command) (stringp (car command))
@@ -785,7 +799,7 @@ it decides how the argv is read out of ARGS."
                   (if (and this-emacs (stringp line))
                       (cons line efrit-sandbox-shell-ask-every-time-lines)
                     efrit-sandbox-shell-ask-every-time-lines)))
-            (efrit-sandbox-check 'shell line "eval_sexp"
+            (efrit-sandbox-check 'shell line (efrit-sandbox-eval--tool-name)
                                  (format "subprocess via %s: %s%s"
                                          (or name "make-process")
                                          (if (stringp line) line "process")
@@ -798,7 +812,7 @@ it decides how the argv is read out of ARGS."
 (defun efrit-sandbox-eval--guard-network (orig &rest args)
   (when (and efrit-sandbox-eval--active (not efrit-sandbox-eval--in-guard))
     (let ((efrit-sandbox-eval--in-guard t))
-      (efrit-sandbox-check 'net t "eval_sexp"
+      (efrit-sandbox-check 'net t (efrit-sandbox-eval--tool-name)
                            (format "%s" (or (plist-get args :host) "network")))))
   (let ((efrit-sandbox-eval--in-guard t))
     (apply orig args)))
@@ -990,14 +1004,14 @@ a switch made inside one of efrit's own functions passes
                                      (cons buffer others))))
             (signal 'efrit-sandbox-denied
                     (list (efrit-sandbox-request-create
-                           :cap 'buffer :target (efrit-sandbox-buffer-target buffer) :tool "eval_sexp"
+                           :cap 'buffer :target (efrit-sandbox-buffer-target buffer) :tool (efrit-sandbox-eval--tool-name)
                            :detail (format "a walk over the buffer list that enters %d remote (TRAMP) buffer(s); refused without asking. Use buffer_list (remote buffers are flagged), consider local buffers first, then name one remote buffer with buffer_scan buffer=NAME or read_buffer and ask the user before reading it" remote))))))
          ((not sweep)
-          (efrit-sandbox-check-buffer buffer "eval_sexp"
+          (efrit-sandbox-check-buffer buffer (efrit-sandbox-eval--tool-name)
                                       (format "%s on %s, called from: %s" op (buffer-name buffer)
                                               (if (string-empty-p callers) "the form itself" callers))))
          (t
-          (efrit-sandbox-check-buffer buffer "eval_sexp"
+          (efrit-sandbox-check-buffer buffer (efrit-sandbox-eval--tool-name)
                                       (format "%s on %s and %d more file buffer(s) outside the project (a walk over the buffer list; one answer covers the walk)%s"
                                               op (buffer-name buffer) (length others)
                                               (if (string-empty-p callers) "" (format ", called from: %s" callers))))
@@ -1070,10 +1084,10 @@ variable second, so both are checked."
       (dolist (sym targets)
         (when (efrit-sandbox-eval--protected-p sym)
           (let ((req (efrit-sandbox-request-create
-                      :cap 'elisp :target t :tool "eval_sexp"
-                      :detail (format "the form reached `%s' for `%s' at run time (through a computed name the inspector could not see). That symbol is the sandbox's own machinery, or a primitive its checks are built on, and may not be redefined from eval_sexp."
-                                      name sym))))
-            (efrit-log 'warn "sandbox: refused %s of `%s' inside eval_sexp" name sym)
+                      :cap 'elisp :target t :tool (efrit-sandbox-eval--tool-name)
+                      :detail (format "the form reached `%s' for `%s' at run time (through a computed name the inspector could not see). That symbol is the sandbox's own machinery, or a primitive its checks are built on, and may not be redefined from %s."
+                                      name sym (efrit-sandbox-eval--tool-name)))))
+            (efrit-log 'warn "sandbox: refused %s of `%s' inside %s" name sym (efrit-sandbox-eval--tool-name))
             (setq efrit-sandbox-eval--denied req)
             (signal 'efrit-sandbox-denied (list req)))))))
   (apply orig args))
@@ -1198,10 +1212,10 @@ forbidden symbol `advice-add' does internally."
   (when (and efrit-sandbox-eval--active (not efrit-sandbox-eval--in-guard)
              (not efrit-sandbox-eval--loading))
     (let ((req (efrit-sandbox-request-create
-                :cap 'elisp :target t :tool "eval_sexp"
-                :detail (format "the form reached `%s' at run time. eval_sexp may not install advice: it can turn off the sandbox's own checks. To stub a function for a test, use `cl-letf' on its `symbol-function', which the sandbox allows for ordinary symbols."
-                                name))))
-      (efrit-log 'warn "sandbox: refused %s inside eval_sexp" name)
+                :cap 'elisp :target t :tool (efrit-sandbox-eval--tool-name)
+                :detail (format "the form reached `%s' at run time. %s may not install advice: it can turn off the sandbox's own checks. To stub a function for a test, use `cl-letf' on its `symbol-function', which the sandbox allows for ordinary symbols."
+                                name (efrit-sandbox-eval--tool-name)))))
+      (efrit-log 'warn "sandbox: refused %s inside %s" name (efrit-sandbox-eval--tool-name))
       (setq efrit-sandbox-eval--denied req)
       (signal 'efrit-sandbox-denied (list req))))
   (apply orig args))
@@ -1311,8 +1325,10 @@ process advice active.  EVALUATOR, if given, is called with FORM
 instead of `eval' (the caller's timeout/input-blocking wrapper).
 TOOL (default \"eval_sexp\") names the tool the user approves at the
 prompt; an edited form comes back under the same name
-\(`efrit-sandbox-take-edited-input')."
-  (let ((tool (or tool "eval_sexp")))
+\(`efrit-sandbox-take-edited-input'), and the guards that fire while
+FORM runs make their requests under it (`efrit-sandbox-eval--tool')."
+  (let* ((tool (or tool "eval_sexp"))
+         (efrit-sandbox-eval--tool tool))
     ;; The detail is the form itself: that is what the user is deciding
     ;; about.  Pretty-printed and capped so a huge form stays readable;
     ;; the whole text rides on the request for the prompt's edit and
@@ -1329,38 +1345,38 @@ prompt; an edited form comes back under the same name
       (efrit-log 'warn "sandbox: refused eval form: %s" why)
       (signal 'efrit-sandbox-denied
               (list (efrit-sandbox-request-create :cap 'elisp :target t :tool tool
-                                                  :detail why)))))
-  ;; what passed inspection is what runs: the cl-letf rewrite included
-  (setq form (efrit-sandbox-eval--rewrite-letf form))
-  (efrit-sandbox-eval--install-advice)
-  ;; efrit's handler entry goes onto the GLOBAL alist for the eval's
-  ;; duration, not into a `let' binding: a library that registers
-  ;; handlers while the form runs (tramp, autoloaded by the first
-  ;; remote path it meets) would register into the binding and lose
-  ;; them when it ends; tramp then stayed loaded with no handler and
-  ;; every remote path read as local (2026-10-20, found by a test that
-  ;; passed alone and failed after a sweep test).
-  (cl-incf efrit-sandbox-eval--nesting)
-  (unwind-protect
-      (let ((efrit-sandbox-eval--active t)
-            (efrit-sandbox-eval--denied nil)
-            (efrit-sandbox-eval--sweep-allowed nil))
-        (unless (memq efrit-sandbox-eval--handler-entry file-name-handler-alist)
-          (push efrit-sandbox-eval--handler-entry file-name-handler-alist))
-        (prog1 (if evaluator (funcall evaluator form) (eval form t))
-          ;; The form caught the denial (`ignore-errors', a `condition-case'
-          ;; on `error', a hook runner) and went on.  The user's no is
-          ;; final: the eval fails with it, whatever the form returned
-          ;; (2026-10-19: a save hook's `git ls-files' was refused, the
-          ;; form carried on and asked for a second buffer, then hung).
-          (when efrit-sandbox-eval--denied
-            (signal 'efrit-sandbox-denied (list efrit-sandbox-eval--denied)))))
-    ;; nested evals (a tool run from a form) share the one entry; the
-    ;; outermost removes it
-    (cl-decf efrit-sandbox-eval--nesting)
-    (when (<= efrit-sandbox-eval--nesting 0)
-      (setq efrit-sandbox-eval--nesting 0)
-      (setq file-name-handler-alist (delq efrit-sandbox-eval--handler-entry file-name-handler-alist)))))
+                                                  :detail why))))
+    ;; what passed inspection is what runs: the cl-letf rewrite included
+    (setq form (efrit-sandbox-eval--rewrite-letf form))
+    (efrit-sandbox-eval--install-advice)
+    ;; efrit's handler entry goes onto the GLOBAL alist for the eval's
+    ;; duration, not into a `let' binding: a library that registers
+    ;; handlers while the form runs (tramp, autoloaded by the first
+    ;; remote path it meets) would register into the binding and lose
+    ;; them when it ends; tramp then stayed loaded with no handler and
+    ;; every remote path read as local (2026-10-20, found by a test that
+    ;; passed alone and failed after a sweep test).
+    (cl-incf efrit-sandbox-eval--nesting)
+    (unwind-protect
+        (let ((efrit-sandbox-eval--active t)
+              (efrit-sandbox-eval--denied nil)
+              (efrit-sandbox-eval--sweep-allowed nil))
+          (unless (memq efrit-sandbox-eval--handler-entry file-name-handler-alist)
+            (push efrit-sandbox-eval--handler-entry file-name-handler-alist))
+          (prog1 (if evaluator (funcall evaluator form) (eval form t))
+            ;; The form caught the denial (`ignore-errors', a `condition-case'
+            ;; on `error', a hook runner) and went on.  The user's no is
+            ;; final: the eval fails with it, whatever the form returned
+            ;; (2026-10-19: a save hook's `git ls-files' was refused, the
+            ;; form carried on and asked for a second buffer, then hung).
+            (when efrit-sandbox-eval--denied
+              (signal 'efrit-sandbox-denied (list efrit-sandbox-eval--denied)))))
+      ;; nested evals (a tool run from a form) share the one entry; the
+      ;; outermost removes it
+      (cl-decf efrit-sandbox-eval--nesting)
+      (when (<= efrit-sandbox-eval--nesting 0)
+        (setq efrit-sandbox-eval--nesting 0)
+        (setq file-name-handler-alist (delq efrit-sandbox-eval--handler-entry file-name-handler-alist))))))
 
 
 (defun efrit-sandbox-eval--note-denial (orig &rest args)

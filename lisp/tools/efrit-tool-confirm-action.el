@@ -29,6 +29,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'efrit-events)
+(require 'efrit-sandbox)   ; efrit-sandbox-defer-question
 
 ;;; Customization
 
@@ -60,6 +61,9 @@ Plist with :action, :details, :severity, :options, :timeout, :start-time, :reque
 (defvar efrit-confirm--last-response nil
   "Last confirmation response, for debugging.")
 
+(defconst efrit-confirm-prompt-busy-reason "prompt_busy"
+  "The :reason of a confirmation that could not be asked: another session's prompt is open.")
+
 ;;; Audit Logging
 
 (defun efrit-confirm--log-to-file (entry)
@@ -68,13 +72,17 @@ Plist with :action, :details, :severity, :options, :timeout, :start-time, :reque
     (let ((file (expand-file-name efrit-confirm-log-file)))
       (make-directory (file-name-directory file) t)
       (with-temp-buffer
-        (insert (format "%s | %s | severity=%s | choice=%s | response_time=%.2fs | action=%s\n"
+        (insert (format "%s | %s | severity=%s | choice=%s | response_time=%.2fs | action=%s%s\n"
                         (plist-get entry :timestamp)
-                        (if (plist-get entry :confirmed) "CONFIRMED" "REJECTED")
+                        (cond ((plist-get entry :confirmed) "CONFIRMED")
+                              ;; nobody was asked: not the user's no
+                              ((equal (plist-get entry :reason) efrit-confirm-prompt-busy-reason) "NOT ASKED")
+                              (t "REJECTED"))
                         (plist-get entry :severity)
                         (plist-get entry :choice)
                         (or (plist-get entry :response_time_seconds) 0)
-                        (plist-get entry :action)))
+                        (plist-get entry :action)
+                        (if (plist-get entry :reason) (format " | reason=%s" (plist-get entry :reason)) "")))
         (write-region (point-min) (point-max) file t 'quiet)))))
 
 (defun efrit-confirm--log (action severity confirmed choice response-time &optional reason)
@@ -127,7 +135,14 @@ a reflex y does not confirm it.  With the caller's own OPTIONS the
 first one is the affirmative: `confirmed' is whether the user chose
 it, and :affirmative names it so the result can say so (until 0.35.19
 only a choice spelled \"yes\" confirmed, and \"Continue\" was reported
-as a refusal)."
+as a refusal).
+
+While another session's prompt is open the chooser is not opened and
+not waited for (this call runs inside that prompt's command loop, where
+a wait freezes it; `efrit-prompt-when-busy'): under a loop that can
+pause the question is kept for the user and this does not return
+\(`efrit-sandbox-defer-question'); otherwise the response says the
+user could not be asked (:reason `efrit-confirm-prompt-busy-reason')."
   (require 'efrit-choice)
   (let* ((start-time (current-time))
          (options-list (or options '("Yes" "No")))
@@ -142,16 +157,23 @@ as a refusal)."
                  (t (mapcar (lambda (o) (list nil o o)) options-list))))
          (detail (concat (pcase severity ('danger "DANGER: destructive, not undoable\n") ('warning "warning\n") (_ ""))
                          (or (efrit-confirm--format-details details) "")))
-         (got (efrit-choice-read action items :detail (string-trim detail) :allow-typed nil
-                                 :label "a confirmation"))
+         (got (condition-case nil
+                  (let ((efrit-prompt-when-busy 'signal))
+                    (efrit-choice-read action items :detail (string-trim detail) :allow-typed nil
+                                       :label "a confirmation"))
+                (efrit-prompt-busy
+                 (efrit-sandbox-defer-question "confirm_action" action)
+                 'prompt-busy)))
          (choice (pcase got
                    ('cancelled nil)
+                   ('prompt-busy nil)
                    (`(:typed . ,s) s)
                    (s s))))
     (list :confirmed (and (stringp choice) (string= (downcase choice) (downcase affirmative)))
           :choice choice
           :affirmative (and custom affirmative)
-          :reason (and (null choice) "user_cancelled")
+          :reason (cond ((eq got 'prompt-busy) efrit-confirm-prompt-busy-reason)
+                        ((null choice) "user_cancelled"))
           :response_time_seconds (float-time (time-subtract (current-time) start-time)))))
 
 ;;; Main Tool Implementation
@@ -220,6 +242,8 @@ Returns a standard tool response with confirmation result."
                (choice . ,(or choice :null))
                (reason . ,(or (plist-get response :reason) "user_rejected"))
                (note . ,(cond
+                         ((equal (plist-get response :reason) efrit-confirm-prompt-busy-reason)
+                          "Another session's prompt is open and this turn cannot pause until it closes, so the user was not asked; nothing was run. Do not treat this as a refusal and do not retry it now.")
                          ((equal (plist-get response :reason) "user_cancelled")
                           "The user cancelled the prompt (C-g); nothing was run.")
                          (affirmative

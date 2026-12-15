@@ -28,6 +28,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.39.0] - 2026-12-15
+
+The leftovers of 0.38.0 and the last prompts that waited on another
+session's menu.
+
+### Security
+- `define_tool`'s own prompt (`efrit-sandbox-approve-once`) no longer
+  waits on another session's open menu: the turn pauses with "Ask me
+  now and go on / Skip it and go on / Stop here", and "Ask me now"
+  re-runs the call so its own prompt opens; the allow grants nothing.
+  Under `efrit-do` the request is denied with the usual words.
+- `confirm_action` and `show_diff_preview` asked while another
+  session's prompt is open pause the turn the same way; under
+  `efrit-do` the result says the user could not be asked and why.
+- A limit reached while another session's prompt is open pauses the
+  turn with a `limits` question (four buttons) instead of waiting on
+  that menu; your answer in the agent buffer raises the limit or stops
+  the turn, in the same turn. Otherwise the limits prompt is unchanged.
+- A paused turn whose deferred record only asks again survives a
+  restart as such (`on_allow` is persisted): the allow after the
+  restart asks, it does not grant.
+- The unattended policy answer is read before the wait for another
+  session's prompt (it needs no menu).
+- A sandbox prompt or refusal reached from inside a run_ert,
+  load_project_file, reproduce_command or probe_command form names
+  that tool, not eval_sexp; the menu offers `e` on every Lisp form
+  prompt, the lisp-dev tools' included.
+- An always-denied path refusal publishes `sandbox-denied` like every
+  other refusal.
+- A tool call from bin/efrit or the MCP queue during an efrit-do
+  command no longer logs into that command's session.
+- `M-x efrit-settings-trust-project` and the doctor's register button
+  ask about each `.efrit/` file and record only the ones confirmed;
+  the Lisp call without CONFIRM records them as before. An unconfirmed
+  `.efrit/settings.json` or `sandbox.json` read while another session's
+  prompt is open is not cached as empty: the next read asks.
+
+### Added
+- `buffer_scan` stops at `efrit-tool-introspect-scan-max-seconds`
+  (default 10 s) with what it found, `truncated` set and a warning
+  naming how many buffers were scanned.
+
+### Changed
+- efrit-do installs the session's persist hooks when a command's
+  session is created, so an Emacs killed during the first command keeps
+  its context.
+- The per-writer id helpers (`efrit-shared-id-*`) live in
+  efrit-settings; efrit-notes no longer loads efrit-timers.
+- The agent buffer's unused boxed status-line pair is parked under
+  attic/ with the legacy renderer; the one-second timer only refreshes
+  the mode line.
+
+### Fixed
+- An answer to a paused turn's question (connection, limit, deferred
+  permission) appears once in the transcript, not twice.
+- The model's result for a deferred `confirm_action` or
+  `show_diff_preview` names the tool, not a missing capability.
+- A tool's `signal` choice for its own prompt does not reach a prompt
+  another session opens inside that prompt's recursive edit; those
+  wait as before.
+
 ## [0.38.0] - 2026-12-15
 
 Item 9 of the 2026-12 adversarial review: the fixers' skipped

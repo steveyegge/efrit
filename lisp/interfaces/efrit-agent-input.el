@@ -67,6 +67,7 @@ persists and accumulates conversation context.")
 (declare-function transient-active-prefix "transient")
 (declare-function efrit-agent-turn-starts "efrit-agent-core" (&optional end))
 (declare-function efrit-repl-loop-resume-after-reconnect-answer "efrit-repl-loop")
+(declare-function efrit-repl-loop-resume-after-limits-answer "efrit-repl-loop")
 
 (defvar-local efrit-agent--question-menu-timer nil
   "The timer that will open this buffer's question menu, or nil.
@@ -1029,16 +1030,28 @@ API-INPUT, when given, is what the model receives in place of INPUT
          (efrit-agent--reset-input-prompt)
          ;; the question is closed: watchers of this session (efrit-sync)
          ;; take their option buttons down.  The line itself was drawn
-         ;; by the caller, so no :response here (the subscriber would
-         ;; draw it twice).
+         ;; by the caller (the send, the menu, `efrit-submit'), so no
+         ;; :response here and no user line below (the subscriber, or
+         ;; the clause, would draw it twice).
          (efrit-publish 'question-answered `((:session-id . ,(efrit-repl-session-id session))))
          (cond
           ((eq (plist-get meta :kind) 'reconnect)
            ;; the connectivity question: the paused turn resumes
            ;; (or ends); the answer is not a message to the model
            (let ((outcome (efrit-repl-loop-resume-after-reconnect-answer session input)))
-             (efrit-agent--add-user-message input)
              (message "Efrit: %s" (if (eq outcome 'aborted) "turn aborted" "resuming the turn"))
+             t))
+          ;; the limit question the loop asked without a menu (another
+          ;; session's prompt was open): the answer raises the limit or
+          ;; stops the turn at it, as the menu would; it is not a
+          ;; message to the model.  Nothing pending any more (the turn
+          ;; was cancelled meanwhile): a new turn, as any input
+          ((eq (plist-get meta :kind) 'limits)
+           (let ((outcome (efrit-repl-loop-resume-after-limits-answer session input)))
+             (if outcome
+                 (message "Efrit: %s" (if (eq outcome 'resumed) "limit raised; resuming the turn" "stopped at the limit"))
+               (efrit-repl-continue session input #'efrit-agent--on-turn-complete api-input)
+               (message "Efrit: response sent"))
              t))
           ;; a permission nobody could grant while the user was away
           ;; (efrit-deferred, 0.33.0): allow runs the batch again,
@@ -1048,7 +1061,6 @@ API-INPUT, when given, is what the model receives in place of INPUT
            (let* ((deferred (efrit-deferred-from-meta meta))
                   (kind (efrit-repl-loop-resume-after-deferred-answer
                          session deferred input #'efrit-agent--on-turn-complete)))
-             (efrit-agent--add-user-message input)
              (message "Efrit: %s" (pcase kind
                                     ('allow "allowed once; running the call again")
                                     ('deny "denied; the model goes on without it")

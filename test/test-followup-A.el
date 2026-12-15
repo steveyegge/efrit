@@ -191,10 +191,9 @@ skipped for `shell' and the user is asked about the line."
                                   (efrit-sandbox-request-detail req)))
           (should-not (efrit-sandbox-request-asked req))))
       (should (null asked))
-      ;; observed: the always-deny refusal publishes no `sandbox-denied'
-      ;; event (every other refusal does); change the rule and this
-      ;; line together
-      (should (null (test-followup-a--events-of events 'sandbox-denied)))
+      ;; the always-deny refusal publishes `sandbox-denied' like every
+      ;; other refusal: one event per check
+      (should (= 2 (length (test-followup-a--events-of events 'sandbox-denied))))
       ;; shell: the same string reaches the prompt and the user's no counts as asked
       (let ((req (test-followup-a--denied
                   (efrit-sandbox-check 'shell (format "cat %s" secret) "shell_exec"))))
@@ -669,8 +668,9 @@ as t; a no is recorded as nil; an abort records nothing."
 (ert-deftest test-followup-a-rules-answer-alone-with-a-verdict-or-nil ()
   "A rule is a function of an `efrit-sandbox-access' that returns an
 `efrit-sandbox-verdict' or nil: the always-deny rule denies a read of a
-protected path without the event and passes a shell line, the question
-rule denies only on a question turn, the ask rule always asks."
+protected path, with the event like every refusal, and passes a shell
+line; the question rule denies only on a question turn; the ask rule
+always asks."
   (test-followup-a--in-project
     (let* ((secret (expand-file-name ".ssh/id_rsa" outside))
            (read-access (efrit-sandbox-access-create
@@ -683,7 +683,7 @@ rule denies only on a question turn, the ask rule always asks."
       (should (efrit-sandbox-verdict-p verdict))
       (should (eq 'deny (efrit-sandbox-verdict-kind verdict)))
       (should (eq 'always-denied (efrit-sandbox-verdict-reason verdict)))
-      (should-not (efrit-sandbox-verdict-event verdict))
+      (should (efrit-sandbox-verdict-event verdict))
       (should-not (efrit-sandbox-verdict-asked verdict))
       (should (string-match-p "can never be granted" (efrit-sandbox-verdict-detail verdict)))
       (should-not (efrit-sandbox--rule-always-denied shell-access))

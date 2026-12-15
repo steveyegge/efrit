@@ -133,14 +133,14 @@ the root is in the project registry (efrit registers a root when it
 saves a grant there) and the content is the one confirmed, so a
 `.efrit/sandbox.json' that came with a checkout, or one a pull
 rewrote, grants nothing until the user confirms it.  A file nobody
-could be asked about now (`efrit-settings-confirm-inhibited': a report
-or a listing is reading) leaves ROOT unloaded, so the next check reads
-it again and asks."
+could be asked about now (`efrit-settings-confirm-suppressed-p': a
+report or a listing is reading, or another session's prompt is open)
+leaves ROOT unloaded, so the next check reads it again and asks."
   (let* ((file (efrit-sandbox-store-file root))
          (honoured (efrit-settings-file-honoured-p root efrit-settings-grants-file-name))
          (grants (and honoured (efrit-sandbox-store--parse file))))
     (puthash root grants efrit-sandbox--project-grants)
-    (when (and (not honoured) efrit-settings-confirm-inhibited)
+    (when (and (not honoured) (efrit-settings-confirm-suppressed-p))
       (remhash root efrit-sandbox-store--loaded))
     grants))
 

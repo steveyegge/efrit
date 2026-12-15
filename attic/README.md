@@ -16,7 +16,7 @@ under `lisp/` requires a parked feature or if `attic/` turns up on
 | `efrit-metrics.el` | 2026-12-14 | EIEIO metrics class, no caller | `lisp/core/efrit-session-metrics.el` |
 | `efrit-diff.el` | 2026-12-14 | EIEIO diff class, no caller | `lisp/interfaces/efrit-agent-tools.el`, `lisp/tools/efrit-tool-show-diff-preview.el` |
 | `efrit-ui.el`, `efrit-ui-dashboard.el`, `efrit-ui-faces.el`, `efrit-ui-performance.el`, `efrit-ui-todos.el` | 2026-12-14 | second UI stack, reachable only through autoloads | `lisp/interfaces/efrit-agent*.el`, `lisp/core/efrit-progress.el` |
-| `efrit-agent-legacy-renderer.el` | 2026-12-14 | full-buffer renderer cut out of `efrit-agent.el` | `lisp/interfaces/efrit-agent-render.el` |
+| `efrit-agent-legacy-renderer.el` | 2026-12-14, status line 2026-12-15 | full-buffer renderer cut out of `efrit-agent.el`; its boxed status line followed once its refresh was a scan that found nothing | `lisp/interfaces/efrit-agent-render.el` |
 | `efrit-executor-url-response.el` | 2026-12-14 | `url-retrieve` callback cut out of `efrit-executor.el` | `lisp/core/efrit-api.el` |
 | `efrit-do-queue-legacy.el` | 2026-12-14 | queue processing hooks cut out of `efrit-do-queue.el`, never called | `efrit-do--on-async-complete` in `lisp/interfaces/efrit-do.el`, `efrit-do-next` |
 | `efrit-session-history.el` | 2026-12-14 | efrit-do session browser, reachable only through autoloads, crashed on its first row | `efrit-resume` in `lisp/interfaces/efrit-agent.el`, `efrit-list-sessions` in `lisp/core/efrit-session-transcript.el` |

@@ -182,17 +182,15 @@ this Emacs, which loaded efrit through the test runner's paths."
     (should-not (seq-filter #'locate-library test-followup-K--parked-features))))
 
 (ert-deftest test-followup-K-parked-functions-are-not-in-the-live-files ()
-  "The full-buffer renderer left efrit-agent.el and the url-retrieve
-callback left efrit-executor.el; the two status-line functions, which
-have live callers, stayed."
+  "The full-buffer renderer and its two status-line functions left
+efrit-agent.el and the url-retrieve callback left efrit-executor.el."
   (dolist (gone '(efrit-agent--render efrit-agent--render-header
                   efrit-agent--render-tasks efrit-agent--render-activity
                   efrit-agent--render-activity-item efrit-agent--render-tool-details
                   efrit-agent--render-indented-content efrit-agent--render-input
+                  efrit-agent--render-status-line efrit-agent--refresh-status-line
                   efrit-executor--handle-url-response))
-    (should-not (fboundp gone)))
-  (should (fboundp 'efrit-agent--refresh-status-line))
-  (should (fboundp 'efrit-agent--render-status-line)))
+    (should-not (fboundp gone))))
 
 (provide 'test-followup-K)
 ;;; test-followup-K.el ends here

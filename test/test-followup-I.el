@@ -191,6 +191,28 @@ and with no prompt function the run is denied."
                      `(make-process :name "x" :command (list ,emacs "--batch" "--eval" "(kill-emacs 0)")))
                     :type 'efrit-sandbox-denied))))
 
+;;;; A caller's `signal' choice does not leak into nested prompts
+
+(ert-deftest test-followup-i-prompt-busy-signal-does-not-reach-prompts-opened-inside-the-body ()
+  "A tool that binds `efrit-prompt-when-busy' to `signal' gets the signal
+for its own prompt; inside the prompt's body (a recursive edit where
+another session's sentinel may open a prompt of its own) the variable
+reads `wait' again, so a prompt that does not handle `efrit-prompt-busy'
+waits as it always did."
+  (require 'efrit-events)
+  (let ((efrit-prompt--owner nil)
+        (efrit-prompt--open nil)
+        (efrit-prompt-policy-function nil)
+        (efrit-current-session-id "fi-a")
+        (inside nil))
+    (let ((efrit-prompt-when-busy 'signal))
+      (efrit-with-prompt-turn "test" nil
+        (setq inside efrit-prompt-when-busy)))
+    (should (eq 'wait inside))
+    ;; and the signal still fires for the caller's own prompt when busy
+    (let ((efrit-prompt--owner "fi-b") (efrit-prompt-when-busy 'signal))
+      (should-error (efrit-with-prompt-turn "test" nil t) :type 'efrit-prompt-busy))))
+
 ;;;; Every top-level form of the main file is at top level
 
 (ert-deftest test-followup-i-main-file-has-no-nested-defvar ()

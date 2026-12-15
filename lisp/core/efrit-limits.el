@@ -437,42 +437,110 @@ Same rule as the sandbox prompt: nothing but the user decides."
   "Publish TEXT in FACE as a transcript note (the agent buffer shows it)."
   (efrit-publish 'note `((:text . ,(concat "⏱ " text)) (:face . ,face) (:kind . limits))))
 
-(defun efrit-limits-ask-to-raise (name current &optional root limit)
-  "Ask whether to go past limit NAME, reached at CURRENT, for ROOT.
-CURRENT is what the turn used, which may be past LIMIT (the clock is
-read between iterations); every raise counts from CURRENT.  LIMIT, the
-limit in force, is shown when it differs from CURRENT.
-Applies the chosen raise and returns the new effective limit, or nil
-when the user stops (or nothing can ask).  Never signals."
-  (let* ((root (or root (efrit-limits-project-root)))
-         (efrit-limits--context (list :name name :current current :limit limit
-                                      :step (efrit-limits--default-step name) :root root))
-         (answer (and efrit-limits-ask
-                      (not noninteractive)
-                      ;; Reading time is neither tool time nor turn time
-                      (efrit-with-user-waiting
-                        (efrit-with-prompt-turn (format "the %s limit prompt" name) nil
-                          (condition-case err
-                              (if (efrit-limits--define-menu)
-                                  (efrit-limits--ask-with-menu)
-                                (efrit-limits--ask-in-echo-area))
-                            (quit nil)
-                            (error (efrit-log 'warn "limits prompt: %s" (error-message-string err)) nil))))))
+(defun efrit-limits-asks-p ()
+  "Non-nil when reaching a limit asks the user: `efrit-limits-ask' and not batch."
+  (and efrit-limits-ask (not noninteractive)))
+
+(defun efrit-limits--context-for (name current root limit)
+  "The `efrit-limits--context' for limit NAME reached at CURRENT under ROOT, LIMIT in force."
+  (list :name name :current current :limit limit
+        :step (efrit-limits--default-step name) :root root))
+
+(defun efrit-limits--apply-answer (answer)
+  "Apply ANSWER (`once', `session', `project', or nil to stop) to the limit in `efrit-limits--context'.
+Returns the new effective limit, or nil when the turn stops.  Notes
+the outcome in the transcript either way."
+  (let* ((name (efrit-limits--name))
+         (current (efrit-limits--current))
+         (root (plist-get efrit-limits--context :root))
          (unit (efrit-limits--unit name))
          (result
           (pcase answer
             ('once (efrit-limits-set name (+ current (efrit-limits--step)) 'once root))
             ((or 'session 'project) (efrit-limits-set name (efrit-limits--raised) answer root))
             (_ nil))))
-    (when (and efrit-limits-ask (not noninteractive))
-      (efrit-limits--note
-       (pcase answer
-         ('once (format "limit reached at %d %s; continuing for %d more" current unit (efrit-limits--step)))
-         ('session (format "limit reached at %d %s; raised to %d for this session" current unit result))
-         ('project (format "limit reached at %d %s; raised to %d for this project (saved)" current unit result))
-         (_ (format "limit reached at %d %s; stopped" current unit)))
-       (if answer 'efrit-limits-heading 'efrit-limits-dim)))
+    (efrit-limits--note
+     (pcase answer
+       ('once (format "limit reached at %d %s; continuing for %d more" current unit (efrit-limits--step)))
+       ('session (format "limit reached at %d %s; raised to %d for this session" current unit result))
+       ('project (format "limit reached at %d %s; raised to %d for this project (saved)" current unit result))
+       (_ (format "limit reached at %d %s; stopped" current unit)))
+     (if answer 'efrit-limits-heading 'efrit-limits-dim))
     result))
+
+(defun efrit-limits-ask-to-raise (name current &optional root limit)
+  "Ask whether to go past limit NAME, reached at CURRENT, for ROOT.
+CURRENT is what the turn used, which may be past LIMIT (the clock is
+read between iterations); every raise counts from CURRENT.  LIMIT, the
+limit in force, is shown when it differs from CURRENT.
+Applies the chosen raise and returns the new effective limit, or nil
+when the user stops (or nothing can ask).  Never signals.  While
+another session's prompt is open the menu waits for it; a loop that
+can pause its turn asks through `efrit-limits-question' instead."
+  (let* ((root (or root (efrit-limits-project-root)))
+         (efrit-limits--context (efrit-limits--context-for name current root limit)))
+    (when (efrit-limits-asks-p)
+      (efrit-limits--apply-answer
+       ;; Reading time is neither tool time nor turn time
+       (efrit-with-user-waiting
+         (efrit-with-prompt-turn (format "the %s limit prompt" name) nil
+           (condition-case err
+               (if (efrit-limits--define-menu)
+                   (efrit-limits--ask-with-menu)
+                 (efrit-limits--ask-in-echo-area))
+             (quit nil)
+             (error (efrit-log 'warn "limits prompt: %s" (error-message-string err)) nil))))))))
+
+;;; The question without a menu
+;;
+;; When the limit is reached while another session's modal prompt is
+;; open, the menu cannot open (one at a time) and a wait for the other
+;; prompt would run on its command loop and freeze it.  A loop that
+;; can pause its turn asks through the agent buffer instead: the
+;; question and its options below, the answer through
+;; `efrit-limits-answer'.  The options are the menu's c/s/p/n in
+;; words, in that order; the step is the default one, since the menu's
+;; + and - are not there to change it.
+
+(defconst efrit-limits-answer-scopes '(once session project nil)
+  "What each option of `efrit-limits-question' means, by position.")
+
+(defun efrit-limits-question (name current &optional root limit)
+  "The question to ask when limit NAME is reached at CURRENT and no menu can open.
+Returns (TEXT . OPTIONS): TEXT says what was reached and why the
+limit exists, OPTIONS are four strings for continue once, raise for
+the session, raise for the project, stop (`efrit-limits-answer-scopes'
+by position).  ROOT and LIMIT as for `efrit-limits-ask-to-raise'."
+  (let ((efrit-limits--context (efrit-limits--context-for name current (or root (efrit-limits-project-root)) limit)))
+    (cons (format "Efrit reached %d %s this turn, the limit for %s%s. %s What now?"
+                  current (efrit-limits--unit name)
+                  (abbreviate-file-name (directory-file-name (plist-get efrit-limits--context :root)))
+                  (if (and limit (/= limit current)) (format " is %d" limit) "")
+                  (efrit-limits--why name))
+          (mapcar (lambda (o) (substring-no-properties (cdr o))) (efrit-limits--remote-options)))))
+
+(defun efrit-limits-answer-scope (answer options)
+  "The scope ANSWER means: `once', `session', `project', or nil to stop.
+ANSWER is a string: one of OPTIONS (from `efrit-limits-question'),
+read by position, or one plain word (continue, once, c; session, s;
+project, p).  Anything else stops the turn: the conversation stays,
+nothing is lost, and a sentence typed by mistake must not raise a
+limit."
+  (let* ((a (downcase (string-trim (or answer ""))))
+         (position (cl-position a options :test (lambda (x o) (equal x (downcase o))))))
+    (cond
+     (position (nth position efrit-limits-answer-scopes))
+     ((member a '("continue" "once" "c")) 'once)
+     ((member a '("session" "s")) 'session)
+     ((member a '("project" "p")) 'project)
+     (t nil))))
+
+(defun efrit-limits-answer (name current answer options &optional root limit)
+  "Apply ANSWER to limit NAME reached at CURRENT; the new effective limit, or nil to stop.
+OPTIONS are the strings `efrit-limits-question' offered; ROOT and
+LIMIT as there.  Notes the outcome as the menu's answer would."
+  (let ((efrit-limits--context (efrit-limits--context-for name current (or root (efrit-limits-project-root)) limit)))
+    (efrit-limits--apply-answer (efrit-limits-answer-scope answer options))))
 
 (provide 'efrit-limits)
 

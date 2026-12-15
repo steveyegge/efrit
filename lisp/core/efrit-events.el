@@ -268,15 +268,31 @@ any enclosing `with-timeout'.  Nested uses count the time once."
 ;; runs inside the first's command loop.  A sandbox request does not
 ;; wait there: the sandbox keeps the question for the user
 ;; (efrit-deferred) and the turn pauses until the first prompt is
-;; closed, see `efrit-prompt-held-by-other-p'.  The other prompts (the
-;; limits menu, the diff preview, a question) still wait with a poll;
-;; a remote answer to the first prompt ends the wait, a key on this
-;; keyboard cannot reach the first menu meanwhile.  Until 2026-10-03
-;; the second was refused with DEFAULT instead; tzz: a prompt is
-;; answered by the user or not at all.
+;; closed, see `efrit-prompt-held-by-other-p'.  A tool's own prompt
+;; (confirm_action, the diff preview) binds `efrit-prompt-when-busy'
+;; to `signal' and is told at once, so the tool can keep its question
+;; the same way; the limits question pauses the turn from the loop.
+;; A prompt that still waits does so with a poll: a remote answer to
+;; the first prompt ends the wait, a key on this keyboard cannot reach
+;; the first menu meanwhile.  Until 2026-10-03 the second was refused
+;; with DEFAULT instead; tzz: a prompt is answered by the user or not
+;; at all.
 
 (defvar efrit-prompt--owner nil
   "The session id (or t) whose modal prompt is up, or nil.")
+
+(define-error 'efrit-prompt-busy "Another session's prompt is open")
+
+(defvar efrit-prompt-when-busy 'wait
+  "What a prompt does while another session's prompt is open: `wait' or `signal'.
+`wait': `efrit-with-prompt-turn' polls until the other prompt closes.
+`signal': it signals `efrit-prompt-busy' at once, with the prompt's
+label and the owner as data, and opens nothing.  A tool binds this to
+`signal' around its prompt: its call runs inside the other prompt's
+command loop, where a wait freezes that menu, so it keeps the question
+for the user instead (efrit-deferred) or tells the model the user
+could not be asked.  A policy answer (unattended mode) comes first
+either way: it needs no menu.")
 
 (defun efrit-prompt-held-by-other-p (&optional me)
   "Non-nil when a modal prompt is open and it is not ME's.
@@ -500,21 +516,24 @@ Valid right after `efrit-with-prompt-turn' returns; the next prompt clears it."
   "Run BODY, a modal prompt, one session at a time.
 While another session's prompt is up, this one waits its turn (it is
 not refused: a prompt is answered by the user or not at all; tzz,
-2026-10-03).  Nested prompts of the same session run at once (a
-prompt that asks another question, the details popup).  DEFAULT is
-returned only when BODY itself returns it.
+2026-10-03), unless `efrit-prompt-when-busy' is `signal': then
+`efrit-prompt-busy' is signalled before anything opens, and the
+caller keeps the question for the user.  Nested prompts of the same
+session run at once (a prompt that asks another question, the
+details popup).  DEFAULT is returned only when BODY itself returns it.
 
 Before BODY opens, `efrit-prompt-policy-function' may answer in the
-user's stead (unattended mode); otherwise a `prompt-open' event is
-published so a desktop notification can say that efrit is waiting
-\(tzz, 2026-10-01: walking away must not mean a menu waits for hours).
-While BODY runs the prompt is the open one (`efrit-prompt--open'):
-BODY may register an answerer so another Emacs can answer it."
+user's stead (unattended mode); that answer needs no menu, so it is
+read before the wait for another session's prompt.  Otherwise a
+`prompt-open' event is published so a desktop notification can say
+that efrit is waiting (tzz, 2026-10-01: walking away must not mean a
+menu waits for hours).  While BODY runs the prompt is the open one
+\(`efrit-prompt--open'): BODY may register an answerer so another
+Emacs can answer it."
   (declare (indent 2))
   (let ((me (make-symbol "me")) (policy (make-symbol "policy")) (outer-open (make-symbol "outer-open")))
     `(let ((,me (or efrit-current-session-id t)))
       (catch 'efrit-prompt-answered
-       (efrit-prompt--wait-for-turn ,me ,label)
        (cond
         ((let ((,policy (when-let* ((fn (efrit-prompt--policy)))
                           (ignore-errors (funcall fn ,label ,default)))))
@@ -526,6 +545,10 @@ BODY may register an answerer so another Emacs can answer it."
                             (list (cons :label ,label) (cons :answer (car ,policy)) (cons :why (cdr ,policy))))
              (throw 'efrit-prompt-answered (car ,policy)))))
         (t
+         (when (and (eq efrit-prompt-when-busy 'signal) (efrit-prompt-held-by-other-p ,me))
+           (efrit-log 'info "prompt for %s not opened: another session's prompt is open" ,label)
+           (signal 'efrit-prompt-busy (list ,label efrit-prompt--owner)))
+         (efrit-prompt--wait-for-turn ,me ,label)
          (efrit-publish 'prompt-open (list (cons :label ,label) (cons :session-id efrit-current-session-id)))
          (let ((outer efrit-prompt--owner)
                (,outer-open efrit-prompt--open))
@@ -533,7 +556,12 @@ BODY may register an answerer so another Emacs can answer it."
                  efrit-prompt--last-by nil
                  efrit-prompt--open (list :id (format "p-%d-%d" (float-time) (cl-incf efrit-prompt--counter))
                                           :label ,label :session-id efrit-current-session-id))
-           (unwind-protect (progn ,@body)
+           ;; the caller's `signal' choice was about THIS prompt; a
+           ;; prompt another session's tool opens from inside BODY's
+           ;; recursive edit (a sentinel's limits menu, a chooser whose
+           ;; caller never bound the variable) must wait as it always did,
+           ;; not inherit a signal it does not handle
+           (unwind-protect (let ((efrit-prompt-when-busy 'wait)) ,@body)
              (setq efrit-prompt--owner outer
                    efrit-prompt--open ,outer-open)
              (efrit-publish 'prompt-closed (list (cons :label ,label) (cons :session-id efrit-current-session-id)))))))))))

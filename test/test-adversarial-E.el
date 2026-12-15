@@ -695,9 +695,10 @@ and the visit is cleaned up at the next turn."
 
 (ert-deftest test-diff-preview-waiting-session-leaves-the-live-state-alone ()
   "A second session's preview sets the (global) preview state only once
-the prompt gate is its own: while it waits, the open preview's changes
-and wait flag stay as they are, and when its turn comes it shows and
-answers its own changes."
+the prompt gate is its own.  While session A's prompt is open B's
+preview neither waits on it nor touches the open preview's changes and
+wait flag: with no loop to pause, B's result says the preview was not
+shown.  Once the prompt is free B shows and answers its own changes."
   (test-adversarial-e--with-project
     (let* ((live-changes '(((file . "live.txt") (old_content . "a\n") (new_content . "b\n"))))
            (efrit-diff-preview--changes live-changes)
@@ -707,7 +708,10 @@ answers its own changes."
            (efrit-diff-preview--selected-indices nil)
            (efrit-prompt--owner "session-A")
            (efrit-prompt--open nil)
-           (seen nil)
+           (efrit-prompt-policy-function nil)
+           (efrit-prompt-session-policy-function nil)
+           (efrit-deferred-supported nil)
+           (waited nil)
            (shown nil)
            (changes (vector (list (cons 'file "other.txt") (cons 'old_content "x\n") (cons 'new_content "y\n")))))
       (cl-letf (((symbol-function 'pop-to-buffer) (lambda (b &rest _) (set-buffer b)))
@@ -716,17 +720,23 @@ answers its own changes."
                    (with-current-buffer efrit-diff-preview-buffer-name
                      (setq shown (buffer-string))
                      (efrit-diff-preview-approve))))
-                ;; the gate's poll: what session A's live preview sees
-                ;; while B waits; then A's prompt ends and B's turn comes
-                ((symbol-function 'sit-for)
-                 (lambda (&rest _)
-                   (setq seen (list efrit-diff-preview--changes efrit-diff-preview--waiting
-                                    efrit-diff-preview--result))
-                   (setq efrit-prompt--owner nil)
-                   t)))
+                ;; the old code polled here until A's prompt ended
+                ((symbol-function 'efrit-prompt--wait-for-turn)
+                 (lambda (me label) (push (cons me label) waited) (setq efrit-prompt--owner nil))))
+        ;; held: nothing waited for, nothing shown, the live state as it was
         (let ((result (efrit-with-session "session-B"
                         (efrit-tool-show-diff-preview `((changes . ,changes) (description . "B's change"))))))
-          (should (equal (list live-changes t nil) seen))
+          (should-not waited)
+          (should-not shown)
+          (should (equal live-changes efrit-diff-preview--changes))
+          (should (eq t efrit-diff-preview--waiting))
+          (should-not efrit-diff-preview--result)
+          (should (string-match-p "\"approved\":false" (json-encode result)))
+          (should (string-match-p "another session's prompt is open" (json-encode result))))
+        ;; free: B's own changes are shown and answered
+        (setq efrit-prompt--owner nil)
+        (let ((result (efrit-with-session "session-B"
+                        (efrit-tool-show-diff-preview `((changes . ,changes) (description . "B's change"))))))
           (should (string-match-p "\"approved\":true" (json-encode result)))
           (should (string-match-p "other.txt" shown))
           (should-not (string-match-p "live.txt" shown))

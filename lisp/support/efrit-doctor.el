@@ -563,14 +563,12 @@ registers the root and then asks about each file present."
       (pcase (efrit-settings-file-status root name)
         ('untrusted
          (efrit-doctor--warn (format "%s is present but the project is not registered: it is ignored" shown)
-                             (format "efrit registers a project when it saves a grant or a setting there; a file that came with the checkout counts for nothing until then.  The button registers %s and asks about each .efrit file, showing it; M-x efrit-settings-trust-project does the same without asking."
+                             (format "efrit registers a project when it saves a grant or a setting there; a file that came with the checkout counts for nothing until then.  The button registers %s and asks about each .efrit file, showing it, as M-x efrit-settings-trust-project does."
                                      (abbreviate-file-name root))
                              "Register this project and confirm its files"
                              (lambda ()
-                               (efrit-settings-register-project root)
-                               (dolist (n efrit-settings-project-file-names)
-                                 (when (file-exists-p (efrit-settings-project-file root n))
-                                   (efrit-doctor--confirm-project-file root n))))))
+                               (dolist (n (efrit-settings-trust-project root t))
+                                 (efrit-doctor--refresh-project-file root n)))))
         ('unconfirmed
          (let ((confirmed-before (efrit-settings-confirmed-hash root name)))
            (efrit-doctor--warn (format "%s %s: it is ignored until confirmed" shown

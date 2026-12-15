@@ -46,7 +46,8 @@
 ;; save does not drop the other's new timers, and a timer the other
 ;; fired or cancelled (gone from the file) does not come back from
 ;; this one's memory to fire again.  Ids are unique per writer
-;; (`efrit-shared-id-new'), so two Emacsen never mint the same one.
+;; (`efrit-shared-id-new' in efrit-settings.el), so two Emacsen never
+;; mint the same one.
 
 ;;; Code:
 
@@ -56,7 +57,7 @@
 (require 'efrit-log)
 (require 'efrit-config)
 (require 'efrit-events)
-(require 'efrit-settings)   ; efrit-settings-write-json
+(require 'efrit-settings)   ; efrit-settings-write-json, efrit-shared-id-new and friends
 
 (defgroup efrit-timers nil
   "Timers that start a turn later."
@@ -110,69 +111,6 @@ Each: (:id STRING :session ID :text T :at SECS | :every SECS :from SECS |
 
 (defvar efrit-timers--id-counter 0
   "The counter of the last timer id this Emacs minted (see `efrit-shared-id-new').")
-
-;;;; Ids in a file several Emacsen write
-;;
-;; Timers and notes (efrit-notes) each live in one JSON file that
-;; several Emacsen may write, and both merge by id.  An id taken as
-;; "the largest in the file plus one" is the same in two Emacsen that
-;; each add an entry before seeing the other's, and the merge then
-;; keeps one entry and drops the other.  So an id is a per-writer
-;; prefix plus a counter: the prefix is fixed once per Emacs process
-;; from its pid and start time, five base-36 characters, and the
-;; counter runs past every id this process minted or holds with that
-;; prefix.  A note reads `#k3x9a-7'.  Ids written before this scheme
-;; are plain digits: they load as the strings "5" and stay valid,
-;; compared with `equal' and never renumbered.
-
-(defconst efrit-shared-id-prefix-length 5
-  "Base-36 characters in a writer prefix: 36^5 is sixty million writers.")
-
-(defun efrit-shared-id--base36 (n width)
-  "N as WIDTH base-36 digits, the most significant first."
-  (let ((digits "0123456789abcdefghijklmnopqrstuvwxyz") (out nil))
-    (dotimes (_ width)
-      (push (aref digits (% n 36)) out)
-      (setq n (/ n 36)))
-    (concat out)))
-
-(defun efrit-shared-id--make-prefix ()
-  "A writer prefix for this Emacs process, from its pid and start time."
-  (efrit-shared-id--base36
-   (% (logxor (* (emacs-pid) 2654435761)
-              (floor (float-time (or before-init-time (current-time)))))
-      (expt 36 efrit-shared-id-prefix-length))
-   efrit-shared-id-prefix-length))
-
-(defvar efrit-shared-id-prefix (efrit-shared-id--make-prefix)
-  "This Emacs process's part of every timer and note id it mints.
-Fixed for the life of the process: a reload keeps it, and the
-counters it is paired with run on, so ids stay unique.")
-
-(defun efrit-shared-id-new (counter)
-  "The id of the entry numbered COUNTER by this writer."
-  (format "%s-%d" efrit-shared-id-prefix counter))
-
-(defun efrit-shared-id-floor (ids)
-  "The largest counter among IDS that carry this writer's prefix, else 0.
-A new counter starts past it, so a reload or a second Emacs that
-happens to share the prefix does not mint an id the file holds."
-  (let ((prefix (concat efrit-shared-id-prefix "-")) (floor 0))
-    (dolist (id ids floor)
-      (when (and (stringp id) (string-prefix-p prefix id))
-        (setq floor (max floor (string-to-number (substring id (length prefix)))))))))
-
-(defun efrit-shared-id-normalize (value)
-  "VALUE, an id as a tool or the user wrote it, as the string the store holds; nil when it is none.
-A number (an old plain id, or one the model sent as a number) is its
-integer digits; a string loses surrounding blanks and a leading `#'."
-  (cond ((integerp value) (number-to-string value))
-        ((floatp value) (number-to-string (truncate value)))
-        ((stringp value)
-         (let ((s (string-trim value)))
-           (when (string-prefix-p "#" s) (setq s (substring s 1)))
-           (and (not (string-empty-p s)) s)))
-        (t nil)))
 
 (defvar efrit-timers--loaded nil)
 (defvar efrit-timers--file-mtime nil "The file's modification time at the last read.")

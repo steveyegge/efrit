@@ -821,8 +821,7 @@ session it sets the interrupt flag for the loop."
     (efrit-agent--setup-regions)
     (let ((session (efrit-agent-repl-session)) (ended nil))
       (cl-letf (((symbol-function 'efrit-api-stream-cancel) #'ignore)
-                ((symbol-function 'efrit-session-active) (lambda () nil))
-                ((symbol-function 'efrit-agent--refresh-status-line) #'ignore))
+                ((symbol-function 'efrit-session-active) (lambda () nil)))
         (efrit-subscribe 'turn-complete (lambda (e) (push (alist-get :stop-reason e) ended)))
         (unwind-protect
             (progn
@@ -857,8 +856,7 @@ reviewer's preparation killed the callback and the buffer showed
            (ended nil)
            (listener (lambda (e) (push (alist-get :stop-reason e) ended))))
       (cl-letf (((symbol-function 'efrit-api-stream-cancel) #'ignore)
-                ((symbol-function 'efrit-session-active) (lambda () nil))
-                ((symbol-function 'efrit-agent--refresh-status-line) #'ignore))
+                ((symbol-function 'efrit-session-active) (lambda () nil)))
         (efrit-subscribe 'turn-complete listener)
         (unwind-protect
             (progn

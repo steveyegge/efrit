@@ -36,7 +36,7 @@
 ;; a synced home): the file is read again before every write and
 ;; merged per project by id, so one Emacs's note does not drop the
 ;; other's.  Ids are strings unique per writer (`efrit-shared-id-new'
-;; in efrit-timers.el, which shares the scheme), so two Emacsen never
+;; in efrit-settings.el; efrit-timers shares the scheme), so two Emacsen never
 ;; mint the same one; ids written as numbers by earlier versions load
 ;; as strings of digits.  A file that does not parse is moved aside,
 ;; never overwritten with an empty set.
@@ -49,9 +49,8 @@
 (require 'efrit-log)
 (require 'efrit-config)
 (require 'efrit-events)
-(require 'efrit-settings)   ; efrit-settings-write-json
+(require 'efrit-settings)   ; efrit-settings-write-json, efrit-shared-id-new and friends
 (require 'efrit-tool-utils) ; efrit-tool--get-project-root
-(require 'efrit-timers)     ; efrit-shared-id-new and friends
 
 (defgroup efrit-notes nil
   "Conclusions a project keeps across sessions."

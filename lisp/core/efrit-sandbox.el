@@ -512,14 +512,18 @@ edited command line, eval_sexp reads the edited form."
 
 (defun efrit-sandbox-request-editable-p (req)
   "Non-nil if REQ is one whose input the user can edit before allowing:
-a shell command line, an elisp form, or a tool definition (define_tool's
-detail is the definition's JSON; the edited text is what gets defined)."
+shell_exec's command line, any elisp form, or a tool definition
+\(define_tool's detail is the definition's JSON; the edited text is what
+gets defined).  Every `elisp' request at the prompt comes from
+`efrit-sandbox-eval-form', which reads the edit back under the
+request's tool, whichever lisp-dev tool that is."
   (and (stringp (efrit-sandbox-request-detail req))
        (not (string-empty-p (efrit-sandbox-request-detail req)))
-       (or (and (memq (efrit-sandbox-request-cap req) '(shell elisp))
-                (member (efrit-sandbox-request-tool req) '("shell_exec" "eval_sexp")))
-           (and (eq (efrit-sandbox-request-cap req) 'write)
-                (equal (efrit-sandbox-request-tool req) "define_tool")))))
+       (pcase (efrit-sandbox-request-cap req)
+         ('elisp t)
+         ('shell (equal (efrit-sandbox-request-tool req) "shell_exec"))
+         ('write (equal (efrit-sandbox-request-tool req) "define_tool"))
+         (_ nil))))
 
 (defvar efrit-sandbox--session-grants (make-hash-table :test 'equal)
   "Project root -> list of grant plists valid for this Emacs session.")
@@ -1805,13 +1809,13 @@ for in this turn's text."
   "Deny a path on `efrit-sandbox-always-deny' or a name that can never be written.
 Both the canonical path and the name as given are tested
 \(`efrit-sandbox--denied-name-p').  Not for `shell': a command line is
-not a path.  This denial publishes no `sandbox-denied' event."
+not a path."
   (pcase-let (((cl-struct efrit-sandbox-access cap target canonical-target) access))
     (when (and (not (eq cap 'shell))
                (or (efrit-sandbox--always-denied-p canonical-target)
                    (efrit-sandbox--denied-name-p cap target)))
       (efrit-sandbox-verdict-create
-       :kind 'deny :reason 'always-denied :event nil
+       :kind 'deny :reason 'always-denied
        :detail (format "%s is protected and can never be granted" canonical-target)
        :log-level 'warn
        :log-text (format "sandbox: %s on %s is always denied" cap canonical-target)))))
@@ -2168,15 +2172,52 @@ means.  With `efrit-sandbox-enabled' nil this is a no-op that returns t."
             :log-text (format "sandbox: no rule decided %s %s (%s)" cap
                               (efrit-sandbox-access-canonical-target access) tool)))))))
 
+(defun efrit-sandbox--defer-ask-again (req why)
+  "Keep REQ for the user with nothing to grant; signal the deferred denial.  Does not return.
+WHY is `away' or `prompt-busy' (`efrit-deferred-note').  For a call
+whose own prompt must do the approving (`efrit-sandbox-approve-once',
+a tool's question): the record's allow runs the call again and the
+call asks then, so REQ's target is kept as it is, never widened to
+what a grant would cover.  A REQ with no capability is a question."
+  (let ((cap (efrit-sandbox-request-cap req))
+        (target (efrit-sandbox-request-target req))
+        (tool (efrit-sandbox-request-tool req)))
+    (setf (efrit-sandbox-request-deferred req) why)
+    (efrit-log 'info "sandbox: %s and %s; deferred, %s asks again on the replay"
+               (if cap (format "%s %s not approved" cap (efrit-sandbox--log-target target)) "a question not asked")
+               (if (eq why 'prompt-busy) "another session's prompt is open" "nobody is here")
+               (or tool "the tool"))
+    (efrit-deferred-note (bound-and-true-p efrit-current-session-id)
+                         cap target tool (efrit-sandbox-request-detail req) why 'ask)
+    (when (and cap (fboundp 'efrit-publish))
+      (efrit-publish 'sandbox-deferred `((:cap . ,cap) (:target . ,target) (:tool . ,tool) (:why . ,why))))
+    (signal 'efrit-sandbox-denied (list req))))
+
+(defun efrit-sandbox-defer-question (tool detail)
+  "Keep TOOL's question (DETAIL) for the user when the turn can pause; else nil.
+For a tool whose prompt signalled `efrit-prompt-busy' (another
+session's prompt is open; `efrit-prompt-when-busy').  Under a loop
+that can pause (`efrit-deferred-wanted-p') the call fails with the
+deferred result and does not return: the loop pauses the turn on the
+question and the user's \"ask me now\" runs the call again, which asks
+as it would have.  Under a loop that cannot pause this returns nil and
+the tool answers the model itself, saying the user could not be asked."
+  (when (efrit-deferred-wanted-p)
+    (efrit-sandbox--defer-ask-again (efrit-sandbox-request-create :tool tool :detail detail) 'prompt-busy)))
+
 (defun efrit-sandbox-approve-once (cap target tool detail)
   "Ask the user about CAP on TARGET for TOOL, DETAIL in view, with no grant recorded.
 For requests no grant must ever cover, each approved on its own: a
 tool definition (`define_tool' writes under `.efrit/', which
 `efrit-sandbox-always-deny' keeps out of every grant).  The turn's
 standing answers apply (N denies, q aborts), a question turn refuses,
-unattended mode answers as it does any prompt.  Returns the text the
-user edited at the prompt, else t.  Signals `efrit-sandbox-denied' on
-a refusal.  With `efrit-sandbox-enabled' nil, t."
+unattended mode answers as it does any prompt.  While another
+session's prompt is open the request is kept for the user as
+`efrit-sandbox-check' keeps one (`efrit-sandbox--rule-prompt-busy'),
+with nothing granted on the allow: the replay reaches this prompt.
+Returns the text the user edited at the prompt, else t.  Signals
+`efrit-sandbox-denied' on a refusal.  With `efrit-sandbox-enabled'
+nil, t."
   (if (not efrit-sandbox-enabled)
       t
     (let ((req (efrit-sandbox-request-create :cap cap :target target :tool tool :detail detail)))
@@ -2184,6 +2225,16 @@ a refusal.  With `efrit-sandbox-enabled' nil, t."
         (setf (efrit-sandbox-request-detail req)
               "the user asked a question this turn: answer it; do not change, run or evaluate anything")
         (signal 'efrit-sandbox-denied (list req)))
+      ;; the one rule of the check that applies here: the same words
+      ;; and events, but the deferral grants nothing
+      (let* ((access (efrit-sandbox-access-create
+                      :cap cap :target target
+                      :canonical-target (efrit-sandbox--canonical-target cap target)
+                      :root (efrit-sandbox-project-root) :tool tool :detail detail))
+             (verdict (efrit-sandbox--rule-prompt-busy access)))
+        (pcase (and verdict (efrit-sandbox-verdict-kind verdict))
+          ('defer (efrit-sandbox--defer-ask-again req (efrit-sandbox-verdict-reason verdict)))
+          ('deny (efrit-sandbox--deny access verdict))))
       (let ((scope (and (efrit-sandbox--request-function)
                         (setf (efrit-sandbox-request-asked req) t)
                         (not (eq (efrit-sandbox-turn-answer) 'deny-all))
@@ -2305,9 +2356,13 @@ instruction: the model follows them instead of giving up."
   (let ((feedback (efrit-sandbox-request-feedback req)))
     (if (efrit-sandbox-request-deferred req)
         ;; the question was kept for the user: the call waits, the
-        ;; turn pauses on it (efrit-deferred, 0.33.0)
-        (efrit-deferred-result-text (efrit-sandbox-request-deferred req)
-                                    (efrit-sandbox-describe-request req))
+        ;; turn pauses on it (efrit-deferred, 0.33.0).  A request with
+        ;; no capability is a tool's own question
+        ;; (`efrit-sandbox-defer-question'): nothing to describe
+        (if (efrit-sandbox-request-cap req)
+            (efrit-deferred-result-text (efrit-sandbox-request-deferred req)
+                                        (efrit-sandbox-describe-request req))
+          (efrit-deferred-question-result-text (efrit-sandbox-request-tool req)))
     (format "%s%s. %s%s"
             (efrit-sandbox-describe-request req)
             (if (efrit-sandbox-request-detail req)

@@ -628,10 +628,7 @@ is active, is cancelled as before."
         ;; A cancel is the user's choice, not a failure: `failed' kept
         ;; an earlier turn's error text in the header (ef-1xb)
         (setq efrit-agent--failure-reason nil)
-        (efrit-agent-set-status 'interrupted (current-buffer))
-        ;; Update status in place: a full render here erased the
-        ;; incrementally rendered conversation (ef-7t0)
-        (efrit-agent--refresh-status-line))
+        (efrit-agent-set-status 'interrupted (current-buffer)))
     (message "No active session to cancel")))
 
 (defun efrit-agent-resume ()
@@ -642,8 +639,7 @@ If the session is waiting for user input, prompts for a response."
    ((eq efrit-agent--status 'waiting)
     ;; Session is waiting for user input - use efrit-executor-respond
     (call-interactively #'efrit-executor-respond)
-    (efrit-agent-set-status 'working)
-    (efrit-agent--refresh-status-line))
+    (efrit-agent-set-status 'working))
    ((eq efrit-agent--status 'paused)
     (message "Session resume not yet implemented"))
    (t
@@ -883,10 +879,9 @@ per `efrit-resume-directory'; when they differ and the option is
 (defun efrit-agent-refresh ()
   "Refresh the status display.
 The conversation is rendered incrementally and cannot be rebuilt
-from session data, so only the status line and header-line are
+from session data, so only the header line and mode line are
 refreshed; a full render destroyed the transcript (ef-7t0)."
   (interactive)
-  (efrit-agent--refresh-status-line)
   (force-mode-line-update))
 
 (defun efrit-agent-narrow-to-turns (count)
@@ -1236,58 +1231,6 @@ even when not waiting for explicit input."
              :timestamp (current-time)))
       (message "Guidance injected"))))
 
-;;; Status line (the legacy boxed Status: line, rewritten in place)
-
-(defun efrit-agent--render-status-line ()
-  "Insert the boxed Status: line at point.
-The whole line carries the `efrit-agent-status-line' text property so
-`efrit-agent--refresh-status-line' can rewrite it in place without a
-destructive full-buffer render."
-  (let ((v-char (efrit-agent--char 'box-vertical))
-        (start (point)))
-    (insert (propertize v-char 'face 'efrit-agent-header))
-    (insert " Status: ")
-    (insert (efrit-agent--status-string))
-    ;; Mark elapsed time position for efficient partial updates
-    (let ((elapsed-start (point)))
-      (insert (format " (%s)" (efrit-agent--format-elapsed)))
-      (put-text-property elapsed-start (point) 'efrit-agent-elapsed t))
-    ;; Show tool call count
-    (let ((tool-count (length (cl-remove-if-not
-                               (lambda (a) (eq (plist-get a :type) 'tool))
-                               efrit-agent--activities))))
-      (when (> tool-count 0)
-        (insert (propertize (format " [%d tools]" tool-count)
-                            'face 'efrit-agent-session-id))))
-    ;; Add action buttons for active sessions
-    (when (memq efrit-agent--status '(working paused waiting))
-      (insert "  ")
-      (if (eq efrit-agent--status 'paused)
-          (insert (efrit-agent--make-button "Resume" #'efrit-agent-resume "Resume the paused session"))
-        (insert (efrit-agent--make-button "Pause" #'efrit-agent-pause "Pause the session")))
-      (insert " ")
-      (insert (efrit-agent--make-button "Cancel" #'efrit-agent-cancel "Cancel the session")))
-    (insert (make-string (max 1 (- 58 (current-column))) ? ))
-    (insert (propertize (concat v-char "\n") 'face 'efrit-agent-header))
-    (put-text-property start (point) 'efrit-agent-status-line t)))
-
-(defun efrit-agent--refresh-status-line ()
-  "Rewrite the boxed Status: line in place, if one is rendered.
-Used for status changes during/after a session so the incrementally
-rendered conversation is preserved; the legacy full render erased it
-\(ef-yqv)."
-  (when-let* ((anchor (text-property-any (point-min) (point-max)
-                                         'efrit-agent-status-line t)))
-    (efrit-agent--with-render
-      (goto-char anchor)
-      ;; Replace the whole physical line: in-place edits (elapsed
-      ;; ticks, padding) can split the property span mid-line
-      (let ((start (line-beginning-position))
-            (end (min (point-max) (1+ (line-end-position)))))
-        (delete-region start end)
-        (goto-char start)
-        (efrit-agent--render-status-line)))))
-
 ;;; Public API
 
 ;;;###autoload
@@ -1368,10 +1311,7 @@ ACTIVITY is a plist with :type, :timestamp, and type-specific fields."
           (setq activity (plist-put activity :id (format "act-%d" (length efrit-agent--activities)))))
         ;; Append to end of list (O(1) with nconc when keeping tail pointer,
         ;; but for simplicity we use nconc which is O(n) but only traverses once)
-        (setq efrit-agent--activities (nconc efrit-agent--activities (list activity)))
-        ;; In-place status update only: a full render here erased the
-        ;; conversation region (ef-yqv)
-        (efrit-agent--refresh-status-line)))))
+        (setq efrit-agent--activities (nconc efrit-agent--activities (list activity)))))))
 
 (defun efrit-agent-set-status (status &optional buffer)
   "Set the session STATUS in BUFFER.
@@ -1462,8 +1402,6 @@ is rendered in the conversation (ef-ter)."
                                        reason)
                                'face 'efrit-agent-error)))
                  "\n"))
-        ;; Update the boxed Status: line in place
-        (efrit-agent--refresh-status-line)
         (force-mode-line-update)))
     ;; The outcome must reach the user even if the buffer is buried
     (cond (interrupted (message "Efrit session interrupted"))

@@ -9,9 +9,12 @@
 ;; attic/test/test-efrit-agent-legacy-renderer.el.
 ;;
 ;; `efrit-agent--render-status-line' and `efrit-agent--refresh-status-line'
-;; stayed in lisp/interfaces/efrit-agent.el: the second has live callers
-;; (cancel, resume, end-session), and finds nothing to rewrite in the
-;; incremental layout.
+;; followed on 2026-12-15 (fixer X, after K's note): the second had five
+;; callers (cancel, resume, refresh, add-activity, end-session) but no
+;; line to rewrite in the incremental layout, so each call was one
+;; `text-property-any' scan over the whole buffer that found nothing.
+;; They are at the end of this file; `efrit-agent--render-header' calls
+;; the first.
 ;;
 ;; To use this file again, load it after efrit-agent; it reads the
 ;; buffer-local state of efrit-agent-core (`efrit-agent--status',
@@ -313,6 +316,58 @@ Shows pending question from Claude with options if available."
 
       ;; Input prompt
       (insert (propertize "> " 'face 'efrit-agent-input-prompt)))))
+
+;;; Status line (the boxed Status: line, rewritten in place)
+
+(defun efrit-agent--render-status-line ()
+  "Insert the boxed Status: line at point.
+The whole line carries the `efrit-agent-status-line' text property so
+`efrit-agent--refresh-status-line' can rewrite it in place without a
+destructive full-buffer render."
+  (let ((v-char (efrit-agent--char 'box-vertical))
+        (start (point)))
+    (insert (propertize v-char 'face 'efrit-agent-header))
+    (insert " Status: ")
+    (insert (efrit-agent--status-string))
+    ;; Mark elapsed time position for efficient partial updates
+    (let ((elapsed-start (point)))
+      (insert (format " (%s)" (efrit-agent--format-elapsed)))
+      (put-text-property elapsed-start (point) 'efrit-agent-elapsed t))
+    ;; Show tool call count
+    (let ((tool-count (length (cl-remove-if-not
+                               (lambda (a) (eq (plist-get a :type) 'tool))
+                               efrit-agent--activities))))
+      (when (> tool-count 0)
+        (insert (propertize (format " [%d tools]" tool-count)
+                            'face 'efrit-agent-session-id))))
+    ;; Add action buttons for active sessions
+    (when (memq efrit-agent--status '(working paused waiting))
+      (insert "  ")
+      (if (eq efrit-agent--status 'paused)
+          (insert (efrit-agent--make-button "Resume" #'efrit-agent-resume "Resume the paused session"))
+        (insert (efrit-agent--make-button "Pause" #'efrit-agent-pause "Pause the session")))
+      (insert " ")
+      (insert (efrit-agent--make-button "Cancel" #'efrit-agent-cancel "Cancel the session")))
+    (insert (make-string (max 1 (- 58 (current-column))) ? ))
+    (insert (propertize (concat v-char "\n") 'face 'efrit-agent-header))
+    (put-text-property start (point) 'efrit-agent-status-line t)))
+
+(defun efrit-agent--refresh-status-line ()
+  "Rewrite the boxed Status: line in place, if one is rendered.
+Used for status changes during/after a session so the incrementally
+rendered conversation is preserved; the legacy full render erased it
+\(ef-yqv)."
+  (when-let* ((anchor (text-property-any (point-min) (point-max)
+                                         'efrit-agent-status-line t)))
+    (efrit-agent--with-render
+      (goto-char anchor)
+      ;; Replace the whole physical line: in-place edits (elapsed
+      ;; ticks, padding) can split the property span mid-line
+      (let ((start (line-beginning-position))
+            (end (min (point-max) (1+ (line-end-position)))))
+        (delete-region start end)
+        (goto-char start)
+        (efrit-agent--render-status-line)))))
 
 (provide 'efrit-agent-legacy-renderer)
 ;;; efrit-agent-legacy-renderer.el ends here

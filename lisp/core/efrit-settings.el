@@ -44,6 +44,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'subr-x)             ; string-trim on Emacs 28
 (require 'json)
 (require 'efrit-log)
 (require 'efrit-config)       ; efrit-data-directory
@@ -84,6 +85,17 @@ the next read from a turn asks as usual.  The doctor binds it around
 its checks: its rows offer the confirmation as a fix instead of
 opening it from inside the report.")
 
+(defun efrit-settings-confirm-suppressed-p ()
+  "Non-nil when an unconfirmed project file cannot be asked about now.
+Either `efrit-settings-confirm-inhibited' is bound (a report or a
+listing is reading) or another session's modal prompt is open
+\(`efrit-prompt-held-by-other-p': the question would wait on that
+menu's command loop and freeze it).  The one test the confirmation
+gate and the readers' caches share: such a read is not honoured, not
+remembered as declined and not cached, so the next read asks."
+  (or efrit-settings-confirm-inhibited
+      (efrit-prompt-held-by-other-p)))
+
 ;;; Cache: root -> hash table of section name -> parsed JSON value
 
 (defvar efrit-settings--cache (make-hash-table :test 'equal)
@@ -117,9 +129,9 @@ starts the file over with efrit's own sections."
          (sections (if honoured
                        (efrit-settings--read (efrit-settings-file root))
                      (make-hash-table :test 'equal))))
-    ;; a file nobody could be asked about now (`efrit-settings-confirm-inhibited')
+    ;; a file nobody could be asked about now (`efrit-settings-confirm-suppressed-p')
     ;; is not cached as empty: the next read, from a turn, asks
-    (unless (and (not honoured) efrit-settings-confirm-inhibited)
+    (unless (and (not honoured) (efrit-settings-confirm-suppressed-p))
       (puthash root sections efrit-settings--cache))
     sections))
 
@@ -209,6 +221,69 @@ the new, never a truncated file in between."
           (insert-file-contents-literally file)
           (buffer-string))
       (error nil))))
+
+;;; Ids in a file several Emacsen write
+;;
+;; Timers (efrit-timers) and notes (efrit-notes) each live in one JSON
+;; file that several Emacsen may write, and both merge by id.  An id
+;; taken as "the largest in the file plus one" is the same in two
+;; Emacsen that each add an entry before seeing the other's, and the
+;; merge then keeps one entry and drops the other.  So an id is a
+;; per-writer prefix plus a counter: the prefix is fixed once per Emacs
+;; process from its pid and start time, five base-36 characters, and
+;; the counter runs past every id this process minted or holds with
+;; that prefix.  A note reads `#k3x9a-7'.  Ids written before this
+;; scheme are plain digits: they load as the strings "5" and stay
+;; valid, compared with `equal' and never renumbered.
+
+(defconst efrit-shared-id-prefix-length 5
+  "Base-36 characters in a writer prefix: 36^5 is sixty million writers.")
+
+(defun efrit-shared-id--base36 (n width)
+  "N as WIDTH base-36 digits, the most significant first."
+  (let ((digits "0123456789abcdefghijklmnopqrstuvwxyz") (out nil))
+    (dotimes (_ width)
+      (push (aref digits (% n 36)) out)
+      (setq n (/ n 36)))
+    (concat out)))
+
+(defun efrit-shared-id--make-prefix ()
+  "A writer prefix for this Emacs process, from its pid and start time."
+  (efrit-shared-id--base36
+   (% (logxor (* (emacs-pid) 2654435761)
+              (floor (float-time (or before-init-time (current-time)))))
+      (expt 36 efrit-shared-id-prefix-length))
+   efrit-shared-id-prefix-length))
+
+(defvar efrit-shared-id-prefix (efrit-shared-id--make-prefix)
+  "This Emacs process's part of every timer and note id it mints.
+Fixed for the life of the process: a reload keeps it, and the
+counters it is paired with run on, so ids stay unique.")
+
+(defun efrit-shared-id-new (counter)
+  "The id of the entry numbered COUNTER by this writer."
+  (format "%s-%d" efrit-shared-id-prefix counter))
+
+(defun efrit-shared-id-floor (ids)
+  "The largest counter among IDS that carry this writer's prefix, else 0.
+A new counter starts past it, so a reload or a second Emacs that
+happens to share the prefix does not mint an id the file holds."
+  (let ((prefix (concat efrit-shared-id-prefix "-")) (floor 0))
+    (dolist (id ids floor)
+      (when (and (stringp id) (string-prefix-p prefix id))
+        (setq floor (max floor (string-to-number (substring id (length prefix)))))))))
+
+(defun efrit-shared-id-normalize (value)
+  "VALUE, an id as a tool or the user wrote it, as the string the store holds; nil when it is none.
+A number (an old plain id, or one the model sent as a number) is its
+integer digits; a string loses surrounding blanks and a leading `#'."
+  (cond ((integerp value) (number-to-string value))
+        ((floatp value) (number-to-string (truncate value)))
+        ((stringp value)
+         (let ((s (string-trim value)))
+           (when (string-prefix-p "#" s) (setq s (substring s 1)))
+           (and (not (string-empty-p s)) s)))
+        (t nil)))
 
 (defun efrit-settings--write (root sections)
   "Write SECTIONS for ROOT (mode 0600); delete the file when empty.
@@ -323,21 +398,34 @@ sandbox's default grants for whoever opens the checkout."
                (efrit-settings--registry-roots))
        t))
 
-(defun efrit-settings-trust-project (root)
-  "Honour ROOT's `.efrit/' files from now on: register ROOT and record the files present.
-Read the files before this: the review and sandbox sections, the
+(defun efrit-settings-trust-project (root &optional confirm)
+  "Honour ROOT's `.efrit/' files from now on: register ROOT, then confirm or record the files present.
+With CONFIRM non-nil (the interactive call, the doctor's button) each
+file present goes through the confirmation prompt, which shows it
+\(`efrit-settings-confirm-project-file'), and only the files the user
+accepts are recorded; with nobody to ask (no
+`efrit-settings-confirm-function', or `noninteractive') that gate
+records nothing and says so.  From Lisp with CONFIRM nil (tests, the
+drive, the live harness) the files are recorded as they are now: read
+them before such a call, since the review and sandbox sections, the
 grants and the tool definitions decide what runs without a prompt in
-that project.  The content as it is now is what gets confirmed; a
-later change asks again."
+that project.  A later change asks again.  Returns the names of the
+files recorded."
   (interactive (list (read-directory-name
                       "Trust the .efrit files of project: "
-                      (or (ignore-errors (efrit-settings-project-root)) default-directory))))
+                      (or (ignore-errors (efrit-settings-project-root)) default-directory))
+                     t))
   (efrit-settings-register-project root)
-  (dolist (name efrit-settings-project-file-names)
-    (when (file-exists-p (efrit-settings-project-file root name))
-      (efrit-settings-record-file root name)))
-  (efrit-settings-forget root)
-  (efrit-settings--sections root))
+  (let ((recorded nil))
+    (dolist (name efrit-settings-project-file-names)
+      (when (and (file-exists-p (efrit-settings-project-file root name))
+                 (if confirm
+                     (efrit-settings-confirm-project-file root name)
+                   (efrit-settings-record-file root name)))
+        (push name recorded)))
+    (efrit-settings-forget root)
+    (efrit-settings--sections root)
+    (nreverse recorded)))
 
 (defun efrit-settings-register-project (root)
   "Record ROOT in the project registry (moved to the front if present)."
@@ -452,8 +540,13 @@ confirmed, or none was recorded) or `confirmed'."
 The same content is asked about once per session: a refusal, or an
 Emacs with nobody to ask (no `efrit-settings-confirm-function', or
 batch), is remembered in `efrit-settings--declined' and noted once.
-The bytes hashed before the question are the bytes recorded after a
-yes: a file rewritten while the prompt was up is asked about again."
+While nobody can be asked (`efrit-settings-confirm-suppressed-p': a
+report or listing is reading, or another session's modal prompt is
+open and the question would wait on that menu's command loop and
+freeze it) nothing is asked and nothing is remembered: the file is not
+honoured for this read and the next read asks.  The bytes hashed
+before the question are the bytes recorded after a yes: a file
+rewritten while the prompt was up is asked about again."
   (let* ((file (efrit-settings-project-file root name))
          (bytes (efrit-settings-read-bytes file))
          (new (and bytes (secure-hash 'sha256 bytes)))
@@ -463,8 +556,13 @@ yes: a file rewritten while the prompt was up is asked about again."
     (cond
      ((null new) nil)
      ((member key efrit-settings--declined) nil)
-     (efrit-settings-confirm-inhibited
-      (efrit-log 'debug "settings: %s unconfirmed, not asked now (a report or listing is reading it)" shown)
+     ((efrit-settings-confirm-suppressed-p)
+      ;; quiet under a report (it reads every file on every run), a
+      ;; line in the log when a turn's read went unanswered
+      (if efrit-settings-confirm-inhibited
+          (efrit-log 'debug "settings: %s unconfirmed, not asked now (a report or listing is reading it)" shown)
+        (efrit-log 'info "settings: %s unconfirmed, not asked now (another session's prompt is open); not honoured for this read"
+                   shown))
       nil)
      ((or noninteractive (null efrit-settings-confirm-function))
       (push key efrit-settings--declined)

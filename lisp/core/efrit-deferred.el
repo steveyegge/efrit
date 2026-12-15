@@ -44,6 +44,16 @@
 ;; result the model reads, the note and the question say the right
 ;; thing.
 ;;
+;; A record also says what the user's allow does (`on-allow').  For a
+;; sandbox request it makes the one-time grant and the replay passes
+;; on it (`grant').  For a call whose own prompt could not open
+;; because another session's was up (define_tool's per-definition
+;; approval, confirm_action, the diff preview) the allow only runs
+;; the call again, and the call asks as it would have (`ask'): the
+;; user's answer to the deferred question is "ask me now" or "skip
+;; it", never an approval in place of the real prompt.  Such a record
+;; may have no capability at all (a question is not an access).
+;;
 ;; Only a loop whose adapter can leave a turn `waiting' defers
 ;; (`efrit-deferred-supported'); the one-shot efrit-do loop denies as
 ;; before, since nobody would come back to answer it.
@@ -84,6 +94,16 @@ DESCRIPTION is the request in the sandbox's words."
   (format (if (eq why 'prompt-busy) efrit-deferred-tool-result-prompt-busy efrit-deferred-tool-result)
           description))
 
+(defconst efrit-deferred-question-result-prompt-busy
+  "the user is answering another session's prompt, so %s could not ask them now; the turn pauses until the user answers, and this call runs again if they allow it. Do nothing more now."
+  "The tool result text (after `efrit-deferred-prefix') for a call whose own question waits; %s is the tool.")
+
+(defun efrit-deferred-question-result-text (tool)
+  "The tool result text (after `efrit-deferred-prefix') for TOOL's question kept for the user.
+For a record with no capability (`efrit-sandbox-defer-question'): the
+call asked nothing of the sandbox, it could not put its question."
+  (format efrit-deferred-question-result-prompt-busy (or tool "the tool")))
+
 (defconst efrit-deferred-skipped-result
   "Error not run: an earlier call in this batch waits for the user's permission; it runs when they allow that, and is not run if they deny it."
   "The tool result for the calls after a deferred one in the same batch.")
@@ -94,7 +114,23 @@ DESCRIPTION is the request in the sandbox's words."
 
 (defconst efrit-deferred-options
   '("Allow it once and go on" "Deny it and go on" "Stop here")
-  "What the user is offered when they come back.")
+  "What the user is offered when they come back to a deferred sandbox request.")
+
+(defconst efrit-deferred-ask-options
+  '("Ask me now and go on" "Skip it and go on" "Stop here")
+  "What the user is offered for a deferred call that asks its own question.
+The first option runs the call again, which puts its question as it
+would have (`on-allow' `ask'); nothing is granted by this answer.")
+
+(defconst efrit-deferred-question-skipped-result
+  "Error not asked: the user chose not to be asked by %s now; it was skipped and nothing was run. Do not retry it. Continue the task without it if you can; otherwise say what you need and stop."
+  "The tool result a skipped question's call reads after the user's \"skip it\"; %s is the tool.")
+
+(defun efrit-deferred-options-for (deferred)
+  "The options the user is offered for DEFERRED, by what its allow does."
+  (if (eq (efrit-deferred-on-allow deferred) 'ask)
+      efrit-deferred-ask-options
+    efrit-deferred-options))
 
 (defvar efrit-deferred--pending (make-hash-table :test 'equal)
   "Session id -> the deferred request of the running tool round, or nil.
@@ -107,35 +143,49 @@ Let-bound by `efrit-loop-execute-tools' from the adapter's
 `handles-waiting-p'; the sandbox defers only then.")
 
 (cl-defstruct (efrit-deferred (:constructor efrit-deferred-create) (:copier nil))
-  cap target tool detail        ; the request
+  cap target tool detail        ; the request; CAP nil for a question that asks for no access
   uses                          ; the batch: list of (TOOL-ID NAME INPUT-ALIST)
   tool-id                       ; the call that deferred
   ;; why it was kept: `away' (prompts answered by policy, nobody
   ;; here) or `prompt-busy' (another session's prompt is open).  For
   ;; the texts written at the pause; the session file does not keep
   ;; it, so a record read back from the file has nil here
-  why)
+  why
+  ;; what the user's allow does before the replay: `grant' makes the
+  ;; one-time grant on TARGET (a sandbox request); `ask' grants
+  ;; nothing, the replayed call puts its own question to the user
+  (on-allow 'grant))
 
 (defun efrit-deferred-wanted-p ()
   "Non-nil when a request that would be denied unattended is deferred instead."
   (and efrit-deferred-enabled efrit-deferred-supported))
 
-(defun efrit-deferred-note (session-id cap target tool detail &optional why)
+(defun efrit-deferred-note (session-id cap target tool detail &optional why on-allow)
   "Remember that TOOL's request for CAP on TARGET (DETAIL) deferred in SESSION-ID's round.
 WHY is `away' (the default: nobody is here) or `prompt-busy' (another
-session's prompt is open); the note in the agent buffer says which."
-  (let ((why (or why 'away)))
-    (puthash session-id (efrit-deferred-create :cap cap :target target :tool tool :detail detail :why why)
+session's prompt is open); the note in the agent buffer says which.
+ON-ALLOW is `grant' (the default: the user's allow makes a one-time
+grant on TARGET) or `ask' (the allow only runs TOOL again and TOOL
+asks its own question then).  A CAP of nil is a question that asks
+for no access: ON-ALLOW must be `ask' and TARGET is nil."
+  (let ((why (or why 'away))
+        (on-allow (or on-allow 'grant)))
+    (when (and (null cap) (not (eq on-allow 'ask)))
+      (error "efrit-deferred-note: a question with no capability cannot be granted (%s)" tool))
+    (puthash session-id (efrit-deferred-create :cap cap :target target :tool tool :detail detail
+                                               :why why :on-allow on-allow)
              efrit-deferred--pending)
-    (efrit-log 'info "deferred %s: %s on %s (%s) waits for the user (%s)" session-id cap target tool why)
+    (efrit-log 'info "deferred %s: %s (%s) waits for the user (%s, on allow: %s)" session-id
+               (if cap (format "%s on %s" cap target) "a question") tool why on-allow)
     (efrit-publish 'note `((:session-id . ,session-id) (:kind . sandbox) (:face . warning)
                            (:text . ,(format "⛨ %s: %s; the turn will pause for you"
                                              (or tool "a tool")
-                                             (if (eq why 'prompt-busy)
-                                                 (format "another session's prompt is open, so %s waits its turn"
-                                                         (efrit-deferred-describe cap target))
-                                               (format "nobody is here to grant %s"
-                                                       (efrit-deferred-describe cap target)))))))))
+                                             (cond
+                                              ((eq why 'prompt-busy)
+                                               (format "another session's prompt is open, so %s waits its turn"
+                                                       (if cap (efrit-deferred-describe cap target) "its question")))
+                                              (cap (format "nobody is here to grant %s" (efrit-deferred-describe cap target)))
+                                              (t "nobody is here to answer its question"))))))))
 
 (defun efrit-deferred-take (session-id)
   "The request deferred in SESSION-ID's round, cleared; or nil."
@@ -208,13 +258,16 @@ The calls before it ran and keep their results."
               "While another session's prompt was open"
             "While you were away")
           (or (efrit-deferred-tool deferred) "a tool")
-          (efrit-deferred-describe (efrit-deferred-cap deferred) (efrit-deferred-target deferred))
+          (if (efrit-deferred-cap deferred)
+              (efrit-deferred-describe (efrit-deferred-cap deferred) (efrit-deferred-target deferred))
+            "put a question to you")
           (if (efrit-deferred-detail deferred)
               (format " (%s)" (truncate-string-to-width (efrit-deferred-detail deferred) 200 nil nil "…"))
             "")
-          (if (eq (efrit-deferred-why deferred) 'prompt-busy)
-              "It could not ask you then"
-            "Nobody could grant it")))
+          (cond
+           ((eq (efrit-deferred-why deferred) 'prompt-busy) "It could not ask you then")
+           ((efrit-deferred-cap deferred) "Nobody could grant it")
+           (t "Nobody could answer it"))))
 
 (defun efrit-deferred-target-json (target)
   "TARGET as a JSON-safe value that `efrit-deferred-target-from-json' turns back.
@@ -254,24 +307,35 @@ capability.  The caller denies on nil."
    (t nil)))
 
 (defun efrit-deferred-meta (deferred)
-  "The pending-question meta plist for DEFERRED, JSON-safe for the session file."
+  "The pending-question meta plist for DEFERRED, JSON-safe for the session file.
+A question with no capability has :cap nil; :on-allow is the slot's
+name as a string (\"grant\" or \"ask\")."
   (list :kind 'permission
-        :cap (symbol-name (efrit-deferred-cap deferred))
+        :cap (and (efrit-deferred-cap deferred) (symbol-name (efrit-deferred-cap deferred)))
         :target (efrit-deferred-target-json (efrit-deferred-target deferred))
         :tool (efrit-deferred-tool deferred)
         :detail (efrit-deferred-detail deferred)
         :tool-id (efrit-deferred-tool-id deferred)
-        :uses (efrit-deferred-uses deferred)))
+        :uses (efrit-deferred-uses deferred)
+        :on-allow (symbol-name (efrit-deferred-on-allow deferred))))
 
 (defun efrit-deferred-from-meta (meta)
-  "The `efrit-deferred' a pending-question META (`efrit-deferred-meta') describes, or nil."
+  "The `efrit-deferred' a pending-question META (`efrit-deferred-meta') describes, or nil.
+A META without :on-allow was written before the slot existed, by a
+sandbox request: it reads as `grant'.  Any value but \"grant\" or
+\"ask\" reads as `ask', which grants nothing."
   (when (eq (plist-get meta :kind) 'permission)
-    (efrit-deferred-create
-     :cap (intern (format "%s" (plist-get meta :cap)))
-     :target (efrit-deferred-target-from-json (plist-get meta :target))
-     :tool (plist-get meta :tool) :detail (plist-get meta :detail)
-     :tool-id (plist-get meta :tool-id)
-     :uses (mapcar (lambda (u) (list (nth 0 u) (nth 1 u) (nth 2 u))) (plist-get meta :uses)))))
+    (let ((cap (plist-get meta :cap))
+          (on-allow (plist-get meta :on-allow)))
+      (efrit-deferred-create
+       :cap (and cap (intern (format "%s" cap)))
+       :target (efrit-deferred-target-from-json (plist-get meta :target))
+       :tool (plist-get meta :tool) :detail (plist-get meta :detail)
+       :tool-id (plist-get meta :tool-id)
+       :uses (mapcar (lambda (u) (list (nth 0 u) (nth 1 u) (nth 2 u))) (plist-get meta :uses))
+       :on-allow (cond ((null on-allow) 'grant)
+                       ((equal (format "%s" on-allow) "grant") 'grant)
+                       (t 'ask))))))
 
 (defun efrit-deferred-content (deferred)
   "The part of DEFERRED's batch to run again, as a content vector of tool_use blocks."
@@ -286,16 +350,20 @@ capability.  The caller denies on nil."
 
 (defun efrit-deferred-answer-kind (answer)
   "What the user's ANSWER to the deferred question means: `allow', `deny' or `stop'.
-The three options, or one plain word (allow, yes, once, grant; deny,
-no; stop, abort), nothing looser: a sentence typed into the waiting
-session that happens to start with \"y\" (\"you must not…\") must
-not grant.  Anything else is a denial."
+The three options (of either set, `efrit-deferred-options' or
+`efrit-deferred-ask-options'), or one plain word (allow, yes, once,
+grant, ask; deny, no, skip; stop, abort), nothing looser: a sentence
+typed into the waiting session that happens to start with \"y\"
+\(\"you must not…\") must not grant.  Anything else is a denial.  For
+a record whose allow only asks again, `allow' means \"ask me now\"."
   (let ((a (downcase (string-trim (or answer "")))))
     (cond
      ((or (equal a (downcase (nth 0 efrit-deferred-options)))
-          (member a '("allow" "yes" "y" "once" "grant" "ok")))
+          (equal a (downcase (nth 0 efrit-deferred-ask-options)))
+          (member a '("allow" "yes" "y" "once" "grant" "ok" "ask")))
       'allow)
      ((or (equal a (downcase (nth 2 efrit-deferred-options)))
+          (equal a (downcase (nth 2 efrit-deferred-ask-options)))
           (member a '("stop" "abort" "cancel")))
       'stop)
      (t 'deny))))

@@ -195,6 +195,9 @@ Returns the session ID."
          (efrit-loop-stall-reset session-id)
          (efrit-guard-reset session-id)
          (efrit-lookback-reset session-id)
+         ;; a new turn never inherits a limit question an earlier one
+         ;; paused on (an input that was not routed as its answer)
+         (efrit-loop-limits-forget session-id)
          ;; result ids continue from where the history left them
          (efrit-provenance-begin-turn session-id (efrit-repl-session-api-messages session))
          (efrit-diagnostics-baseline-begin-turn)
@@ -334,6 +337,28 @@ the input as a fresh turn only if it was not one of the options."
                                        (:stop-reason . "interrupted")))
        (efrit-repl-loop--end-turn session "interrupted")
        'aborted))))
+
+(defun efrit-repl-loop-resume-after-limits-answer (session answer)
+  "Act on ANSWER to the limit question SESSION's turn paused on.
+The raise (or the stop) is applied and the paused iteration runs
+again: a raised limit lets the next request go out, a stop ends the
+turn at the limit as the menu's `n' would.  Returns `resumed' or
+`stopped', or nil when no limit question was pending or the turn's
+loop entry is gone (cancelled meanwhile): the caller then treats
+ANSWER as a new input."
+  (let ((session-id (efrit-repl-session-id session)))
+    (cond
+     ((not (efrit-loop-limits-paused-p session-id)) nil)
+     ((not (gethash session-id efrit-repl-loop--active))
+      (efrit-loop-limits-forget session-id)
+      nil)
+     (t
+      (let ((raised (efrit-loop-answer-limits session efrit-repl-loop--adapter answer)))
+        (efrit-repl-session-set-status session 'working)
+        (efrit-publish 'status `((:session-id . ,session-id) (:status . working)))
+        (efrit-repl-loop--with-session
+         session (lambda () (efrit-loop-continue-iteration session efrit-repl-loop--adapter)))
+        (if raised 'resumed 'stopped))))))
 
 (defun efrit-repl-loop--deliver-steering (session)
   "Fold SESSION's pending steering into the message the model reads next.

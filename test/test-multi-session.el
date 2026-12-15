@@ -91,8 +91,7 @@ buffer of the event's session, not in the default agent buffer."
       (with-current-buffer a
         (setq efrit-agent--status 'working)
         (efrit-repl-session-set-status efrit-agent--repl-session 'working)
-        (cl-letf (((symbol-function 'efrit-session-active) (lambda () nil))
-                  ((symbol-function 'efrit-agent--refresh-status-line) #'ignore))
+        (cl-letf (((symbol-function 'efrit-session-active) (lambda () nil)))
           (efrit-agent-cancel)))
       (should (efrit-api-stream-cancelled sa))
       (should-not (efrit-api-stream-cancelled sb))

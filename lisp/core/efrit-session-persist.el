@@ -92,7 +92,10 @@
 (defun efrit-session-persist--deferred-json (session)
   "SESSION's deferred-permission question as a JSON object, or an empty one.
 The pending question is (QUESTION OPTIONS TIME META); only one whose
-META is `efrit-deferred-meta' shaped (kind permission) is kept."
+META is `efrit-deferred-meta' shaped (kind permission) is kept.
+\"on_allow\" is the meta's :on-allow string; a meta without one
+\(written before the slot existed) is a sandbox request, whose allow
+grants, as `efrit-deferred-from-meta' reads a missing key."
   (let* ((pending (efrit-repl-session-pending-question session))
          (meta (nth 3 pending)))
     (if (and pending (eq (plist-get meta :kind) 'permission))
@@ -103,6 +106,7 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
               (cons "tool" (plist-get meta :tool))
               (cons "detail" (or (plist-get meta :detail) ""))
               (cons "tool_id" (plist-get meta :tool-id))
+              (cons "on_allow" (or (plist-get meta :on-allow) "grant"))
               (cons "uses" (vconcat (mapcar (lambda (u)
                                               (list (cons "id" (nth 0 u)) (cons "name" (nth 1 u))
                                                     (cons "input" (or (nth 2 u) (make-hash-table :test 'equal)))))
@@ -110,7 +114,9 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
       (make-hash-table :test 'equal))))
 
 (defun efrit-session-persist--deferred-pending (data)
-  "The pending question a saved \"deferred\" object DATA describes, or nil."
+  "The pending question a saved \"deferred\" object DATA describes, or nil.
+The meta's :on-allow is the file's \"on_allow\" as it is (nil when the
+file has none): `efrit-deferred-from-meta' decides what it means."
   (when (and (consp data) (cdr (assoc "question" data)))
     (list (cdr (assoc "question" data))
           (append (cdr (assoc "options" data)) nil)
@@ -122,6 +128,7 @@ META is `efrit-deferred-meta' shaped (kind permission) is kept."
                 :tool (cdr (assoc "tool" data))
                 :detail (let ((d (cdr (assoc "detail" data)))) (and (stringp d) (not (string-empty-p d)) d))
                 :tool-id (cdr (assoc "tool_id" data))
+                :on-allow (cdr (assoc "on_allow" data))
                 :uses (mapcar (lambda (u)
                                 (list (cdr (assoc "id" u)) (cdr (assoc "name" u))
                                       ;; `{}' reads as nil; the tool gets an object

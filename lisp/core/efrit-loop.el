@@ -134,6 +134,9 @@ the user where the session type supports it."
   ;; same checkout.
   (efrit-limits-reset-once (efrit-limits-project-root)
                            (funcall (efrit-loop-adapter-id-fn adapter) session))
+  ;; a turn that ends while paused on a limit question (a cancel)
+  ;; must not hand its stop answer to the next turn
+  (efrit-loop-limits-forget (funcall (efrit-loop-adapter-id-fn adapter) session))
   (when (fboundp 'efrit-reconnect-reset)
     (efrit-reconnect-reset (funcall (efrit-loop-adapter-id-fn adapter) session)))
   (efrit-publish 'turn-complete
@@ -166,26 +169,39 @@ the next API request."
              (elapsed (funcall (efrit-loop-adapter-elapsed-fn adapter) session))
              (max-iterations (efrit-limits-effective
                               'max-iterations
-                              (funcall (efrit-loop-adapter-max-iterations-fn adapter)))))
+                              (funcall (efrit-loop-adapter-max-iterations-fn adapter))))
+             ;; the limit question could not open (another session's
+             ;; prompt is up) and the turn paused on it instead: the
+             ;; answer re-enters here (`efrit-loop-answer-limits')
+             (paused nil))
         ;; At the cap, ask before giving up: a long task is not a
         ;; runaway loop.  A raise (once / session / project) changes
         ;; the effective limit and the check below then passes.
         (when (and (> max-iterations 0) (>= iteration-count max-iterations))
-          (when-let* ((raised (efrit-limits-ask-to-raise 'max-iterations max-iterations)))
-            (efrit-log 'info "%s %s: iteration limit raised to %d" name session-id raised)
-            (setq max-iterations raised)))
+          (let ((raised (efrit-loop--limit-reached session adapter 'max-iterations max-iterations nil)))
+            (cond
+             ((eq raised 'paused) (setq paused t))
+             (raised
+              (efrit-log 'info "%s %s: iteration limit raised to %d" name session-id raised)
+              (setq max-iterations raised)))))
         ;; The wall clock asks the same way (2026-10-01: a hard stop at
         ;; 300 s ended turns that were making progress).  It is read
         ;; between iterations only, so one long tool can carry the turn
         ;; past the limit by more than a step: the raise counts from the
         ;; time used, or "continue" ended the turn at once (0.22.2:
         ;; 5775 s used, raised to 3600, stopped)
-        (when (and timeout (> timeout 0) elapsed (>= elapsed timeout))
-          (when-let* ((raised (efrit-limits-ask-to-raise
-                               'session-timeout (max timeout (ceiling elapsed)) nil timeout)))
-            (efrit-log 'info "%s %s: time limit raised to %d s" name session-id raised)
-            (setq timeout raised)))
+        (when (and (not paused) timeout (> timeout 0) elapsed (>= elapsed timeout))
+          (let ((raised (efrit-loop--limit-reached session adapter 'session-timeout
+                                                   (max timeout (ceiling elapsed)) timeout)))
+            (cond
+             ((eq raised 'paused) (setq paused t))
+             (raised
+              (efrit-log 'info "%s %s: time limit raised to %d s" name session-id raised)
+              (setq timeout raised)))))
         (cond
+         ;; the turn waits for the user's answer to the limit question;
+         ;; the loop entry stays, the answer comes back through here
+         (paused nil)
          ;; Wall-clock timeout (ef-5o5).  Checked between iterations,
          ;; so an in-flight API call still completes before the stop.
          ((and timeout (> timeout 0) elapsed (>= elapsed timeout))
@@ -428,6 +444,107 @@ user's key (or unattended mode) answers it."
      (t (efrit-reconnect-reset session-id)
         (efrit-loop--finish session adapter "api-error"
                             (format "the connection to the model failed repeatedly: %s" error))))))
+
+;;; A limit reached while another session's prompt is open
+;;
+;; The limits menu is a modal prompt; while another session's is up
+;; it cannot open, and `efrit-limits-ask-to-raise' would wait for
+;; that prompt on its own command loop (the iteration runs from the
+;; API callback, a timer inside the other menu's recursive edit) and
+;; freeze it.  A loop that can pause its turn asks through the agent
+;; buffer instead, the way the connection question does: the turn
+;; ends waiting-for-user with a pending question of kind `limits', the
+;; loop entry stays, and the answer applies the raise (or not) and
+;; re-enters `efrit-loop-continue-iteration'.  The question is kept
+;; here per session, so the answer needs only the session.  A loop
+;; that cannot pause waits as before.
+
+(defvar efrit-loop--limits-paused (make-hash-table :test 'equal)
+  "Session id -> plist (:name :current :limit :root :options :paused-at) of the limit question its turn waits on.")
+
+(defvar efrit-loop--limits-stopped (make-hash-table :test 'equal)
+  "Session id -> the limit name the user answered \"stop\" to while paused.
+Read once by `efrit-loop--limit-reached' when the iteration runs
+again: the limit is still reached, and the user's answer stands in
+for the prompt.")
+
+(defun efrit-loop-limits-forget (session-id)
+  "Drop SESSION-ID's paused limit question and stop answer."
+  (remhash session-id efrit-loop--limits-paused)
+  (remhash session-id efrit-loop--limits-stopped))
+
+(add-hook 'efrit-session-forget-functions #'efrit-loop-limits-forget)
+
+(defun efrit-loop-limits-paused-p (session-id)
+  "Non-nil when SESSION-ID's turn waits on a limit question."
+  (and (gethash session-id efrit-loop--limits-paused) t))
+
+(defun efrit-loop--limit-reached (session adapter name current limit)
+  "Decide what happens at limit NAME, reached at CURRENT (LIMIT in force), for SESSION.
+Returns the new effective limit when the user raised it, nil when
+they stopped (or nothing can ask), or `paused' when the turn paused
+on the question (`efrit-loop--pause-on-limit').  The user's earlier
+\"stop\" to the paused question is read here, once, in place of a
+prompt: the limit is still reached when the iteration runs again."
+  (let ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session)))
+    (cond
+     ((eq (gethash session-id efrit-loop--limits-stopped) name)
+      (remhash session-id efrit-loop--limits-stopped)
+      nil)
+     ((and (efrit-limits-asks-p)
+           (efrit-prompt-held-by-other-p)
+           ;; a policy answer needs no menu: the prompt path answers it
+           (not (efrit-prompt-unattended-p))
+           (efrit-loop-adapter-handles-waiting-p adapter)
+           efrit-loop--mark-waiting-function)
+      (efrit-loop--pause-on-limit session adapter name current limit)
+      'paused)
+     (t (efrit-limits-ask-to-raise name current nil limit)))))
+
+(defun efrit-loop--pause-on-limit (session adapter name current limit)
+  "Pause SESSION's turn on the question for limit NAME reached at CURRENT (LIMIT in force).
+The question and its options go to the adapter's pending question
+and out as a `question' event of kind `limits'; the loop entry stays."
+  (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
+         (root (efrit-limits-project-root))
+         (question (efrit-limits-question name current root limit)))
+    (efrit-log 'info "%s %s: the %s limit is reached while another session's prompt is open; the turn pauses on the question"
+               (efrit-loop-adapter-name adapter) session-id name)
+    (puthash session-id (list :name name :current current :limit limit :root root
+                              :options (cdr question) :paused-at (float-time))
+             efrit-loop--limits-paused)
+    (when-let* ((fn (efrit-loop-adapter-set-pending-question-fn adapter)))
+      (funcall fn session (car question) (cdr question)
+               (list :kind 'limits :name name :current current :limit limit)))
+    (efrit-publish 'question `((:session-id . ,session-id) (:question . ,(car question))
+                               (:options . ,(cdr question)) (:kind . limits)))
+    (efrit-publish 'turn-complete `((:session-id . ,session-id) (:stop-reason . "waiting-for-user")))
+    (efrit-publish 'status `((:session-id . ,session-id) (:status . waiting)))
+    (funcall efrit-loop--mark-waiting-function session)))
+
+(defun efrit-loop-answer-limits (session adapter answer)
+  "Apply the user's ANSWER to the limit question SESSION's turn paused on.
+Returns the new effective limit, or nil when the user stopped; the
+caller re-enters `efrit-loop-continue-iteration' either way (a stop is
+read there and ends the turn at the limit).  The time the question
+waited is booked as the user's, not the turn's.  Nil as well, with
+nothing done, when no limit question is pending."
+  (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
+         (paused (gethash session-id efrit-loop--limits-paused)))
+    (when paused
+      (remhash session-id efrit-loop--limits-paused)
+      (efrit-loop--run-as-session
+       session adapter
+       (lambda ()
+         (cl-incf efrit-user-waiting-seconds (- (float-time) (plist-get paused :paused-at)))
+         (let ((raised (efrit-limits-answer (plist-get paused :name) (plist-get paused :current)
+                                            answer (plist-get paused :options)
+                                            (plist-get paused :root) (plist-get paused :limit))))
+           (efrit-log 'info "%s %s: limit question answered %S: %s" (efrit-loop-adapter-name adapter)
+                      session-id answer (if raised (format "raised to %d" raised) "stop"))
+           (unless raised
+             (puthash session-id (plist-get paused :name) efrit-loop--limits-stopped))
+           raised))))))
 
 
 
@@ -938,43 +1055,51 @@ restart with the session file), published for the agent buffer and
 any watcher, and the turn ends waiting-for-user."
   (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
          (question (efrit-deferred-question deferred))
-         (options efrit-deferred-options))
-    (efrit-log 'info "%s %s: pausing on a deferred permission (%s %s)"
+         (options (efrit-deferred-options-for deferred))
+         (cap (efrit-deferred-cap deferred)))
+    (efrit-log 'info "%s %s: pausing on a deferred %s (%s %s, on allow: %s)"
                (efrit-loop-adapter-name adapter) session-id
-               (efrit-deferred-cap deferred) (efrit-deferred-target deferred))
+               (if cap "permission" "question")
+               (or cap (efrit-deferred-tool deferred)) (efrit-deferred-target deferred)
+               (efrit-deferred-on-allow deferred))
     (when-let* ((fn (efrit-loop-adapter-set-pending-question-fn adapter)))
       (funcall fn session question options (efrit-deferred-meta deferred)))
     (efrit-publish 'question `((:session-id . ,session-id) (:question . ,question)
                                (:options . ,options) (:kind . permission)))
     (efrit-publish 'permission-deferred `((:session-id . ,session-id)
-                                          (:cap . ,(symbol-name (efrit-deferred-cap deferred)))
-                                          (:target . ,(format "%s" (efrit-deferred-target deferred)))
+                                          (:cap . ,(and cap (symbol-name cap)))
+                                          (:target . ,(and (efrit-deferred-target deferred)
+                                                           (format "%s" (efrit-deferred-target deferred))))
                                           (:tool . ,(efrit-deferred-tool deferred))))
     (efrit-loop--finish session adapter "waiting-for-user")))
 
 (defun efrit-loop-answer-deferred (session adapter deferred answer)
   "Act on the user's ANSWER to DEFERRED for SESSION: run the rest of the batch again, or not.
-`allow': a one-time grant for the exact request, then the deferred
-call and the ones after it run again through the adapter's execute
-function (the loop entry must exist); the calls before it ran already
-and keep their results.  `deny': the deferred call's result now reads
-as denied by the user and the skipped ones as not run; the loop goes
-on to the next request so the model reads them.  `stop': nothing runs
-and the results read as under `deny'; the caller ends the turn.
-Returns the kind of the answer."
+`allow': the deferred call and the ones after it run again through
+the adapter's execute function (the loop entry must exist); the calls
+before it ran already and keep their results.  When DEFERRED's
+`on-allow' is `grant', a one-time grant for the exact request comes
+first; when it is `ask', nothing is granted and the replayed call puts
+its own question to the user.  `deny': the deferred call's result now
+reads as denied (or, for a question, skipped) by the user and the
+skipped ones as not run; the loop goes on to the next request so the
+model reads them.  `stop': nothing runs and the results read as under
+`deny'; the caller ends the turn.  Returns the kind of the answer."
   (let* ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session))
-         (kind (efrit-deferred-answer-kind answer)))
+         (kind (efrit-deferred-answer-kind answer))
+         (grants (eq (efrit-deferred-on-allow deferred) 'grant)))
     ;; a target the session file could not describe (an older format,
     ;; a hand edit) cannot be granted as "the exact request the user
     ;; saw": the answer is read as a denial and the user is told
-    (when (and (eq kind 'allow) (null (efrit-deferred-target deferred)))
+    (when (and (eq kind 'allow) grants (null (efrit-deferred-target deferred)))
       (efrit-log 'warn "%s %s: deferred permission has no usable target; allow read as deny"
                  (efrit-loop-adapter-name adapter) session-id)
       (efrit-publish 'note `((:session-id . ,session-id) (:kind . sandbox) (:face . warning)
                              (:text . ,(format "⛨ %s: the deferred request's target could not be read back from the session; not granted, the call is denied"
                                                (or (efrit-deferred-tool deferred) "a tool")))))
       (setq kind 'deny))
-    (efrit-log 'info "%s %s: deferred permission answered %s" (efrit-loop-adapter-name adapter) session-id kind)
+    (efrit-log 'info "%s %s: deferred %s answered %s" (efrit-loop-adapter-name adapter) session-id
+               (if grants "permission" "question") kind)
     (efrit-publish 'permission-answered `((:session-id . ,session-id) (:answer . ,(symbol-name kind))
                                           (:tool . ,(efrit-deferred-tool deferred))))
     (pcase kind
@@ -982,10 +1107,11 @@ Returns the kind of the answer."
        (efrit-loop--run-as-session
         session adapter
         (lambda ()
-          (efrit-sandbox-grant (efrit-deferred-cap deferred) (efrit-deferred-target deferred) 'once)
-          (when (fboundp 'efrit-grant-history-record)
-            (ignore-errors (efrit-grant-history-record (efrit-deferred-cap deferred)
-                                                       (efrit-deferred-target deferred) 'once)))
+          (when grants
+            (efrit-sandbox-grant (efrit-deferred-cap deferred) (efrit-deferred-target deferred) 'once)
+            (when (fboundp 'efrit-grant-history-record)
+              (ignore-errors (efrit-grant-history-record (efrit-deferred-cap deferred)
+                                                         (efrit-deferred-target deferred) 'once))))
           (efrit-loop--set-replaying session-id t)
           (funcall (efrit-loop-adapter-execute-tools-fn adapter) session
                    (efrit-deferred-content deferred)))))
@@ -1003,14 +1129,19 @@ Returns the kind of the answer."
 
 (defun efrit-loop--rewrite-deferred-results (session adapter deferred)
   "In SESSION's history, make DEFERRED's call read as denied by the user and the skipped ones as not run.
-The rewrite keeps the `#N ' stamp each result carried, so the ids
-stay unique and the next turn continues after them."
-  (let ((denied (concat efrit-sandbox-denied-prefix
-                        (efrit-sandbox-denied-tool-result
-                         (efrit-sandbox-request-create
-                          :cap (efrit-deferred-cap deferred) :target (efrit-deferred-target deferred)
-                          :tool (efrit-deferred-tool deferred) :detail (efrit-deferred-detail deferred)
-                          :asked t)))))
+A call whose allow would only have asked again (`on-allow' `ask')
+reads as skipped, not denied: its own prompt was never answered.  The
+rewrite keeps the `#N ' stamp each result carried, so the ids stay
+unique and the next turn continues after them."
+  (let ((denied (if (eq (efrit-deferred-on-allow deferred) 'grant)
+                    (concat efrit-sandbox-denied-prefix
+                            (efrit-sandbox-denied-tool-result
+                             (efrit-sandbox-request-create
+                              :cap (efrit-deferred-cap deferred) :target (efrit-deferred-target deferred)
+                              :tool (efrit-deferred-tool deferred) :detail (efrit-deferred-detail deferred)
+                              :asked t)))
+                  (format efrit-deferred-question-skipped-result
+                          (or (efrit-deferred-tool deferred) "the tool")))))
     (dolist (use (efrit-deferred-uses-from deferred))
       (let ((id (car use)))
         (efrit-loop--rewrite-tool-result

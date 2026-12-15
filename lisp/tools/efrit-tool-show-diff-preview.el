@@ -25,6 +25,7 @@
 (require 'diff-mode)
 (require 'cl-lib)
 (require 'efrit-events)
+(require 'efrit-sandbox)   ; efrit-sandbox-defer-question
 
 ;;; Customization
 
@@ -600,55 +601,70 @@ Returns a standard tool response with:
       ;; session's: set before the gate, a waiting session's changes
       ;; replaced the live preview's, the user's `a' answered for both,
       ;; and the waiting session returned the other's decision as its
-      ;; own (0.35.19).
+      ;; own (0.35.19).  While another session's prompt is open the
+      ;; preview is not opened and not waited for (this call runs
+      ;; inside that prompt's command loop, where a wait freezes it;
+      ;; `efrit-prompt-when-busy'): under a loop that can pause the
+      ;; question is kept for the user and the call does not return
+      ;; (`efrit-sandbox-defer-question'); otherwise the result says
+      ;; the preview was not shown.
       (let* ((buffer nil)
              (result
-              (efrit-with-prompt-turn "the diff preview" nil
-                ;; Initialize state
-                (setq efrit-diff-preview--root (efrit-resolve-path-simple nil))
-                (setq efrit-diff-preview--changes changes)
-                (setq efrit-diff-preview--result nil)
-                (setq efrit-diff-preview--waiting t)
-                (setq efrit-diff-preview--apply-mode apply-mode-sym)
-                (setq efrit-diff-preview--selected-indices
-                      (when (eq apply-mode-sym 'selective)
-                        ;; In selective mode, start with all selected
-                        (number-sequence 0 (1- (length changes)))))
-                ;; Display the diff
-                (setq buffer (efrit-diff-preview--display changes description apply-mode-sym))
-                ;; a paired Emacs may approve or reject (efrit-sync); it sees
-                ;; the description and the files, not the diff itself
-                (efrit-prompt-register-answerer
-                 #'efrit-diff-preview--answer-remotely
-                 '((approve . "approve the changes") (reject . "reject the changes"))
-                 'preview
-                 (concat (or description "") "\n"
-                         (mapconcat (lambda (c) (format "  %s" (alist-get 'file c))) changes "\n")))
+              (condition-case nil
+                  (let ((efrit-prompt-when-busy 'signal))
+                    (efrit-with-prompt-turn "the diff preview" nil
+                      ;; Initialize state
+                      (setq efrit-diff-preview--root (efrit-resolve-path-simple nil))
+                      (setq efrit-diff-preview--changes changes)
+                      (setq efrit-diff-preview--result nil)
+                      (setq efrit-diff-preview--waiting t)
+                      (setq efrit-diff-preview--apply-mode apply-mode-sym)
+                      (setq efrit-diff-preview--selected-indices
+                            (when (eq apply-mode-sym 'selective)
+                              ;; In selective mode, start with all selected
+                              (number-sequence 0 (1- (length changes)))))
+                      ;; Display the diff
+                      (setq buffer (efrit-diff-preview--display changes description apply-mode-sym))
+                      ;; a paired Emacs may approve or reject (efrit-sync); it sees
+                      ;; the description and the files, not the diff itself
+                      (efrit-prompt-register-answerer
+                       #'efrit-diff-preview--answer-remotely
+                       '((approve . "approve the changes") (reject . "reject the changes"))
+                       'preview
+                       (concat (or description "") "\n"
+                               (mapconcat (lambda (c) (format "  %s" (alist-get 'file c))) changes "\n")))
 
-                ;; Wait for the user's decision in a `recursive-edit', the way
-                ;; the sandbox and limits menus do; the time does not count
-                ;; against the turn or the tool.  Until 0.12.16 this was a
-                ;; `sit-for' poll.  Tools run inside the API's process filter,
-                ;; where `inhibit-quit' is t and `sit-for' returns at once
-                ;; whenever input is pending: with a key typed, the loop spun
-                ;; without reading it, Emacs took no commands, and C-g did
-                ;; nothing (2026-10-16: "efrit locked up" at show_diff_preview).
-                ;; A recursive edit reads commands normally; a/y/r/n/s leave it.
-                ;; No timeout: nothing but the user answers a prompt (tzz,
-                ;; 2026-10-03).  A killed buffer is not an answer: shown again.
-                (efrit-with-user-waiting
-                  (let ((inhibit-quit nil))
-                    (while efrit-diff-preview--waiting
-                      (unless (get-buffer efrit-diff-preview-buffer-name)
-                        (efrit-log 'info "diff preview: buffer killed without a decision; showing it again")
-                        (setq buffer (efrit-diff-preview--display changes description apply-mode-sym)))
-                      (let ((efrit-diff-preview--depth (1+ (recursion-depth))))
-                        (condition-case nil
-                            (recursive-edit)
-                          ;; C-g at the preview is a rejection
-                          (quit (efrit-log 'info "diff preview: rejected with C-g")
-                                (efrit-diff-preview-reject)))))))
-                efrit-diff-preview--result)))
+                      ;; Wait for the user's decision in a `recursive-edit', the way
+                      ;; the sandbox and limits menus do; the time does not count
+                      ;; against the turn or the tool.  Until 0.12.16 this was a
+                      ;; `sit-for' poll.  Tools run inside the API's process filter,
+                      ;; where `inhibit-quit' is t and `sit-for' returns at once
+                      ;; whenever input is pending: with a key typed, the loop spun
+                      ;; without reading it, Emacs took no commands, and C-g did
+                      ;; nothing (2026-10-16: "efrit locked up" at show_diff_preview).
+                      ;; A recursive edit reads commands normally; a/y/r/n/s leave it.
+                      ;; No timeout: nothing but the user answers a prompt (tzz,
+                      ;; 2026-10-03).  A killed buffer is not an answer: shown again.
+                      (efrit-with-user-waiting
+                        (let ((inhibit-quit nil))
+                          (while efrit-diff-preview--waiting
+                            (unless (get-buffer efrit-diff-preview-buffer-name)
+                              (efrit-log 'info "diff preview: buffer killed without a decision; showing it again")
+                              (setq buffer (efrit-diff-preview--display changes description apply-mode-sym)))
+                            (let ((efrit-diff-preview--depth (1+ (recursion-depth))))
+                              (condition-case nil
+                                  (recursive-edit)
+                                ;; C-g at the preview is a rejection
+                                (quit (efrit-log 'info "diff preview: rejected with C-g")
+                                      (efrit-diff-preview-reject)))))))
+                      efrit-diff-preview--result))
+                (efrit-prompt-busy
+                 (efrit-sandbox-defer-question "show_diff_preview"
+                                               (or description (format "%d change(s)" (length changes))))
+                 'prompt-busy))))
+        (when (eq result 'prompt-busy)
+          (setq result `((approved . :json-false) (selected_changes . [])
+                         (reason . "not shown; another session's prompt is open and this turn cannot pause until it closes, so the user was not asked"))))
         ;; answered in the user's stead (unattended policy) with no
         ;; decision: a rejection
         (unless result

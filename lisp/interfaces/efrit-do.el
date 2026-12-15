@@ -608,6 +608,10 @@ compatibility only."
 (defun efrit-do--create-session-for-command (command)
   "Create and initialize an Efrit session for COMMAND.
 Returns the session object, ready for async loop execution."
+  ;; The persist hooks go in before the first command runs, not at its
+  ;; first context capture: an Emacs killed during the command then
+  ;; still writes its context.
+  (efrit-session-ensure)
   (let* ((session-id (format "efrit-do-%s-%04d" (format-time-string "%Y%m%d%H%M%S")
                              (cl-incf efrit-do--session-counter)))
          (session (efrit-session-create session-id command)))
