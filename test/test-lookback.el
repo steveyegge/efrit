@@ -77,9 +77,10 @@ it offered tools are kept in `prompts' and `tooled'."
     (should (equal "go on" (efrit-lookback-task-text (list (nth 2 msgs) '((role . "user") (content . "go on"))))))))
 
 (ert-deftest test-lookback-at-the-cap-asks-for-a-look-back-without-tools ()
-  "At the cap with nobody raising it, one more request goes out with no
-tools and the ROUND LIMIT section; `Status: finished' ends the turn
-as end_turn with the look-back as the answer."
+  "At the cap with nobody raising it, one more request goes out in the
+`looking' phase (tool use forbidden, see the request test below) with
+the ROUND LIMIT section; `Status: finished' ends the turn as end_turn
+with the look-back as the answer."
   (let ((efrit-repl-loop-max-iterations 2)
         (session (efrit-repl-session-create)) (reason nil) (notes nil))
     (test-lookback--with-loop
@@ -104,6 +105,42 @@ as end_turn with the look-back as the answer."
       (should (cl-some (lambda (n) (string-match-p "task is finished" n)) notes))
       ;; the look-back is the answer in the history
       (should (string-match-p "run the tests" (efrit-repl-session-last-answer session))))))
+
+(defun test-lookback--request-for (session-id)
+  "The request alist `efrit-loop-api-call' builds for SESSION-ID, transport stubbed."
+  (let ((captured nil)
+        (adapter (efrit-loop-adapter-create
+                  :name "test" :state-hash (make-hash-table :test 'equal)
+                  :system-prompt-fn (lambda (_id) "system")
+                  :tools-fn (lambda () (vector (let ((h (make-hash-table :test 'equal)))
+                                                 (puthash "name" "eval_sexp" h) h))))))
+    (cl-letf (((symbol-function 'efrit-api-stream-request)
+               (lambda (data &rest _) (setq captured data)))
+              ((symbol-function 'efrit-api-request-async)
+               (lambda (data &rest _) (setq captured data))))
+      (efrit-loop-api-call session-id '((("role" . "user") ("content" . "hi"))) #'ignore adapter))
+    captured))
+
+(ert-deftest test-lookback-request-keeps-the-tools-and-forbids-their-use ()
+  "The look-back request carries the tools with `tool_choice' none, so
+the history's tool_use and tool_result blocks stay valid for the API and
+the cached prefix stays the same; an ordinary request has no
+`tool_choice'.  The request without tools came back from the route as
+one token and end_turn, three times, in two live drives."
+  (let ((id "lookback-request-test"))
+    (unwind-protect
+        (progn
+          (efrit-lookback-reset id)
+          (let ((plain (test-lookback--request-for id)))
+            (should (assoc "tools" plain))
+            (should-not (assoc "tool_choice" plain)))
+          (efrit-lookback-begin id "the task")
+          (let ((looking (test-lookback--request-for id)))
+            (should (assoc "tools" looking))
+            (should (equal '(("type" . "none")) (cdr (assoc "tool_choice" looking))))
+            ;; the same tool list as an ordinary request: one entry, eval_sexp
+            (should (equal "eval_sexp" (gethash "name" (aref (cdr (assoc "tools" looking)) 0))))))
+      (efrit-lookback-reset id))))
 
 (ert-deftest test-lookback-continue-with-somebody-there-ends-the-turn ()
   "Attended, `Status: continue' ends the turn: the user reads the plan and decides."

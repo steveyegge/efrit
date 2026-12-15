@@ -559,9 +559,15 @@ engine has no view of which interface owns them."
                   (truncate-string-to-width (format "%s" session-id) 12 nil nil "…")
                   (length messages)))
          (system-prompt (funcall (efrit-loop-adapter-system-prompt-fn adapter) session-id))
-         ;; the look-back request offers no tool: the model must answer
-         ;; in text (efrit-lookback, 0.33.0)
+         ;; the look-back request must be answered in text (efrit-lookback,
+         ;; 0.33.0).  The tools stay in the request and `tool_choice'
+         ;; forbids their use: a request that carries tool_use and
+         ;; tool_result blocks in its history but defines no tools is
+         ;; one the API rejects, and a route that lets it through
+         ;; answered it with one token and end_turn, three times over;
+         ;; dropping the tools also moved the cached prefix
          (looking (eq (efrit-lookback-phase session-id) 'looking))
+         (tools (funcall (efrit-loop-adapter-tools-fn adapter)))
          (request-data
           ;; the session's own model when it chose one (the header's
           ;; model button, /model), else the default (0.23.0)
@@ -569,9 +575,10 @@ engine has no view of which interface owns them."
             ("max_tokens" . ,efrit-default-max-tokens)
             ("messages" . ,(efrit-api-cacheable-messages messages))
             ("system" . ,(efrit-api-cacheable-system system-prompt))
-            ,@(unless looking
-                `(("tools" . ,(efrit-api-cacheable-tools
-                               (funcall (efrit-loop-adapter-tools-fn adapter)))))))))
+            ,@(when (and tools (> (length tools) 0))
+                `(("tools" . ,(efrit-api-cacheable-tools tools))
+                  ,@(when looking
+                      '(("tool_choice" . (("type" . "none"))))))))))
     ;; Call efrit-api-request-async directly rather than via
     ;; efrit-executor--api-request: the executor's error handler ends
     ;; the progress session generically and invokes the success

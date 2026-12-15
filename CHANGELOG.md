@@ -28,6 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.39.2] - 2026-12-15
+
+### Fixed
+- The look-back request at the round limit keeps the tools in the
+  request and forbids their use with `tool_choice` `none`, instead of
+  sending a request without tools. A request whose history holds
+  tool_use and tool_result blocks but defines no tools is one the API
+  rejects; the route in use answered it with one token and `end_turn`,
+  three times in a row, and the turn ended with "the model returned
+  nothing" (live drives 2026-12-14 and 2026-12-15, steps 1.5a and
+  1.5b). Dropping the tools had also moved the cached prefix.
+
 ## [0.39.1] - 2026-12-15
 
 ### Added
