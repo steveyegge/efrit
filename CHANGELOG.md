@@ -28,6 +28,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.39.3] - 2026-12-15
+
+### Added
+- A streamed answer that arrives complete and holds no text and no tool
+  call is saved as it came: the request body and the raw event stream
+  go under the data directory's `logs/` as `empty-answer-<stamp>-<purpose>.request.json`
+  and `.response.sse`, named in the log. The look-back under YOLO
+  still ends with "the model returned nothing" (1.5b, 2026-12-15:
+  one output token and `end_turn`, three times) and nothing kept the
+  bytes that would say why.
+
+### Fixed
+- The live harness requires efrit-repl-session itself. In a fresh
+  Emacs step 1.0 failed with `void-function efrit-repl-session-id`:
+  the interpreter resolves a call's function before it evaluates the
+  argument whose own call would have loaded the file.
+
 ## [0.39.2] - 2026-12-15
 
 ### Fixed

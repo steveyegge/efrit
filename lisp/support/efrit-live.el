@@ -48,6 +48,11 @@
 (require 'efrit-log)
 (require 'efrit-config)
 (require 'efrit-events)
+;; `(efrit-repl-session-id (efrit-live-session))' is the first thing a
+;; run evaluates; the interpreter resolves the function before it
+;; evaluates the argument whose call would have loaded the file, so a
+;; fresh Emacs failed step 1.0 with void-function and passed 1.1
+(require 'efrit-repl-session)
 
 (defgroup efrit-live nil
   "Scripted live tests across real Emacsen."

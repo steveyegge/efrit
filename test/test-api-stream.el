@@ -292,6 +292,66 @@ reconnect classifier reads as transient), never a response."
       (should (string-match-p "stream ended before a complete answer" (cadr got)))
       (should (efrit-reconnect-transient-p (cadr got))))))
 
+(ert-deftest test-stream-empty-finished-answer-is-saved-with-its-request ()
+  "A stream that finishes (message_stop) with no text and no tool call
+is delivered as the empty response it is, and the request body and the
+raw bytes are written under the data directory's logs, so a route that
+answers with one token and end_turn leaves evidence; a stream with text
+writes nothing."
+  (skip-unless (executable-find "true"))
+  (let* ((efrit-data-directory (file-name-as-directory (make-temp-file "efrit-stream-dump-" t)))
+         (finished (lambda (st)
+                     (let ((p (start-process "efrit-test-exit" nil "true")))
+                       (setf (efrit-api-stream-process st) p)
+                       (test-stream--wait (lambda () (not (process-live-p p))) 5)
+                       p)))
+         (dumps (lambda () (and (file-directory-p (expand-file-name "logs" efrit-data-directory))
+                                (directory-files (expand-file-name "logs" efrit-data-directory) nil "\\`empty-answer-")))))
+    (unwind-protect
+        (progn
+          ;; one empty text block, then message_stop: saved
+          (let* ((got nil)
+                 (st (efrit-api-stream--make :callback (lambda (r e) (setq got (list r e)))
+                                             :started (float-time)
+                                             :body "{\"messages\":[{\"role\":\"user\",\"content\":\"look back\"}]}"
+                                             :context '("https://example.invalid/v1/messages" "m" "curl" "the model's next turn"))))
+            (dolist (chunk (list "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_e\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":2}}}\n\n"
+                                 "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+                                 "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                                 "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+                                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+              (efrit-api-stream--filter st nil chunk))
+            (efrit-api-stream--sentinel st (funcall finished st) "finished\n")
+            (should (hash-table-p (car got)))
+            (should-not (cadr got))
+            (should (efrit-api-stream--response-empty-p (car got)))
+            (let ((files (funcall dumps)))
+              (should (= 2 (length files)))
+              (let ((req (cl-find-if (lambda (f) (string-suffix-p ".request.json" f)) files))
+                    (sse (cl-find-if (lambda (f) (string-suffix-p ".response.sse" f)) files)))
+                (should (and req sse))
+                (should (string-match-p "look back" (with-temp-buffer
+                                                      (insert-file-contents (expand-file-name req (expand-file-name "logs" efrit-data-directory)))
+                                                      (buffer-string))))
+                (let ((raw (with-temp-buffer
+                             (insert-file-contents (expand-file-name sse (expand-file-name "logs" efrit-data-directory)))
+                             (buffer-string))))
+                  (should (string-match-p "message_stop" raw))
+                  (should (string-match-p "stop_reason=end_turn" raw))))))
+          ;; an answer with text: nothing more is written
+          (let* ((got nil)
+                 (st (efrit-api-stream--make :callback (lambda (r e) (setq got (list r e))) :started (float-time) :body "{}")))
+            (dolist (chunk (list "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"role\":\"assistant\"}}\n\n"
+                                 "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+                                 "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Status: finished\"}}\n\n"
+                                 "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+                                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+              (efrit-api-stream--filter st nil chunk))
+            (efrit-api-stream--sentinel st (funcall finished st) "finished\n")
+            (should-not (efrit-api-stream--response-empty-p (car got)))
+            (should (= 2 (length (funcall dumps))))))
+      (delete-directory efrit-data-directory t))))
+
 (ert-deftest test-stream-unparsable-tool-input-is-marked-not-emptied ()
   "A tool_use whose input JSON does not parse keeps its block (the API
 wants a result for its id) with the parse error inside `input' under

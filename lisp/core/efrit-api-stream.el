@@ -52,6 +52,7 @@
 (require 'efrit-http)            ; efrit-http-write-curl-config
 (require 'efrit-chat-response)   ; efrit-response-usage in the sentinel
 (require 'efrit-log)
+(require 'efrit-config)          ; efrit-config-data-file, for the empty-answer dump
 
 (defgroup efrit-api-stream nil
   "Streaming transport."
@@ -97,7 +98,10 @@ When nil (or curl is missing) the url-retrieve path is used."
   (started nil)           ; float-time the request left, for the log
   (context nil)           ; (URL MODEL TRANSPORT PURPOSE) for error messages
   (session-id nil)        ; `efrit-current-session-id' when the request left
-  (pending nil))          ; alist INDEX -> alist KEY -> delta pieces, newest first
+  (pending nil)           ; alist INDEX -> alist KEY -> delta pieces, newest first
+  (body nil)              ; the encoded request body, kept for an empty-answer dump
+  (raw nil)               ; raw SSE chunks, newest first, up to `efrit-api-stream-raw-max-bytes'
+  (raw-bytes 0))
 
 (defvar efrit-api-stream--active nil
   "List of in-flight `efrit-api-stream' structs.")
@@ -291,10 +295,65 @@ Idempotent: a settled block has nothing queued until the next delta."
 
 ;;; Process plumbing
 
+(defconst efrit-api-stream-raw-max-bytes 65536
+  "How much of a stream's raw bytes are kept for the empty-answer dump.
+An answer that assembles to nothing is short; the cap keeps a long
+normal answer from being held twice.")
+
+(defun efrit-api-stream--keep-raw (st chunk)
+  "Remember CHUNK of ST's raw stream, up to the cap."
+  (let ((n (efrit-api-stream-raw-bytes st)))
+    (when (< n efrit-api-stream-raw-max-bytes)
+      (push chunk (efrit-api-stream-raw st))
+      (setf (efrit-api-stream-raw-bytes st) (+ n (string-bytes chunk))))))
+
 (defun efrit-api-stream--filter (st _proc chunk)
+  (efrit-api-stream--keep-raw st chunk)
   (condition-case err
       (efrit-api-stream--consume st chunk)
     (error (efrit-log 'error "stream filter: %s" (error-message-string err)))))
+
+(defun efrit-api-stream--response-empty-p (response)
+  "Non-nil when RESPONSE carries no text and no tool call.
+The same reading the loop gives an empty answer; kept here so the dump
+below needs nothing from the loop."
+  (let ((content (gethash "content" response)))
+    (or (null content) (zerop (length content))
+        (cl-every (lambda (item)
+                    (and (hash-table-p item)
+                         (equal (gethash "type" item) "text")
+                         (string-empty-p (string-trim (or (gethash "text" item) "")))))
+                  (append content nil)))))
+
+(defun efrit-api-stream--dump-empty-exchange (st response)
+  "Write ST's request body and raw stream beside the data directory's logs.
+An answer that arrived complete and says nothing is the case the loop
+retries and then gives up on; what the route sent is the only evidence
+of why, and it is gone with the process otherwise.  Returns the request
+file's path, or nil when nothing could be written.  Never signals."
+  (condition-case err
+      (let* ((stamp (format-time-string "%Y%m%d-%H%M%S"))
+             (purpose (replace-regexp-in-string "[^a-zA-Z0-9]+" "-" (or (nth 3 (efrit-api-stream-context st)) "request") t t))
+             (base (format "empty-answer-%s-%s" stamp (truncate-string-to-width purpose 40)))
+             (req (efrit-config-data-file (concat base ".request.json") "logs"))
+             (sse (efrit-config-data-file (concat base ".response.sse") "logs")))
+        (make-directory (file-name-directory req) t)
+        (with-temp-file req
+          (set-buffer-multibyte nil)
+          (insert (or (efrit-api-stream-body st) "")))
+        (with-temp-file sse
+          (set-buffer-multibyte nil)
+          (insert (mapconcat #'identity (reverse (efrit-api-stream-raw st)) ""))
+          (insert (format "\n\n;; assembled: stop_reason=%s usage=%S\n"
+                          (gethash "stop_reason" response)
+                          (let ((u (gethash "usage" response)))
+                            (and u (list (gethash "input_tokens" u) (gethash "output_tokens" u)))))))
+        (set-file-modes req #o600)
+        (set-file-modes sse #o600)
+        (efrit-log 'warn "api: the answer assembled to nothing; request and raw stream saved as %s and %s"
+                   (abbreviate-file-name req) (abbreviate-file-name sse))
+        req)
+    (error (efrit-log 'warn "api: could not save the empty answer: %s" (error-message-string err)) nil)))
 
 (defun efrit-api-stream--cleanup (st)
   (setq efrit-api-stream--active (delq st efrit-api-stream--active))
@@ -337,6 +396,8 @@ Idempotent: a settled block has nothing queued until the next delta."
         (let ((response (efrit-api-stream-response st)))
           (efrit-api--log-response response (efrit-api-stream-started st)
                                    (nth 3 (efrit-api-stream-context st)))
+          (when (efrit-api-stream--response-empty-p response)
+            (efrit-api-stream--dump-empty-exchange st response))
           (funcall cb response nil)))
        ;; The stream ended before message_stop: curl 28 = no data for
        ;; the stall period, another non-zero exit = transport, exit 0 =
@@ -419,9 +480,10 @@ Returns the `efrit-api-stream' handle, for `efrit-api-stream-cancel'."
     ;; missing, fork failure) must not leave it behind
     (condition-case err
         (progn
+          (setf (efrit-api-stream-body st) (efrit-api-encode-request (plist-get req :body)))
           (with-temp-file body-file
             (set-buffer-multibyte nil)
-            (insert (efrit-api-encode-request (plist-get req :body))))
+            (insert (efrit-api-stream-body st)))
           (set-file-modes body-file #o600)
           (let* ((default-directory (if (file-directory-p default-directory)
                                         default-directory
