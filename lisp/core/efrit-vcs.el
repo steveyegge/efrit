@@ -248,14 +248,11 @@ LIMIT caps the number of entries; START-REVISION is the newest shown."
   (efrit-vcs-check-revision start-revision)
   (pcase-let ((`(,backend . ,root) (efrit-vcs-require dir)))
     (let ((default-directory root)
-          (files (or (mapcar #'expand-file-name files) (list root)))
-          (buf (generate-new-buffer " *efrit-vcs-log*")))
-      (unwind-protect
-          (progn
-            (vc-call-backend backend 'print-log files buf nil start-revision limit)
-            (efrit-vcs--await-buffer buf)
-            (with-current-buffer buf (buffer-string)))
-        (kill-buffer buf)))))
+          (files (or (mapcar #'expand-file-name files) (list root))))
+      (efrit-vcs--command-output
+       " *efrit-vcs-log*"
+       (lambda (buffer)
+         (vc-call-backend backend 'print-log files buffer nil start-revision limit))))))
 
 (defvar vc-git-annotate-switches)
 
@@ -269,13 +266,30 @@ default abbreviates both) so callers can report them."
           (vc-git-annotate-switches (if (eq backend 'Git)
                                         '("-l" "--root" "--date=iso-strict")
                                       vc-git-annotate-switches))
-          (buf (generate-new-buffer " *efrit-vcs-annotate*")))
-      (unwind-protect
-          (progn
-            (vc-call-backend backend 'annotate-command (expand-file-name file) buf rev)
-            (efrit-vcs--await-buffer buf)
-            (with-current-buffer buf (buffer-string)))
-        (kill-buffer buf)))))
+          (file (expand-file-name file)))
+      (efrit-vcs--command-output
+       " *efrit-vcs-annotate*"
+       (lambda (buffer)
+         (vc-call-backend backend 'annotate-command file buffer rev))))))
+
+(defun efrit-vcs--command-output (buffer-name command)
+  "The text that COMMAND, a VC backend command, writes to a new buffer.
+COMMAND is called with that buffer, which is named BUFFER-NAME.  A
+process that COMMAND leaves running is awaited, and the buffer is
+killed.
+
+The caller's buffer is current again on return.  A backend can make
+the output buffer current (`vc-git-print-log' does, through
+`vc-setup-buffer').  When that buffer is killed while it is current,
+the caller goes on in a buffer that Emacs picks, with the
+`default-directory' of that buffer."
+  (let ((buffer (generate-new-buffer buffer-name)))
+    (unwind-protect
+        (save-current-buffer
+          (funcall command buffer)
+          (efrit-vcs--await-buffer buffer)
+          (with-current-buffer buffer (buffer-string)))
+      (kill-buffer buffer))))
 
 (defun efrit-vcs--await-buffer (buffer)
   "Wait for the VC process writing BUFFER to finish, up to the timeout."

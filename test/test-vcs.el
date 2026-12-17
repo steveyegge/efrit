@@ -68,6 +68,45 @@ copy there."
                   (when (eq level 'warn) (push (apply #'format fmt args) warned)))))
        ,@body)))
 
+(ert-deftest test-vcs-reads-leave-the-callers-buffer-current ()
+  "Each read returns with the caller's buffer current.
+`default-directory' is per buffer, so a read that leaves another
+buffer current moves the caller's next process to the directory of
+that buffer.  `vc-git-print-log' makes the log buffer current, and
+`efrit-vcs-log' killed it while it was current: the caller went on in
+*Messages*, and a git call of a test ran in the checkout (2026-12-17)."
+  (test-vcs--with-repo
+    (with-temp-buffer
+      (setq default-directory root)
+      (let ((caller (current-buffer))
+            (file (expand-file-name "a.txt" root))
+            (moved nil))
+        (pcase-dolist (`(,name . ,read)
+                       `((efrit-vcs-log . ,(lambda () (efrit-vcs-log nil 5 nil root)))
+                         (efrit-vcs-log-of-a-file . ,(lambda () (efrit-vcs-log (list file) 5 nil root)))
+                         (efrit-vcs-annotate . ,(lambda () (efrit-vcs-annotate file nil root)))
+                         (efrit-vcs-diff . ,(lambda () (efrit-vcs-diff nil nil nil root)))
+                         (efrit-vcs-diff-staged . ,(lambda () (efrit-vcs-diff-staged nil root)))
+                         (efrit-vcs-diff-strings . ,(lambda () (efrit-vcs-diff-strings "a\n" "b\n")))
+                         (efrit-vcs-status-files . ,(lambda () (efrit-vcs-status-files root)))
+                         (efrit-vcs-branch . ,(lambda () (efrit-vcs-branch root)))
+                         (efrit-vcs-upstream . ,(lambda () (efrit-vcs-upstream root)))
+                         (efrit-vcs-working-revision . ,(lambda () (efrit-vcs-working-revision root)))
+                         (efrit-vcs-ahead-behind . ,(lambda () (efrit-vcs-ahead-behind root)))
+                         (efrit-vcs-special-state . ,(lambda () (efrit-vcs-special-state root)))
+                         (efrit-vcs-stash-list . ,(lambda () (efrit-vcs-stash-list root)))
+                         (efrit-vcs-files . ,(lambda () (efrit-vcs-files root)))))
+          (funcall read)
+          ;; every read runs, so one failure names all the reads that
+          ;; move the caller, not the first one
+          (unless (and (eq caller (current-buffer)) (equal root default-directory))
+            (push (list name (buffer-name) default-directory) moved)
+            (set-buffer caller)
+            (setq default-directory root)))
+        (ert-info ((format "reads that moved the caller (read, buffer after, directory after): %S"
+                           (reverse moved)))
+          (should-not moved))))))
+
 (ert-deftest test-vcs-ahead-behind-counts-commits-against-the-upstream ()
   "The pair is (AHEAD . BEHIND) from the local refs.  A commit that
 another clone pushed counts only after a fetch: a status read does
