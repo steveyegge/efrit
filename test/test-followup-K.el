@@ -38,11 +38,11 @@ A file that comes back to lisp/ leaves this list; see attic/README.md.")
   "The `load-path' entries of the checkout, relative to the root.")
 
 (defconst test-followup-K--batch-scripts
-  '("efrit-run-tests" "efrit-gen-autoloads" "efrit-autonomous-startup")
-  "Files under lisp/dev that act when loaded in batch: the test runner
-runs every suite and exits, the autoload generator writes a file, the
-autonomous startup starts the remote queue.  The dynamic load check
-skips them; the static scan still covers them.")
+  '("efrit-gen-autoloads" "efrit-autonomous-startup")
+  "Files under lisp/dev that act when loaded in batch: the autoload
+generator writes a file, the autonomous startup starts the remote
+queue.  The dynamic load check skips them; the static scan still
+covers them.")
 
 (defun test-followup-K--reference-regexps (feature)
   "The forms that would pull FEATURE into a live Emacs, as regexps."
@@ -123,7 +123,7 @@ it names the features in order to look for them."
 
 (ert-deftest test-followup-K-every-live-library-loads-without-the-attic ()
   "A fresh batch Emacs whose `load-path' holds the lisp/ directories and
-nothing else requires every library under lisp/ (the three batch
+nothing else requires every library under lisp/ (the two batch
 scripts under lisp/dev excepted) without an error.  A surviving
 `(require ...)' of a parked feature fails here with file-missing."
   (let* ((features

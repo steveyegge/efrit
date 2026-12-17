@@ -265,8 +265,12 @@ lint-defun:
 # ert-deftest; live-API scripts have none).  One Emacs for all of them
 # let state leak between files (2026-09-30).  TEST_FILES limits the
 # run: make test-unit TEST_FILES="test/test-api.el test/test-vcs.el".
+# TEST_SELECTOR is a regexp on test names; each suite runs the tests
+# that match: make test-unit TEST_FILES="test/test-vcs.el" TEST_SELECTOR="ahead".
+# It reaches the runner through the environment, so no shell reads it.
 # EFRIT_TEST_JOBS (default 4) suites run at once.
 TEST_FILES ?=
+TEST_SELECTOR ?=
 
 # The Emacs library index: what each library and manual of one Emacs
 # touches and documents.  A build artifact for that Emacs; it goes in
@@ -303,8 +307,9 @@ autoloads: lisp/efrit-autoloads.el
 lisp/efrit-autoloads.el: $(EL_FILES) lisp/dev/efrit-gen-autoloads.el
 	@$(EMACS_BATCH) -l lisp/dev/efrit-gen-autoloads.el
 
+test-unit: export EFRIT_TEST_SELECTOR = $(TEST_SELECTOR)
 test-unit:
-	@EFRIT_TEST_EMACS="$(EMACS)" $(EMACS_BATCH) -l lisp/dev/efrit-run-tests.el $(TEST_FILES)
+	@EFRIT_TEST_EMACS="$(EMACS)" $(EMACS_BATCH) -l lisp/dev/efrit-run-tests.el -f efrit-run-tests-main $(TEST_FILES)
 
 # Everything: byte-compile, ERT, smoke script, MCP tests.
 test: compile test-unit test-simple mcp-test

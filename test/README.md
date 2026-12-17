@@ -13,6 +13,9 @@ make test-unit
 # a selection
 make test-unit TEST_FILES="test/test-api.el test/test-vcs.el"
 
+# the tests whose name matches a regexp
+make test-unit TEST_FILES="test/test-vcs.el" TEST_SELECTOR="ahead"
+
 # one suite by hand
 emacs -Q --batch -L lisp -L lisp/core -L lisp/support -L lisp/interfaces -L lisp/tools -L lisp/dev -L test \
   -l ert -l test/test-api.el -f ert-run-tests-batch-and-exit

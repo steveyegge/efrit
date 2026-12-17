@@ -575,9 +575,10 @@ test; a script-style file (one starts a model turn at load) is skipped."
           (should (equal '("test-k-suite.el") loaded)))
       (delete-directory root t))))
 
-(ert-deftest test-adversarial-K-run-tests-script-is-inert-outside-batch ()
-  "Loading lisp/dev/efrit-run-tests.el from a live Emacs defines the
-runner and provides the feature; only a batch Emacs runs the suites."
+(ert-deftest test-adversarial-K-run-tests-script-is-inert-at-load ()
+  "Loading lisp/dev/efrit-run-tests.el defines the runner and provides
+the feature, in a live Emacs and in batch; only a call of
+`efrit-run-tests-main' runs the suites."
   (let* ((file (expand-file-name "../dev/efrit-run-tests.el"
                                  (file-name-directory (locate-library "efrit-live"))))
          (called 0))
@@ -591,7 +592,7 @@ runner and provides the feature; only a batch Emacs runs the suites."
           (should (featurep 'efrit-run-tests))
           (should (fboundp 'efrit-run-tests--ert-file-p))
           (let ((noninteractive t)) (load file nil t))
-          (should (= 1 called)))
+          (should (= 0 called)))
       (advice-remove 'efrit-run-tests-main 'test-k-main))))
 
 (provide 'test-adversarial-K)
