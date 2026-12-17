@@ -402,6 +402,51 @@ refusals, then a 180 s wait for a prompt that could not come)."
         (should-not (efrit-reconnect-transient-p final))
         (should-not (equal "never sent" (efrit-repl-session-last-answer session)))))))
 
+(ert-deftest test-repl-loop-tool-call-cut-at-max-tokens-continues-the-turn ()
+  "An answer cut at the output-token limit inside a tool call does not end the turn.
+The complete call of the batch runs, the cut call is answered as not
+run with the reason, and the next request goes out (2026-12-16 and
+2026-12-17: three answers were cut inside an edit_file, a todo_write
+and a create_file call, each turn ended there, and the user had to
+type \"keep going\")."
+  (let ((session (efrit-repl-session-create)) (reason nil))
+    (test-repl-loop--with-mocks
+        (list (test-repl-loop--make-response
+               (vector (test-repl-loop--make-tool-use "t1" "eval_sexp" '(("expr" . "1")))
+                       (test-repl-loop--make-tool-use
+                        "t2" "create_file"
+                        `((,efrit-tool-use-bad-input-key
+                           . "the input JSON of this tool call did not parse (End of file while parsing JSON; 41 characters received)"))))
+               "max_tokens")
+              (test-repl-loop--make-response (vector (test-repl-loop--make-text "done")) "end_turn"))
+        "ok"
+      (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+      (let ((history (format "%S" (efrit-repl-session-api-messages session))))
+        (message "reason %S, responses left %d, history: %s" reason (length test-responses) history)
+        (should (null test-responses))
+        (should (equal reason "end_turn"))
+        (should (equal "done" (efrit-repl-session-last-answer session)))
+        (should (string-match-p "this call was not run" history))
+        (should (string-match-p "output-token limit" history))))))
+
+(ert-deftest test-repl-loop-unmarked-call-in-a-cut-answer-does-not-run ()
+  "An answer cut at the output-token limit whose calls carry no cut mark ends the turn.
+Only the streaming transport marks the call that was cut.  Without
+the mark the last call can be incomplete and still parse, and it must
+not run with part of its input."
+  (let ((session (efrit-repl-session-create)) (reason nil) (ran 0))
+    (test-repl-loop--with-mocks
+        (list (test-repl-loop--make-response
+               (vector (test-repl-loop--make-tool-use "t1" "create_file" '(("path" . "x.txt"))))
+               "max_tokens")
+              (test-repl-loop--make-response (vector (test-repl-loop--make-text "never sent")) "end_turn"))
+        (progn (setq ran (1+ ran)) "ok")
+      (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+      (message "reason %S, tools run %d, responses left %d" reason ran (length test-responses))
+      (should (equal reason "end_turn"))
+      (should (= 0 ran))
+      (should (= 1 (length test-responses))))))
+
 (ert-deftest test-repl-loop-api-error-fails-turn ()
   "An API error ends the turn with the api-error reason, and publishes
 one turn-complete that carries the error (subscribers waited for it

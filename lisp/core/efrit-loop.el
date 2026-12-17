@@ -137,6 +137,7 @@ the user where the session type supports it."
   ;; a turn that ends while paused on a limit question (a cancel)
   ;; must not hand its stop answer to the next turn
   (efrit-loop-limits-forget (funcall (efrit-loop-adapter-id-fn adapter) session))
+  (efrit-loop-cut-answers-forget (funcall (efrit-loop-adapter-id-fn adapter) session))
   (when (fboundp 'efrit-reconnect-reset)
     (efrit-reconnect-reset (funcall (efrit-loop-adapter-id-fn adapter) session)))
   (efrit-publish 'turn-complete
@@ -678,6 +679,79 @@ continue as if it had finished."
   (and (> efrit-loop-stall-rounds 0)
        (>= (efrit-loop--note-progress session-id content) efrit-loop-stall-rounds)))
 
+;;; An answer cut at the output-token limit inside a tool call
+
+(defcustom efrit-loop-cut-answer-limit 3
+  "Answers in a row cut at the output-token limit before the turn ends.
+An answer that reaches `efrit-default-max-tokens' inside a tool call
+is not the end of the work.  The calls that arrived whole run, the cut
+call is answered as not run, and the model sends it again in a smaller
+form.  A model that is cut again and again makes no progress, and each
+such answer costs the whole output limit, so the turn ends at this
+count.  1 ends the turn at the first cut answer."
+  :type 'integer
+  :group 'efrit)
+
+(defvar efrit-loop--cut-answers (make-hash-table :test 'equal)
+  "Session id -> answers in a row that the output-token limit cut inside a tool call.")
+
+(defun efrit-loop-cut-answers-forget (session-id)
+  "Start SESSION-ID's count of cut answers over."
+  (remhash session-id efrit-loop--cut-answers))
+
+(add-hook 'efrit-session-forget-functions #'efrit-loop-cut-answers-forget)
+
+(defun efrit-loop--mark-cut-calls (content)
+  "Say in each unparsed tool call of CONTENT that the output-token limit cut it.
+The text becomes the result of the call (`efrit-loop-execute-tools'),
+so the model reads why the call did not run and what to send.  Returns
+the names of the marked calls."
+  (let ((names nil))
+    (dotimes (i (length content))
+      (let ((item (aref content i)))
+        (when-let* ((problem (efrit-tool-use-bad-input item)))
+          (puthash efrit-tool-use-bad-input-key
+                   (format "%s; the answer reached the output-token limit (%s) before the call was complete, so make the call smaller: write a long file in parts, send a long list in two calls"
+                           problem efrit-default-max-tokens)
+                   (efrit-tool-use-input item))
+          (push (gethash "name" item) names))))
+    (nreverse names)))
+
+(defun efrit-loop--effective-stop-reason (session-id name stop-reason content)
+  "The stop reason to act on for an answer that ended with STOP-REASON.
+CONTENT is the answer, NAME the adapter's name for the log.  An answer
+that the output-token limit cut inside a tool call is acted
+on as \"tool_use\": the turn goes on, up to
+`efrit-loop-cut-answer-limit' such answers in a row for SESSION-ID.
+Every other answer keeps its stop reason."
+  (cond
+   ((not (equal stop-reason "max_tokens"))
+    (efrit-loop-cut-answers-forget session-id)
+    stop-reason)
+   ;; Only the streaming transport marks the call that was cut.  With
+   ;; no mark, the last call can be incomplete and still parse, and it
+   ;; would run with part of its input.  Such an answer ends the turn.
+   ((not (cl-some #'efrit-tool-use-bad-input (append content nil))) stop-reason)
+   (t
+    (let ((count (1+ (gethash session-id efrit-loop--cut-answers 0))))
+      (puthash session-id count efrit-loop--cut-answers)
+      (if (>= count efrit-loop-cut-answer-limit)
+          (progn
+            (efrit-publish 'note
+                           `((:session-id . ,session-id) (:kind . limits) (:face . warning)
+                             (:text . ,(format "⏱ %d answers in a row were cut at the output-token limit inside a tool call (efrit-loop-cut-answer-limit); the turn ends"
+                                               count))))
+            stop-reason)
+        (let* ((names (efrit-loop--mark-cut-calls content))
+               (where (format "inside a tool call (%s)" (string-join names ", "))))
+          (efrit-log 'warn "%s %s: answer cut at max_tokens (%s) %s; the turn goes on (%d of %d in a row)"
+                     name session-id efrit-default-max-tokens where count efrit-loop-cut-answer-limit)
+          (efrit-publish 'note
+                         `((:session-id . ,session-id) (:kind . limits) (:face . warning)
+                           (:text . ,(format "⏱ the answer was cut at %s output tokens %s; the whole calls run and the model sends the cut call again, smaller"
+                                             efrit-default-max-tokens where))))
+          "tool_use"))))))
+
 (defun efrit-loop-handle-response (session adapter response)
   "Handle API RESPONSE for SESSION using ADAPTER.
 Streams text content to the agent buffer, then dispatches on the
@@ -699,8 +773,9 @@ response's stop_reason."
                    `((:session-id . ,session-id)
                      (:usage . ,(efrit-response-usage response))
                      (:stop-reason . ,(efrit-response-stop-reason response))))
-    (let ((content (efrit-response-content response))
-          (stop-reason (efrit-response-stop-reason response)))
+    (let* ((content (efrit-response-content response))
+           (stop-reason (efrit-loop--effective-stop-reason
+                         session-id name (efrit-response-stop-reason response) content)))
       (when content
         (efrit-loop--event adapter session-id 'message
                            `((:text . ,(format "%S" content))
