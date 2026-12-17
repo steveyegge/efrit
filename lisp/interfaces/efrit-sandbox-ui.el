@@ -219,7 +219,7 @@ menu; the caller is the one fact that tells the two apart."
       (cond ((stringp target) "a buffer visiting a file outside the project")
             ((and (consp target) (get-buffer (cdr target))
                   (efrit-sandbox-guarded-buffer-p (get-buffer (cdr target))))
-             "a buffer that shows mail, a shell or a log")
+             "a buffer that shows mail or a shell")
             (t "a buffer on a remote host")))
      ((eq cap 'read)
       (if (efrit-sandbox-repo-of target) "a repository not granted this session"

@@ -29,8 +29,7 @@
 ;;; Code:
 
 (require 'project)
-(declare-function vc-responsible-backend "vc")
-(declare-function vc-call-backend "vc")
+(require 'vc)
 (require 'json)
 (require 'cl-lib)
 (require 'url-parse)
@@ -39,7 +38,6 @@
 (declare-function efrit-sandbox-check "efrit-sandbox")
 (declare-function efrit-vcs-diff-strings "efrit-vcs" (old new &optional old-label new-label))
 (declare-function efrit-sandbox-abbreviate "efrit-sandbox")
-(declare-function efrit-sandbox--git-toplevel "efrit-sandbox")
 (defvar efrit-sandbox-enabled)
 
 ;;; Customization
@@ -102,6 +100,105 @@ this package supports and is kept behind this name."
   (with-suppressed-warnings ((obsolete dom-texts))
     (dom-texts node separator)))
 
+;;; Canonical paths
+
+(defun efrit-canonical-path (path)
+  "Canonical form of PATH: the one spelling a root or a grant target is keyed on.
+Expanded, symlinks resolved where the path exists, directories with a
+trailing slash.  Remote identity is preserved.  The sandbox's grants
+and the settings registry both key on this form, so a project reached
+through a symlink is one project.
+
+A remote PATH is canonicalized lexically only: deciding whether to
+ask must not open a TRAMP connection (that made the sandbox itself
+connect to a host, or hang on one that is down, 2026-09-28), and the
+policy is per host anyway, so symlinks there do not change the
+answer.  The remote identity is kept as written."
+  (if (file-remote-p path)
+      (let* ((remote (file-remote-p path))
+             (local (file-remote-p path 'localname))
+             (clean (if (and local (file-name-absolute-p local))
+                        (let ((file-name-handler-alist nil))
+                          (expand-file-name local "/"))
+                      (or local "/"))))
+        (concat remote (if (and (string-suffix-p "/" (or local "")) (not (string= clean "/")))
+                           (file-name-as-directory clean)
+                         clean)))
+    (efrit--canonical-local-path path)))
+
+(defun efrit--canonical-local-path (path)
+  "`efrit-canonical-path' for a local PATH (may touch the filesystem)."
+  (let* ((expanded (expand-file-name path))
+         (resolved (if (file-exists-p expanded)
+                       (condition-case nil (file-truename expanded) (error expanded))
+                     ;; resolve the deepest existing ancestor so a new
+                     ;; path under a symlinked dir canonicalizes right.
+                     ;; All the way up, not one level: `mkdir -p
+                     ;; old/files' under a symlinked checkout left the
+                     ;; symlink unresolved, the grant (on the truename)
+                     ;; did not match, and the user's `p' looked
+                     ;; ignored (tzz, 2026-10-15: "note I DID grant
+                     ;; write access")
+                     (let ((dir (directory-file-name expanded)) (tail nil))
+                       (while (and dir (not (file-exists-p dir))
+                                   (not (equal dir (directory-file-name (file-name-directory dir)))))
+                         (push (file-name-nondirectory dir) tail)
+                         (setq dir (directory-file-name (file-name-directory dir))))
+                       (if (and dir (file-exists-p dir) tail)
+                           (concat (file-name-as-directory
+                                    (condition-case nil (file-truename dir) (error dir)))
+                                   (mapconcat #'identity tail "/")
+                                   (if (directory-name-p expanded) "/" ""))
+                         expanded)))))
+    (if (file-directory-p resolved)
+        (file-name-as-directory resolved)
+      resolved)))
+
+;;; Checkouts
+;;
+;; The top-level function, its cache and the forget command keep the
+;; `efrit-sandbox' prefix.  The eval inspector refuses that prefix, so
+;; an eval_sexp form cannot write the cache and move a root to a
+;; checkout that holds wider grants.
+
+(defvar efrit-sandbox--git-toplevel-cache (make-hash-table :test 'equal)
+  "Directory -> its git top-level (or `none'), for `efrit-sandbox--git-toplevel'.")
+
+(defun efrit-sandbox--git-toplevel (dir)
+  "The canonical git work-tree root containing DIR, or nil.
+Cached per directory; a repository created after the first lookup is
+seen after `efrit-sandbox-forget-git-toplevels'."
+  (let ((cached (gethash dir efrit-sandbox--git-toplevel-cache)))
+    (cond
+     ((eq cached 'none) nil)
+     (cached cached)
+     (t
+      ;; VC finds the work tree without running git (the backend walks
+      ;; up for its marker directory); a remote DIR is never probed
+      (let* ((top (and (not (file-remote-p dir))
+                       (file-directory-p dir)
+                       (let* ((backend (ignore-errors (vc-responsible-backend dir)))
+                              (root (and backend (ignore-errors (vc-call-backend backend 'root dir)))))
+                         (and root (efrit-canonical-path (expand-file-name root)))))))
+        (puthash dir (or top 'none) efrit-sandbox--git-toplevel-cache)
+        top)))))
+
+(defun efrit-sandbox-forget-git-toplevels ()
+  "Drop the git top-level cache."
+  (clrhash efrit-sandbox--git-toplevel-cache))
+
+(defun efrit-checkout-root (dir)
+  "The checkout that contains directory DIR when it counts as a project, or nil.
+The one place that decides it: for the project root, for where a
+project grant is kept and for where a project setting is kept.  The
+home directory or / as a work tree (a dotfiles checkout) is not a
+project: a grant or a setting on it would cover everything."
+  (let ((top (efrit-sandbox--git-toplevel dir)))
+    (and top
+         (not (string= top (efrit-canonical-path "~")))
+         (not (string= top "/"))
+         top)))
+
 (defcustom efrit-default-project-root 'user-emacs-directory
   "Where efrit's project is when the current directory is in no repository.
 Used when `efrit-project-root' is unset and neither project.el nor VC
@@ -151,16 +248,11 @@ Returns the expanded absolute path."
     ;; agent buffer in ~/autodist/files/ saved its grants to
     ;; files/.efrit/ while the same checkout's other grants lived in
     ;; autodist/.efrit/ (2026-10-07).
-    ;; Cached per directory (the sandbox's table): this runs from
+    ;; Cached per directory (`efrit-sandbox--git-toplevel'): this runs from
     ;; header and context code, and a VC probe per call was part of
     ;; the per-keystroke cost (2026-10-16)
-    ((let ((top (and (not (file-remote-p default-directory))
-                     (if (fboundp 'efrit-sandbox--git-toplevel)
-                         (efrit-sandbox--git-toplevel (file-name-as-directory (expand-file-name default-directory)))
-                       (ignore-errors (vc-call-backend (vc-responsible-backend default-directory) 'root default-directory))))))
-       (and top (not (string= (expand-file-name top) (expand-file-name "~/")))
-            (not (string= (expand-file-name top) "/"))
-            top)))
+    ((and (not (file-remote-p default-directory))
+          (efrit-checkout-root (file-name-as-directory (expand-file-name default-directory)))))
     ;; Not in any repository: the user's configuration directory, or
     ;; the directory itself when they chose the old behaviour
     ((let ((dir (and (not (file-remote-p default-directory)) (efrit-default-project-root))))

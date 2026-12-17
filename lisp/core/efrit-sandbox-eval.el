@@ -128,7 +128,13 @@ answers prompts by policy: each is a way around the prompt.")
                       efrit-sandbox-eval--forbidden-prefixes)))))
 
 (defconst efrit-sandbox-eval--protected-symbols
-  '(;; `efrit-sandbox--canonical-local', `efrit-sandbox-canonical',
+  '(;; the canonical form every grant and root is keyed on; it lives
+    ;; outside the forbidden `efrit-sandbox' prefix
+    efrit-canonical-path efrit--canonical-local-path
+    ;; which checkout a root or a target is in decides whose grants
+    ;; apply to it (`efrit-sandbox--git-toplevel' is forbidden by prefix)
+    efrit-checkout-root
+    ;; `efrit--canonical-local-path', `efrit-sandbox-canonical',
     ;; `efrit-sandbox--under-p', `efrit-sandbox-repo-of'
     expand-file-name file-truename file-exists-p file-directory-p file-remote-p
     file-name-as-directory directory-file-name file-name-directory

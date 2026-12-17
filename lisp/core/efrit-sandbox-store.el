@@ -144,23 +144,60 @@ leaves ROOT unloaded, so the next check reads it again and asks."
       (remhash root efrit-sandbox-store--loaded))
     grants))
 
+(defun efrit-sandbox-store--keep-for-session (root file status)
+  "Move ROOT's unsaved project grants to the session; say that FILE was not written.
+STATUS is why FILE is not honoured: `untrusted' or `unconfirmed'.
+The grants in memory are then only the ones made since FILE was
+refused, so they are the session's.  As session grants they also
+outlive the reload that follows a later confirmation of FILE."
+  (let ((kept (gethash root efrit-sandbox--project-grants)))
+    (dolist (grant (reverse kept))
+      (puthash root
+               (efrit-sandbox--absorb (list :cap (plist-get grant :cap)
+                                            :target (plist-get grant :target)
+                                            :scope 'session)
+                                      (gethash root efrit-sandbox--session-grants))
+               efrit-sandbox--session-grants))
+    (remhash root efrit-sandbox--project-grants)
+    (efrit-settings-note
+     (format "%s was not written: it %s, and a save would replace the grants it holds. %s. Confirm the file in M-x efrit-doctor, then grant again to save"
+             (abbreviate-file-name file)
+             (if (eq status 'untrusted)
+                 "belongs to a project that is not registered on this machine"
+               "holds content that was not confirmed on this machine")
+             (if kept
+                 (format "%d grant(s) stand for this session only" (length kept))
+               "Nothing changed on disk")))
+    nil))
+
 (defun efrit-sandbox-store-save (root)
-  "Write ROOT's project grants to disk (mode 0600).
+  "Write ROOT's project grants to disk (mode 0600); return the file, or nil when nothing was written.
 Bypasses the sandbox deliberately: this is efrit persisting its own
-state on the user's explicit instruction, never a tool acting."
+state on the user's explicit instruction, never a tool acting.
+
+A grants file that is present but not honoured is not written.  The
+grants in memory are empty when the file was refused at load, so a
+save would replace every grant in the file with the one just made and
+record the result as confirmed.  The new grants stand for the session
+\(`efrit-sandbox-store--keep-for-session')."
   (let* ((file (efrit-sandbox-store-file root))
-         (grants (gethash root efrit-sandbox--project-grants)))
-    (if (and (null grants) (not (file-exists-p file)))
-        ;; nothing to say and no file yet: do not create one that holds
-        ;; only a version (tzz, 2026-10-07).  An existing file is
-        ;; rewritten (possibly to no grants) and never removed by efrit.
-        (progn (efrit-log 'debug "sandbox: no project grants for %s; %s not created" root (file-name-nondirectory file))
-               nil)
+         (grants (gethash root efrit-sandbox--project-grants))
+         (status (efrit-settings-file-status root efrit-settings-grants-file-name)))
+    (cond
+     ((memq status '(untrusted unconfirmed))
+      (efrit-sandbox-store--keep-for-session root file status))
+     ((and (null grants) (not (file-exists-p file)))
+      ;; nothing to say and no file yet: do not create one that holds
+      ;; only a version (tzz, 2026-10-07).  An existing file is
+      ;; rewritten (possibly to no grants) and never removed by efrit.
+      (efrit-log 'debug "sandbox: no project grants for %s; %s not created" root (file-name-nondirectory file))
+      nil)
+     (t
       (prog1 (efrit-sandbox-store--write file grants)
         ;; a file efrit writes is the user's own: the root is registered
         ;; and the content recorded as confirmed, so
         ;; `efrit-sandbox-store-load' reads it back
-        (efrit-settings-record-file root efrit-settings-grants-file-name)))))
+        (efrit-settings-record-file root efrit-settings-grants-file-name))))))
 
 (defun efrit-sandbox-store--write (file grants)
   "Write GRANTS to FILE as JSON (mode 0600)."

@@ -102,7 +102,8 @@ An ordinary symbol is still a legal stub."
   (test-adv-a--in-project
     (efrit-sandbox-grant 'elisp t 'session)
     (dolist (sym '(file-truename file-exists-p expand-file-name string-match-p
-                   string-prefix-p efrit-tool--get-project-root))
+                   string-prefix-p efrit-tool--get-project-root
+                   efrit-canonical-path efrit--canonical-local-path))
       (let ((why (efrit-sandbox-eval-inspect
                   `(cl-letf (((symbol-function ',sym) (lambda (&rest _) "/tmp/ok/"))) 1))))
         (should why)

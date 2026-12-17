@@ -65,13 +65,33 @@
 (defconst efrit-settings-trusted-copies-directory "trusted"
   "Subdirectory of `efrit-data-directory' holding the bytes last confirmed of each project file, by hash.")
 
+(defun efrit-settings-root-key (root)
+  "ROOT as the settings cache and the project registry key it.
+The canonical path (`efrit-canonical-path': symlinks resolved, a remote
+root left as written) with a trailing slash, which is the form the
+sandbox keys its grants on.  Every root that enters this file goes
+through here: with a second spelling as a second key, a project
+registered through a symlink was \"not registered\" for the sandbox,
+which asks with the real path, and its grants file was ignored."
+  (file-name-as-directory (efrit-canonical-path root)))
+
 (defun efrit-settings-project-file (root name)
-  "Path of ROOT's `.efrit/NAME'."
-  (expand-file-name name (expand-file-name efrit-settings-dir root)))
+  "Path of ROOT's `.efrit/NAME', under ROOT's key (`efrit-settings-root-key')."
+  (expand-file-name name (expand-file-name efrit-settings-dir (efrit-settings-root-key root))))
+
+(defun efrit-settings-root-for (directory)
+  "The root whose `.efrit/settings.json' holds the settings of DIRECTORY.
+The checkout that contains DIRECTORY (`efrit-checkout-root'), else
+DIRECTORY itself, as a key (`efrit-settings-root-key').  A session
+rooted in a subdirectory of a checkout saves a setting in the checkout,
+where its project grants go.  A settings file in the subdirectory is
+not read: there is no fallback below the checkout."
+  (let ((root (efrit-settings-root-key directory)))
+    (or (efrit-checkout-root root) root)))
 
 (defun efrit-settings-project-root ()
-  "The project root settings are keyed on: expanded, with a trailing slash."
-  (file-name-as-directory (expand-file-name (efrit-tool--get-project-root))))
+  "The root the current project's settings are keyed on (`efrit-settings-root-for')."
+  (efrit-settings-root-for (efrit-tool--get-project-root)))
 
 (defun efrit-settings-file (root)
   "Path of ROOT's settings file."
@@ -124,7 +144,7 @@ A file that is not honoured (`efrit-settings-file-honoured-p': the
 root is not registered, or the content changed since the user
 confirmed it) reads as an empty table, and a setting saved here
 starts the file over with efrit's own sections."
-  (let* ((root (file-name-as-directory root))
+  (let* ((root (efrit-settings-root-key root))
          (honoured (efrit-settings-file-honoured-p root efrit-settings-file-name))
          (sections (if honoured
                        (efrit-settings--read (efrit-settings-file root))
@@ -137,13 +157,13 @@ starts the file over with efrit's own sections."
 
 (defun efrit-settings--sections (root)
   "The cached sections table for ROOT, loading it on first use."
-  (let ((root (file-name-as-directory root)))
+  (let ((root (efrit-settings-root-key root)))
     (or (gethash root efrit-settings--cache)
         (efrit-settings-load root))))
 
 (defun efrit-settings-forget (&optional root)
   "Drop the cache for ROOT (all projects when nil) so the next read hits disk."
-  (if root (remhash (file-name-as-directory root) efrit-settings--cache)
+  (if root (remhash (efrit-settings-root-key root) efrit-settings--cache)
     (clrhash efrit-settings--cache)))
 
 ;;; Sections
@@ -158,7 +178,7 @@ Objects are hash tables with string keys, arrays are lists."
 VALUE is anything `json-encode' accepts; nil removes the section.
 A file with no sections left is deleted.  ROOT is added to the
 project registry and the file recorded as confirmed."
-  (let* ((root (file-name-as-directory root))
+  (let* ((root (efrit-settings-root-key root))
          (sections (efrit-settings--sections root)))
     (if value
         (puthash section value sections)
@@ -337,27 +357,42 @@ Shape: {\"version\": 1, \"projects\": [ROOT ...], \"files\": {ROOT: {NAME: HASH}
             (efrit-log 'warn "settings registry %s: unreadable (%s)" file (error-message-string err))
             nil)))))
 
+(defun efrit-settings--registry-written-roots (obj)
+  "The roots of the parsed registry OBJ as the file spells them, most recent first."
+  (cl-remove-if-not #'stringp (gethash "projects" obj)))
+
 (defun efrit-settings--registry-roots ()
-  "The roots in the registry file as recorded, most recent first; nil on any problem."
+  "The roots in the registry file as keys, most recent first; nil on any problem.
+The file may hold a root as an earlier efrit wrote it, through a
+symlink; each is read through `efrit-settings-root-key' and two
+spellings of one root are one entry, at the place of the more recent."
   (when-let* ((obj (efrit-settings--registry)))
-    (cl-remove-if-not #'stringp (gethash "projects" obj))))
+    (delete-dups (mapcar #'efrit-settings-root-key (efrit-settings--registry-written-roots obj)))))
 
 (defun efrit-settings--registry-files ()
   "The confirmed-file hashes in the registry: ROOT -> (NAME -> HASH), a fresh table when none.
-Entries whose shape is not that are dropped: the file is data efrit
-wrote, but a hand edit must not make a later read signal."
+ROOT is a key (`efrit-settings-root-key').  Two spellings of one root
+in the file are merged; where both recorded a hash for the same NAME,
+the spelling registered more recently wins, since it holds the content
+confirmed last.  Entries whose shape is not that are dropped: the file
+is data efrit wrote, but a hand edit must not make a later read signal."
   (let* ((out (make-hash-table :test 'equal))
          (obj (efrit-settings--registry))
          (files (and obj (gethash "files" obj))))
     (when (hash-table-p files)
-      (maphash (lambda (root names)
-                 (when (and (stringp root) (hash-table-p names))
-                   (let ((kept (make-hash-table :test 'equal)))
-                     (maphash (lambda (name hash)
-                                (when (and (stringp name) (stringp hash)) (puthash name hash kept)))
-                              names)
-                     (puthash root kept out))))
-               files))
+      (let* ((recent-first (efrit-settings--registry-written-roots obj))
+             (written (append recent-first
+                              (cl-remove-if (lambda (root) (member root recent-first))
+                                            (hash-table-keys files)))))
+        (dolist (root written)
+          (let ((names (gethash root files)))
+            (when (and (stringp root) (hash-table-p names))
+              (let* ((key (efrit-settings-root-key root))
+                     (kept (or (gethash key out) (puthash key (make-hash-table :test 'equal) out))))
+                (maphash (lambda (name hash)
+                           (when (and (stringp name) (stringp hash) (not (gethash name kept)))
+                             (puthash name hash kept)))
+                         names)))))))
     out))
 
 (defun efrit-settings--registry-save (roots files)
@@ -394,8 +429,7 @@ setting or a grant.  A file that came with a checkout is in no
 registry here, and it is the repository author's data, like
 `.dir-locals.el': it could turn the reviewer off and widen the
 sandbox's default grants for whoever opens the checkout."
-  (and (member (file-name-as-directory (expand-file-name root))
-               (efrit-settings--registry-roots))
+  (and (member (efrit-settings-root-key root) (efrit-settings--registry-roots))
        t))
 
 (defun efrit-settings-trust-project (root &optional confirm)
@@ -429,7 +463,7 @@ files recorded."
 
 (defun efrit-settings-register-project (root)
   "Record ROOT in the project registry (moved to the front if present)."
-  (let ((root (file-name-as-directory (expand-file-name root))))
+  (let ((root (efrit-settings-root-key root)))
     (efrit-settings--registry-save (cons root (delete root (efrit-settings-known-projects)))
                                    (efrit-settings--registry-files))))
 
@@ -466,8 +500,7 @@ The same content is not asked about again; new content is.")
 
 (defun efrit-settings-confirmed-hash (root name)
   "The hash recorded for ROOT's `.efrit/NAME', or nil."
-  (when-let* ((names (gethash (file-name-as-directory (expand-file-name root))
-                              (efrit-settings--registry-files))))
+  (when-let* ((names (gethash (efrit-settings-root-key root) (efrit-settings--registry-files))))
     (gethash name names)))
 
 (defun efrit-settings--trusted-copy-file (hash)
@@ -492,7 +525,7 @@ The same content is not asked about again; new content is.")
 (defun efrit-settings--record (root name hash bytes)
   "Record HASH as the confirmed content of ROOT's `.efrit/NAME' and keep BYTES under it.
 A nil HASH removes the record (the file is gone).  ROOT is registered."
-  (let* ((root (file-name-as-directory (expand-file-name root)))
+  (let* ((root (efrit-settings-root-key root))
          (files (efrit-settings--registry-files))
          (names (or (gethash root files) (puthash root (make-hash-table :test 'equal) files))))
     (if hash
@@ -530,7 +563,7 @@ confirmed, or none was recorded) or `confirmed'."
       'confirmed)
      (t 'unconfirmed))))
 
-(defun efrit-settings--note (text)
+(defun efrit-settings-note (text)
   "Say TEXT in the log and, as a note, in the agent buffer."
   (efrit-log 'warn "%s" text)
   (efrit-publish 'note `((:text . ,(concat "⛨ " text)) (:face . warning) (:kind . sandbox))))
@@ -566,7 +599,7 @@ rewritten while the prompt was up is asked about again."
       nil)
      ((or noninteractive (null efrit-settings-confirm-function))
       (push key efrit-settings--declined)
-      (efrit-settings--note (format "%s %s and nobody here can confirm it: it is ignored (M-x efrit-doctor offers to confirm)"
+      (efrit-settings-note (format "%s %s and nobody here can confirm it: it is ignored (M-x efrit-doctor offers to confirm)"
                                     shown (if old "changed since it was confirmed" "was never confirmed")))
       nil)
      (t
@@ -604,7 +637,7 @@ rewritten while the prompt was up is asked about again."
               (efrit-publish 'note `((:text . ,(format "✓ %s confirmed; it applies from now on" shown))
                                      (:face . success) (:kind . sandbox)))
               t)
-          (efrit-settings--note (format "%s not confirmed: it is ignored until it changes or M-x efrit-doctor confirms it" shown))
+          (efrit-settings-note (format "%s not confirmed: it is ignored until it changes or M-x efrit-doctor confirms it" shown))
           nil))))))
 
 (defun efrit-settings-file-honoured-p (root name)
@@ -620,7 +653,7 @@ as a note in the agent buffer; an unconfirmed one goes through
      (let ((file (efrit-settings-project-file root name)))
        (unless (member file efrit-settings--untrusted-warned)
          (push file efrit-settings--untrusted-warned)
-         (efrit-settings--note
+         (efrit-settings-note
           (format "%s is ignored: the project is not registered on this machine (M-x efrit-settings-trust-project %s, or M-x efrit-doctor)"
                   (abbreviate-file-name file) (abbreviate-file-name root)))))
      nil)

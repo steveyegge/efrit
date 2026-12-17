@@ -1330,6 +1330,99 @@ truename covers it (2026-10-15: mkdir old/files under ~/autodist ->
       (delete-file link)
       (delete-directory real t))))
 
+(ert-deftest test-sb-grants-file-of-a-root-registered-through-a-symlink-is-read ()
+  "The sandbox asks about a root by its real path.  A registry that holds
+the root and the hash of its grants file under the symlink spelling
+still counts: the file is confirmed and its grants are in force
+\(the root was \"not registered\" for the real path and sandbox.json
+was ignored)."
+  (let* ((real (file-name-as-directory (file-truename (make-temp-file "efrit-sb-real-" t))))
+         (link (concat (directory-file-name (file-truename temporary-file-directory))
+                       "/efrit-sb-link-" (format "%06d" (random 1000000))))
+         (efrit-data-directory (file-name-as-directory (make-temp-file "efrit-sb-data-" t))))
+    (make-symbolic-link (directory-file-name real) link)
+    (unwind-protect
+        (let* ((efrit-project-root (file-name-as-directory link))
+               (efrit-sandbox-enabled t)
+               (efrit-sandbox-default-project-grants '(read))
+               (efrit-sandbox-request-function nil)
+               (efrit-sandbox--session-grants (make-hash-table :test 'equal))
+               (efrit-sandbox--project-grants (make-hash-table :test 'equal))
+               (efrit-sandbox--turn-state (make-hash-table :test 'equal))
+               (efrit-sandbox-store--loaded (make-hash-table :test 'equal))
+               (efrit-sandbox-expected-read-roots nil)
+               (efrit-sandbox-expected-write-roots nil)
+               (file (efrit-sandbox-store-file real))
+               (registry (make-hash-table :test 'equal))
+               (files (make-hash-table :test 'equal))
+               (names (make-hash-table :test 'equal)))
+          (make-directory (file-name-directory file) t)
+          (with-temp-file file
+            (insert (format "{\"version\":1,\"grants\":[{\"cap\":\"write\",\"target\":%S,\"scope\":\"project\"}]}" real)))
+          ;; the registry as an efrit that keyed on the spelling wrote it
+          (puthash efrit-settings-grants-file-name (efrit-settings-file-hash file) names)
+          (puthash (file-name-as-directory link) names files)
+          (puthash "version" 1 registry)
+          (puthash "projects" (vector (file-name-as-directory link)) registry)
+          (puthash "files" files registry)
+          (efrit-settings-write-json (efrit-settings-registry-file) registry)
+          (should (equal real (efrit-sandbox-project-root)))
+          (should (efrit-settings-trusted-p real))
+          (should (eq 'confirmed (efrit-settings-file-status real efrit-settings-grants-file-name)))
+          (efrit-sandbox-store-ensure-loaded real)
+          (message "grants loaded for %s: %S" real (gethash real efrit-sandbox--project-grants))
+          (should (efrit-sandbox-allowed-p 'write (expand-file-name "a.el" real))))
+      (delete-file link)
+      (delete-directory real t)
+      (delete-directory efrit-data-directory t))))
+
+(ert-deftest test-sb-store-save-leaves-a-grants-file-that-is-not-honoured ()
+  "A project grant does not replace a grants file that was not read.
+The file of an unregistered project, or one whose content was not
+confirmed, loads as no grants, so a save wrote the one new grant over
+every grant in the file (the log said \"saved 1 project grant(s)\").
+The bytes stay, the new grant stands for the session, a note says so,
+and once the file is confirmed a grant is saved beside the file's own."
+  (test-sb--in-project
+    (let* ((file (efrit-sandbox-store-file root))
+           (text (format "{\"version\":1,\"grants\":[{\"cap\":\"write\",\"target\":%S,\"scope\":\"project\"},{\"cap\":\"shell\",\"target\":\"shell:make git\",\"scope\":\"project\"}]}\n" root))
+           (bytes (lambda () (with-temp-buffer (insert-file-contents file) (buffer-string))))
+           (notes nil)
+           (listener (lambda (e) (push (alist-get :text e) notes))))
+      (make-directory (file-name-directory file) t)
+      (with-temp-file file (insert text))
+      (efrit-subscribe 'note listener)
+      (unwind-protect
+          (progn
+            ;; the project is not registered
+            (should (eq 'untrusted (efrit-settings-file-status root efrit-settings-grants-file-name)))
+            (efrit-sandbox-grant 'elisp t 'project root)
+            (message "after the grant in an unregistered project: notes %S" notes)
+            (should (equal text (funcall bytes)))
+            (should (eq 'untrusted (efrit-settings-file-status root efrit-settings-grants-file-name)))
+            (should-not (gethash root efrit-sandbox--project-grants))
+            (should (efrit-sandbox-allowed-p 'elisp t))
+            (should (cl-some (lambda (n)
+                               (string-match-p "sandbox\\.json was not written: it belongs to a project that is not registered.*1 grant(s) stand for this session only" n))
+                             notes))
+            ;; registered, but the content was never confirmed
+            (efrit-settings-register-project root)
+            (should (eq 'unconfirmed (efrit-settings-file-status root efrit-settings-grants-file-name)))
+            (efrit-sandbox-grant 'net t 'project root)
+            (message "after the grant on an unconfirmed file: notes %S" notes)
+            (should (equal text (funcall bytes)))
+            (should (efrit-sandbox-allowed-p 'net t))
+            (should (cl-some (lambda (n) (string-match-p "sandbox\\.json was not written: it holds content that was not confirmed" n))
+                             notes))
+            ;; confirmed: the next grant is saved with the two the file held
+            (efrit-settings-record-file root efrit-settings-grants-file-name)
+            (efrit-sandbox-store-forget root)
+            (efrit-sandbox-grant 'buffer '(buffer . "*efrit-sb-1b*") 'project root)
+            (message "after the grant on the confirmed file: %s" (funcall bytes))
+            (should (= 3 (length (efrit-sandbox-store--parse file))))
+            (should (eq 'confirmed (efrit-settings-file-status root efrit-settings-grants-file-name))))
+        (efrit-unsubscribe 'note listener)))))
+
 (ert-deftest test-sb-eval-network-needs-net ()
   (test-sb--in-project
     (efrit-sandbox-grant 'elisp t 'session)
@@ -1526,9 +1619,9 @@ on a file under it still asked (2026-10-20)."
 (ert-deftest test-sb-buffer-fileless-local-is-free-guarded-kinds-ask ()
   "A local buffer with no visited file needs no grant (*scratch*, a temp
 buffer: tzz 2026-11-11).  The named kinds in
-`efrit-sandbox-guarded-buffer-regexps' (the message log, shells, mail,
-eww) still ask, and a grant on one of them stands.  A fileless buffer
-whose directory is remote asks."
+`efrit-sandbox-guarded-buffer-regexps' (shells, mail, eww) still ask,
+and a grant on one of them stands.  `*Messages*' is free (tzz,
+2026-12-16).  A fileless buffer whose directory is remote asks."
   (test-sb--in-project
     (test-sb--with-buffers
       (let ((scratch (get-buffer-create "*scratch-like*"))
@@ -1538,16 +1631,17 @@ whose directory is remote asks."
         (unwind-protect
             (progn
               (should (efrit-sandbox-buffer-allowed-p scratch))
-              (should-not (efrit-sandbox-buffer-allowed-p log))
-              (should-not (efrit-sandbox-buffer-allowed-p shell))
-              (efrit-sandbox-grant 'buffer '(buffer . "*Messages*") 'session)
               (should (efrit-sandbox-buffer-allowed-p log))
+              (should-not (efrit-sandbox-guarded-buffer-p log))
+              (should-not (efrit-sandbox-buffer-allowed-p shell))
               (with-current-buffer remote (setq default-directory "/ssh:host:/home/u/"))
               (should-not (efrit-sandbox-buffer-allowed-p remote))
               ;; the reason names the kind, not a file
               (let ((efrit-sandbox-request-function
-                     (lambda (req) (should (string-match-p "mail, shell or log" (efrit-sandbox-request-detail req))) nil)))
-                (should-error (efrit-sandbox-check-buffer shell "read_buffer") :type 'efrit-sandbox-denied)))
+                     (lambda (req) (should (string-match-p "mail or shell" (efrit-sandbox-request-detail req))) nil)))
+                (should-error (efrit-sandbox-check-buffer shell "read_buffer") :type 'efrit-sandbox-denied))
+              (efrit-sandbox-grant 'buffer '(buffer . "*shell*<2>") 'session)
+              (should (efrit-sandbox-buffer-allowed-p shell)))
           (kill-buffer scratch) (kill-buffer log) (kill-buffer shell) (kill-buffer remote))))))
 
 (ert-deftest test-sb-buffer-hidden-exempt ()

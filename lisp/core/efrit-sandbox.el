@@ -389,7 +389,7 @@ LINE itself when a caller named it in `efrit-sandbox-shell-ask-every-time-lines'
 (defun efrit-sandbox-project-default-grants (&optional root)
   "ROOT's own default-grants override: a list of capabilities, or `unset'.
 An invalid list in the file counts as unset."
-  (let ((section (efrit-settings-get (or root (efrit-sandbox-project-root))
+  (let ((section (efrit-settings-get (efrit-settings-root-for (or root (efrit-sandbox-project-root)))
                                      efrit-sandbox-settings-section)))
     (if (and (hash-table-p section) (listp (gethash "default-grants" section 'unset))
              (not (eq (gethash "default-grants" section 'unset) 'unset)))
@@ -421,7 +421,8 @@ the default is noise in the user's repository (tzz, 2026-10-07)."
   (let ((same-as-default
          (and (listp grants)
               (null (cl-set-exclusive-or grants efrit-sandbox-default-project-grants)))))
-    (efrit-settings-put (or root (efrit-sandbox-project-root)) efrit-sandbox-settings-section
+    (efrit-settings-put (efrit-settings-root-for (or root (efrit-sandbox-project-root)))
+                        efrit-sandbox-settings-section
                         (unless (or (eq grants 'unset) same-as-default)
                           (let ((h (make-hash-table :test 'equal)))
                             (puthash "default-grants" (mapcar #'symbol-name grants) h)
@@ -568,8 +569,7 @@ Its visited file's canonical path when it has one, else (buffer . NAME)."
       (cons 'buffer (buffer-name buffer)))))
 
 (defcustom efrit-sandbox-guarded-buffer-regexps
-  '("\\`\\*Messages\\*\\'"           ; echoes of passwords and tokens
-    "\\`\\*\\(?:shell\\|eshell\\|terminal\\|vterm\\|ansi-term\\)"
+  '("\\`\\*\\(?:shell\\|eshell\\|terminal\\|vterm\\|ansi-term\\)"
     "\\`\\*eww"                       ; pages the user is logged in to
     "\\`\\*Article"                   ; Gnus article buffers
     "\\`\\*mu4e\\|\\`\\*notmuch"
@@ -578,8 +578,9 @@ Its visited file's canonical path when it has one, else (buffer . NAME)."
 A buffer with no visited file is otherwise free to touch: it holds
 nothing the file sandbox protects (tzz, 2026-11-11: \"the scratch
 buffer should be fair game\").  These are the exceptions: buffers that
-show the user's mail, shells with their history, pages they are
-logged in to, and the message log."
+show the user's mail, shells with their history, and pages they are
+logged in to.  `*Messages*' is not one of them, though it can hold an
+echoed password or token; add a regexp for it to get the prompt back."
   :type '(repeat regexp)
   :group 'efrit-sandbox)
 
@@ -600,54 +601,10 @@ is not mistaken for a scratch buffer."
 ;;; Canonical paths
 
 (defun efrit-sandbox-canonical (path)
-  "Canonical form of PATH for prefix comparison.
-Expanded, symlinks resolved where the path exists, directories with a
-trailing slash.  Remote identity is preserved.
-
-A remote PATH is canonicalized lexically only: deciding whether to
-ask must not open a TRAMP connection (that made the sandbox itself
-connect to a host, or hang on one that is down, 2026-09-28), and the
-policy is per host anyway, so symlinks there do not change the
-answer.  The remote identity is kept as written."
-  (if (file-remote-p path)
-      (let* ((remote (file-remote-p path))
-             (local (file-remote-p path 'localname))
-             (clean (if (and local (file-name-absolute-p local))
-                        (let ((file-name-handler-alist nil))
-                          (expand-file-name local "/"))
-                      (or local "/"))))
-        (concat remote (if (and (string-suffix-p "/" (or local "")) (not (string= clean "/")))
-                           (file-name-as-directory clean)
-                         clean)))
-    (efrit-sandbox--canonical-local path)))
-
-(defun efrit-sandbox--canonical-local (path)
-  "`efrit-sandbox-canonical' for a local PATH (may touch the filesystem)."
-  (let* ((expanded (expand-file-name path))
-         (resolved (if (file-exists-p expanded)
-                       (condition-case nil (file-truename expanded) (error expanded))
-                     ;; resolve the deepest existing ancestor so a new
-                     ;; path under a symlinked dir canonicalizes right.
-                     ;; All the way up, not one level: `mkdir -p
-                     ;; old/files' under a symlinked checkout left the
-                     ;; symlink unresolved, the grant (on the truename)
-                     ;; did not match, and the user's `p' looked
-                     ;; ignored (tzz, 2026-10-15: "note I DID grant
-                     ;; write access")
-                     (let ((dir (directory-file-name expanded)) (tail nil))
-                       (while (and dir (not (file-exists-p dir))
-                                   (not (equal dir (directory-file-name (file-name-directory dir)))))
-                         (push (file-name-nondirectory dir) tail)
-                         (setq dir (directory-file-name (file-name-directory dir))))
-                       (if (and dir (file-exists-p dir) tail)
-                           (concat (file-name-as-directory
-                                    (condition-case nil (file-truename dir) (error dir)))
-                                   (mapconcat #'identity tail "/")
-                                   (if (directory-name-p expanded) "/" ""))
-                         expanded)))))
-    (if (file-directory-p resolved)
-        (file-name-as-directory resolved)
-      resolved)))
+  "Canonical form of PATH for prefix comparison: `efrit-canonical-path'.
+The settings registry keys its roots on the same function, so a
+root the sandbox asks about is a root the registry knows."
+  (efrit-canonical-path path))
 
 (defun efrit-sandbox--under-p (path prefix)
   "Non-nil if canonical PATH is PREFIX or below it, on the same host."
@@ -681,11 +638,8 @@ everything."
            (dir (let ((d dir))
                   (while (and d (not (file-directory-p d)) (not (string= d "/")))
                     (setq d (file-name-directory (directory-file-name d))))
-                  d))
-           (top (and dir (efrit-sandbox--git-toplevel dir)))
-           (home (efrit-sandbox-canonical "~")))
-      (and top (not (string= top home)) (not (string= top "/"))
-           top))))
+                  d)))
+      (and dir (efrit-checkout-root dir)))))
 
 (defun efrit-sandbox-grants-for (cap target root)
   "The grants that may cover CAP on TARGET: ROOT's, and the target's repo's.
@@ -974,32 +928,6 @@ write."
 
 (declare-function efrit-review-confidence-take-grant "efrit-review-confidence")
 (declare-function efrit-grant-history-record "efrit-grant-history")
-
-(defvar efrit-sandbox--git-toplevel-cache (make-hash-table :test 'equal)
-  "Directory -> its git top-level (or `none'), for `efrit-sandbox--git-toplevel'.")
-
-(defun efrit-sandbox--git-toplevel (dir)
-  "The canonical git work-tree root containing DIR, or nil.
-Cached per directory; a repository created after the first lookup is
-seen after `efrit-sandbox-forget-git-toplevels'."
-  (let ((cached (gethash dir efrit-sandbox--git-toplevel-cache)))
-    (cond
-     ((eq cached 'none) nil)
-     (cached cached)
-     (t
-      ;; VC finds the work tree without running git (the backend walks
-      ;; up for its marker directory); a remote DIR is never probed
-      (let* ((top (and (not (file-remote-p dir))
-                       (file-directory-p dir)
-                       (let* ((backend (ignore-errors (vc-responsible-backend dir)))
-                              (root (and backend (ignore-errors (vc-call-backend backend 'root dir)))))
-                         (and root (efrit-sandbox-canonical (expand-file-name root)))))))
-        (puthash dir (or top 'none) efrit-sandbox--git-toplevel-cache)
-        top)))))
-
-(defun efrit-sandbox-forget-git-toplevels ()
-  "Drop the git top-level cache."
-  (clrhash efrit-sandbox--git-toplevel-cache))
 
 (defun efrit-sandbox-grant (cap target scope &optional root)
   "Record a grant of CAP on TARGET at SCOPE for ROOT.
@@ -2316,7 +2244,7 @@ buffers visiting a file inside the project are allowed without asking."
                      ((stringp target)
                       (format "the buffer %s visits a file outside the project" (buffer-name buffer)))
                      ((efrit-sandbox-guarded-buffer-p buffer)
-                      (format "the buffer %s is one that shows the user's mail, shell or log (efrit-sandbox-guarded-buffer-regexps)"
+                      (format "the buffer %s is one that shows the user's mail or shell (efrit-sandbox-guarded-buffer-regexps)"
                               (buffer-name buffer)))
                      (t (format "the buffer %s has no file and is on a remote host" (buffer-name buffer))))))))))))
 

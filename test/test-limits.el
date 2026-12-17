@@ -282,6 +282,43 @@ the loop never saw it."
     (efrit-settings-forget)
     (should (= 5400 (efrit-limits-effective 'session-timeout 1800)))))
 
+(ert-deftest test-limits-project-raise-from-a-subdirectory-goes-to-the-checkout ()
+  "A session rooted in a subdirectory of a checkout saves a limit, and the
+sandbox's default grants, in the checkout's settings file, where its
+project grants go (a raise \"for this project\" from files/ went to
+files/.efrit/settings.json).  A settings file below the
+checkout root is not read, even a confirmed one."
+  (skip-unless (executable-find "git"))
+  (test-limits--in-project
+    (let* ((repo (file-name-as-directory (file-truename (make-temp-file "efrit-lim-repo-" t))))
+           (sub (file-name-as-directory (expand-file-name "sub" repo)))
+           (efrit-project-root sub)
+           (efrit-sandbox-default-project-grants '(read)))
+      (unwind-protect
+          (progn
+            (make-directory sub)
+            (let ((default-directory repo))
+              (should (eq 0 (call-process "git" nil nil nil "init" "-q"))))
+            (efrit-sandbox-forget-git-toplevels)
+            (message "settings root for %s: %s" sub (efrit-settings-project-root))
+            (should (equal repo (efrit-settings-project-root)))
+            (efrit-limits-set 'max-tool-calls 60 'project)
+            (efrit-sandbox-set-project-default-grants '(read write) sub)
+            (should (file-exists-p (expand-file-name ".efrit/settings.json" repo)))
+            (should-not (file-exists-p (expand-file-name ".efrit" sub)))
+            (efrit-settings-forget)
+            (should (= 60 (efrit-limits-effective 'max-tool-calls 30)))
+            (should (equal '(read write) (efrit-sandbox-project-default-grants sub)))
+            ;; no fallback below the checkout root
+            (make-directory (expand-file-name ".efrit" sub))
+            (with-temp-file (expand-file-name ".efrit/settings.json" sub)
+              (insert "{\"version\":1,\"limits\":{\"max-tool-calls\":99}}"))
+            (efrit-settings-record-file sub efrit-settings-file-name)
+            (efrit-settings-forget)
+            (should (= 60 (efrit-limits-effective 'max-tool-calls 30))))
+        (efrit-sandbox-forget-git-toplevels)
+        (delete-directory repo t)))))
+
 (ert-deftest test-limits-turn-clock-uses-the-sessions-waiting-time ()
   "The turn clock subtracts the prompt time of its own session, wherever
 it is read.  Prompts are booked inside the session (tools run there);

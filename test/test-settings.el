@@ -132,6 +132,55 @@ sections."
       (should (equal (efrit-settings-known-projects) (list a b)))
       (should (= 0 (logand (file-modes (efrit-settings-registry-file)) #o077))))))
 
+(ert-deftest test-settings-symlinked-root-is-one-project ()
+  "A project reached through a symlink and by its real path is one root.
+The sandbox asks with the real path; a root registered through the
+symlink was \"not registered\" for that spelling and the project's
+grants file was ignored.  A registry that an earlier
+efrit wrote with the symlink spelling still counts, and two spellings
+in one registry are one project."
+  (test-settings--in-project
+    (let* ((real (progn (make-directory (expand-file-name "real" root))
+                        (file-name-as-directory (file-truename (expand-file-name "real" root)))))
+           (link (file-name-as-directory (expand-file-name "link" root))))
+      (make-symbolic-link (directory-file-name real) (directory-file-name link))
+      (should (equal real (efrit-settings-root-key link)))
+      (should (equal real (efrit-settings-root-key real)))
+      ;; saved through the symlink: registered and confirmed under both spellings
+      (efrit-settings-put link "limits" (test-settings--obj "max-iterations" 7))
+      (should (file-exists-p (expand-file-name ".efrit/settings.json" real)))
+      (dolist (spelling (list link real))
+        (should (efrit-settings-trusted-p spelling))
+        (should (eq 'confirmed (efrit-settings-file-status spelling efrit-settings-file-name)))
+        (efrit-settings-forget)
+        (should (= 7 (gethash "max-iterations" (efrit-settings-get spelling "limits")))))
+      (should (equal (list real) (efrit-settings-known-projects)))
+      ;; a registry written with the symlink spelling only
+      (let ((hash (efrit-settings-file-hash (efrit-settings-file real)))
+            (registry (make-hash-table :test 'equal))
+            (files (make-hash-table :test 'equal))
+            (names (make-hash-table :test 'equal)))
+        (puthash efrit-settings-file-name hash names)
+        (puthash link names files)
+        (puthash "version" 1 registry)
+        (puthash "projects" (vector link) registry)
+        (puthash "files" files registry)
+        (efrit-settings-write-json (efrit-settings-registry-file) registry)
+        (efrit-settings-forget)
+        (should (efrit-settings-trusted-p real))
+        (should (equal hash (efrit-settings-confirmed-hash real efrit-settings-file-name)))
+        (should (eq 'confirmed (efrit-settings-file-status real efrit-settings-file-name)))
+        ;; both spellings in one registry: one project, and the hash of
+        ;; the spelling registered more recently is the one in force
+        (let ((stale (make-hash-table :test 'equal)))
+          (puthash efrit-settings-file-name "0000" stale)
+          (puthash real stale files)
+          (puthash "projects" (vector link real) registry)
+          (efrit-settings-write-json (efrit-settings-registry-file) registry)
+          (should (equal (list real) (efrit-settings-known-projects)))
+          (should (equal hash (efrit-settings-confirmed-hash real efrit-settings-file-name)))
+          (should (eq 'confirmed (efrit-settings-file-status link efrit-settings-file-name))))))))
+
 (ert-deftest test-settings-write-json-is-utf-8-without-prompt ()
   "`json-serialize' returns unibyte UTF-8; the writer must not hand it to a
 multibyte buffer, where it becomes raw bytes and a coding prompt."
