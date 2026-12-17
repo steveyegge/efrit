@@ -46,7 +46,7 @@
 (require 'efrit-review)
 (require 'efrit-limits)
 (require 'efrit-permissions)
-;; the variables behind the limits (`efrit-limits--variable'), so the
+;; the variables behind the limits (`efrit-limits-default'), so the
 ;; value column shows the real default rather than nil
 (require 'efrit-repl-loop)
 (require 'efrit-do-circuit-breaker)
@@ -217,8 +217,7 @@ Empty when every file present is confirmed."
           rows)
     ;; limits
     (dolist (name efrit-limits-known)
-      (let* ((var (efrit-limits--variable name))
-             (default (and var (boundp var) (symbol-value var)))
+      (let* ((default (car (efrit-limits-default name)))
              (project (alist-get name (efrit-limits-project-overrides root)))
              (session (alist-get name (gethash root efrit-limits--session)))
              (effective (efrit-limits-effective name default root)))
@@ -609,8 +608,7 @@ The same editor as `efrit-permissions', limited to one project."
 
 (defun efrit-permissions--limit-set (scope)
   (let* ((id efrit-permissions--row) (name (plist-get id :name)) (root (plist-get id :root))
-         (var (efrit-limits--variable name))
-         (current (efrit-limits-effective name (and var (boundp var) (symbol-value var)) root))
+         (current (efrit-limits-effective name (car (efrit-limits-default name)) root))
          (n (read-number (format "%s for this %s: " name scope) current)))
     (efrit-limits-set name n scope root)
     (efrit-permissions--after-edit)))

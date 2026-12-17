@@ -260,6 +260,26 @@ Same rule as the sandbox prompt: nothing but the user decides."
     ('session-timeout 'efrit-session-timeout)
     (_ nil)))
 
+(defvar efrit-do-max-tool-calls-by-level)
+
+(defun efrit-limits-default (name)
+  "The default of limit NAME for the code that runs now: (VALUE . VARIABLE).
+VARIABLE is the user option that VALUE comes from.  VALUE is nil when
+the library of that option is not loaded.
+
+The default of `max-tool-calls' depends on the approval level: a
+session at a level in `efrit-do-max-tool-calls-by-level' has the cap
+of that level.  Code that runs outside any session has no level and
+gets the plain option, as in `efrit-limits-auto-raise-p'."
+  (let ((variable (efrit-limits--variable name))
+        (level-cap (and (eq name 'max-tool-calls)
+                        (boundp 'efrit-do-max-tool-calls-by-level)
+                        (efrit-approval--session)
+                        (alist-get (efrit-approval-level) efrit-do-max-tool-calls-by-level))))
+    (if level-cap
+        (cons level-cap 'efrit-do-max-tool-calls-by-level)
+      (cons (and variable (boundp variable) (symbol-value variable)) variable))))
+
 (defun efrit-limits--why (name)
   "One sentence on what limit NAME protects against."
   (pcase name
@@ -294,7 +314,7 @@ Same rule as the sandbox prompt: nothing but the user decides."
   "Heading: what happened, why the limit exists, where it is set."
   (let* ((c efrit-limits--context)
          (name (plist-get c :name))
-         (var (efrit-limits--variable name))
+         (var (cdr (efrit-limits-default name)))
          (root (abbreviate-file-name (directory-file-name (plist-get c :root)))))
     (concat
      (propertize (format "Efrit reached %s %s this turn — the limit for %s%s"
@@ -347,13 +367,12 @@ Same rule as the sandbox prompt: nothing but the user decides."
              (if (file-exists-p file) "" "  (not written yet)"))
      (mapconcat
       (lambda (name)
-        (let ((var (efrit-limits--variable name)))
-          (format "%-16s default %-5s session %-5s project %-5s once %s"
-                  name
-                  (if (and var (boundp var)) (symbol-value var) "-")
-                  (or (alist-get name (gethash root efrit-limits--session)) "-")
-                  (or (alist-get name project) "-")
-                  (or (gethash (cons (efrit-limits--once-owner root) name) efrit-limits--once) "-"))))
+        (format "%-16s default %-5s session %-5s project %-5s once %s"
+                name
+                (or (car (efrit-limits-default name)) "-")
+                (or (alist-get name (gethash root efrit-limits--session)) "-")
+                (or (alist-get name project) "-")
+                (or (gethash (cons (efrit-limits--once-owner root) name) efrit-limits--once) "-")))
       efrit-limits-known "\n")
      "\n\nA raise never lowers a limit; M-x efrit-limits-reset-session forgets session raises.")))
 

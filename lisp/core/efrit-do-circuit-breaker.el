@@ -94,6 +94,26 @@ terminated.  This prevents infinite loops from burning through API tokens."
   :type 'integer
   :group 'efrit-do-circuit-breaker)
 
+(defcustom efrit-do-max-tool-calls-by-level '((auto . 100) (YOLO . 100))
+  "Tool calls per turn for a session at an approval level: (LEVEL . CALLS).
+A session at a LEVEL listed here has CALLS as its cap in place of
+`efrit-do-max-tool-calls-per-session'.  A session at another level,
+and code that runs outside any session, keep that option.
+
+The default gives levels auto and YOLO a higher cap.  At those levels
+the tools of the project run without a prompt, so a long task reaches
+the plain cap in normal work, and then the limit question interrupts
+it.  Levels manual and verify are not listed: a person answers
+prompts there already.  Add a level, or raise CALLS, when turns at
+that level stop at the cap in normal work.
+
+A limit raised for the session or saved for the project replaces
+CALLS, a lower one too (`efrit-limits-effective').  CALLS of 0 means
+no cap at that level."
+  :type '(alist :key-type (choice (const manual) (const verify) (const auto) (const YOLO))
+                :value-type integer)
+  :group 'efrit-do-circuit-breaker)
+
 (defcustom efrit-do-max-same-tool-calls 100
   "Maximum consecutive calls to the same tool before that tool is blocked.
 Consecutive calls with different targets are fan-out, not a loop: one
@@ -362,8 +382,11 @@ else the hash of the whole input, else nil."
     0))
 
 (defun efrit-do--tool-call-cap ()
-  "The tool-call cap in force: `efrit-do-max-tool-calls-per-session' unless raised."
-  (efrit-limits-effective 'max-tool-calls efrit-do-max-tool-calls-per-session))
+  "The tool-call cap in force for the code that runs now.
+A raise (once, session, project) replaces the default, which is the
+cap of the session's approval level or
+`efrit-do-max-tool-calls-per-session' (`efrit-limits-default')."
+  (efrit-limits-effective 'max-tool-calls (car (efrit-limits-default 'max-tool-calls))))
 
 (defun efrit-do--circuit-breaker-check-limits (tool-name &optional tool-input)
   "Check circuit breaker limits before executing TOOL-NAME with TOOL-INPUT.
@@ -412,9 +435,10 @@ Uses efrit--safe-execute for error handling."
                         (>= efrit-do--session-tool-count cap)
                         (not (efrit-limits-ask-to-raise 'max-tool-calls cap))))
                  (setq efrit-do--circuit-breaker-tripped
-                       (format "Tool-call limit for this turn reached: %d/%d (efrit-do-max-tool-calls-per-session). Last tool: %s (consecutive: %d)"
+                       (format "Tool-call limit for this turn reached: %d/%d (%s). Last tool: %s (consecutive: %d)"
                                efrit-do--session-tool-count
                                (efrit-do--tool-call-cap)
+                               (cdr (efrit-limits-default 'max-tool-calls))
                                (or efrit-do--last-tool-called "none")
                                efrit-do--tool-call-count))
                  (cons nil efrit-do--circuit-breaker-tripped))
@@ -506,7 +530,7 @@ Updates counters and session tracking. Uses efrit--safe-execute for safety."
          (efrit-log 'debug "Circuit breaker: tool=%s count=%d/%d same=%d/%d identical=%d/%d"
                     tool-name
                     efrit-do--session-tool-count
-                    efrit-do-max-tool-calls-per-session
+                    (efrit-do--tool-call-cap)
                     efrit-do--tool-call-count
                     efrit-do-max-same-tool-calls
                     efrit-do--identical-call-count

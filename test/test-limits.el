@@ -374,6 +374,79 @@ and prompt time booked outside any session inflated every turn."
         (should efrit-do--circuit-breaker-tripped))
       (efrit-do--circuit-breaker-reset))))
 
+(ert-deftest test-limits-tool-call-cap-follows-the-approval-level ()
+  "A session at a level in `efrit-do-max-tool-calls-by-level' has that
+cap.  A session at another level, and code outside any session, keep
+`efrit-do-max-tool-calls-per-session'.  The limit prompt shows the cap
+of the level and names the option that it comes from.  A limit saved
+for the project replaces the cap of the level, a lower one too."
+  (require 'efrit-do-circuit-breaker)
+  (test-limits--in-project
+    (let ((efrit-do-max-tool-calls-per-session 30)
+          (efrit-do-max-tool-calls-by-level '((auto . 100) (YOLO . 120))))
+      (pcase-dolist (`(,level ,cap ,variable)
+                     '((manual 30 efrit-do-max-tool-calls-per-session)
+                       (verify 30 efrit-do-max-tool-calls-per-session)
+                       (auto 100 efrit-do-max-tool-calls-by-level)
+                       (YOLO 120 efrit-do-max-tool-calls-by-level)))
+        (let ((session (efrit-repl-session-create)))
+          (efrit-approval-set level session)
+          (efrit-with-session (efrit-repl-session-id session)
+            (let ((efrit-limits--context
+                   (list :name 'max-tool-calls :current cap :step 50 :root root)))
+              (message "level %s: default %S, cap %s" level
+                       (efrit-limits-default 'max-tool-calls) (efrit-do--tool-call-cap))
+              (should (equal (cons cap variable) (efrit-limits-default 'max-tool-calls)))
+              (should (= cap (efrit-do--tool-call-cap)))
+              (should (string-match-p (format "(%s)" variable) (efrit-limits--menu-description)))
+              (should (string-match-p (format "^max-tool-calls +default %d +session" cap)
+                                      (efrit-limits--details-text)))))))
+      ;; code outside any session has no level: the default level does not count
+      (let ((efrit-current-session-id nil) (efrit-approval-default 'auto))
+        (should (= 30 (efrit-do--tool-call-cap))))
+      (efrit-limits-set 'max-tool-calls 60 'project)
+      (let ((session (efrit-repl-session-create)))
+        (efrit-approval-set 'auto session)
+        (efrit-with-session (efrit-repl-session-id session)
+          (should (= 60 (efrit-do--tool-call-cap))))))))
+
+(ert-deftest test-limits-circuit-breaker-asks-at-the-cap-of-the-level ()
+  "A session at level auto passes the plain cap with no question and is
+asked at the cap of its level.  The debug line of each call and the
+message of the stopped turn show the cap in force: the debug line
+said 15/30 for a session whose cap was 100 (2026-12-16)."
+  (require 'efrit-do-circuit-breaker)
+  (test-limits--in-project
+    (let* ((efrit-do-max-tool-calls-per-session 30)
+           (efrit-do-max-tool-calls-by-level '((auto . 100)))
+           (efrit-do-circuit-breaker-enabled t)
+           (efrit-limits-ask t) (noninteractive nil)
+           (session (efrit-repl-session-create))
+           (asked 0) (logged nil))
+      (efrit-approval-set 'auto session)
+      (efrit-with-session (efrit-repl-session-id session)
+        (efrit-do--circuit-breaker-reset)
+        (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
+                  ((symbol-function 'efrit-limits--ask-in-echo-area)
+                   (lambda () (cl-incf asked) nil))
+                  ((symbol-function 'efrit-log)
+                   (lambda (level fmt &rest args)
+                     (when (eq level 'debug) (push (apply #'format fmt args) logged)))))
+          (setq efrit-do--session-tool-count 30)
+          (should (car (efrit-do--circuit-breaker-check-limits "read_file" nil)))
+          (should (= 0 asked))
+          (efrit-do--circuit-breaker-record-call "read_file")
+          (ert-info ((format "debug lines: %S" logged))
+            (should (cl-some (lambda (line) (string-match-p "count=31/100 " line)) logged)))
+          (setq efrit-do--session-tool-count 100)
+          (let ((result (efrit-do--circuit-breaker-check-limits "read_file" nil)))
+            (ert-info ((format "result at the cap: %S, asked %d" result asked))
+              (should-not (car result))
+              (should (= 1 asked))
+              (should (string-match-p "100/100 (efrit-do-max-tool-calls-by-level)"
+                                      (cdr result))))))
+        (efrit-do--circuit-breaker-reset)))))
+
 (ert-deftest test-limits-menu-details-toggle-and-yank ()
   (test-limits--in-project
     (let ((efrit-limits--context (list :name 'max-tool-calls :current 30 :step 50 :root root))
