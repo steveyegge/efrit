@@ -26,10 +26,11 @@
 ;;      content-policy refusal) is not: sending it again gets the same
 ;;      answer.
 ;;   2. Retry the same request with a growing pause
-;;      (`efrit-reconnect-backoff-seconds'), noting each try in the
-;;      transcript.  Before each retry a cheap probe asks the endpoint
-;;      whether it answers at all; while it does not, the pause is
-;;      spent waiting rather than failing.
+;;      (`efrit-reconnect-backoff-seconds').  A try inside the budget
+;;      goes to the efrit log only: the transcript shows a failure
+;;      when the budget is spent, not before.  Before each retry a
+;;      cheap probe asks the endpoint whether it answers at all; while
+;;      it does not, the pause is spent waiting rather than failing.
 ;;   3. After the budget (`efrit-reconnect-max-retries') the turn pauses
 ;;      on a question: keep waiting (probe every
 ;;      `efrit-reconnect-wait-poll-seconds', resume by itself), retry now,
@@ -65,7 +66,10 @@ keep waiting."
 
 (defcustom efrit-reconnect-max-retries 4
   "Retries before the turn pauses and asks whether to keep waiting or abort.
-nil: never ask, keep retrying with the last backoff."
+A retry inside this budget goes to the efrit log only; the failure is
+shown, with the count of tries, when the budget is spent.
+nil: never ask, keep retrying with the last backoff.  No question ever
+follows then, so each try is noted in the transcript."
   :type '(choice (const :tag "Retry forever" nil) integer)
   :group 'efrit-reconnect)
 
@@ -242,6 +246,16 @@ failed in a row while :waiting after a probe said the endpoint is up.")
   (efrit-publish 'note `((:session-id . ,session-id) (:text . ,(concat "⇄ " text))
                          (:face . ,(or face 'warning)) (:kind . reconnect))))
 
+(defun efrit-reconnect--report (session-id text shown &optional face)
+  "Report TEXT about SESSION-ID's connection: a transcript note in FACE when SHOWN, else a log line.
+A retry inside the budget is not SHOWN: a retry that gets through asks
+nothing of the user, and the failure is shown with the count of tries
+when the budget is spent.  With no budget (`efrit-reconnect-max-retries'
+nil) no question ever follows, so every try is shown."
+  (if shown
+      (efrit-reconnect--note session-id text face)
+    (efrit-log 'info "reconnect %s: %s" session-id text)))
+
 ;;;; Deciding
 
 (defun efrit-reconnect-handle-failure (session-id error-text retry ask)
@@ -286,11 +300,12 @@ reached while waiting."
         t)
        (t
         (let ((pause (efrit-reconnect-backoff attempt)))
-          (efrit-reconnect--note session-id
-                                 (format "request failed in transit (%s); retry %d%s in %ss, the turn's work is kept"
-                                         (efrit-reconnect--short error-text) attempt
-                                         (if efrit-reconnect-max-retries (format " of %d" efrit-reconnect-max-retries) "")
-                                         pause))
+          (efrit-reconnect--report session-id
+                                   (format "request failed in transit (%s); retry %d%s in %ss, the turn's work is kept"
+                                           (efrit-reconnect--short error-text) attempt
+                                           (if efrit-reconnect-max-retries (format " of %d" efrit-reconnect-max-retries) "")
+                                           pause)
+                                   (null efrit-reconnect-max-retries))
           (efrit-reconnect--schedule-probe session-id pause nil)
           t))))))
 
@@ -312,7 +327,10 @@ and no question is asked."
                              (cond
                               ((not (gethash session-id efrit-reconnect--state)) nil) ; turn ended meanwhile
                               (up
-                               (efrit-reconnect--note session-id "the endpoint answers again; retrying the request" 'success)
+                               ;; shown where the failure was shown: after the
+                               ;; question (SLOW), or with no budget
+                               (efrit-reconnect--report session-id "the endpoint answers again; retrying the request"
+                                                        (or slow (null efrit-reconnect-max-retries)) 'success)
                                (efrit-publish 'reconnect-retry `((:session-id . ,session-id)
                                                                  (:attempt . ,(efrit-reconnect-attempts session-id))))
                                (when-let* ((retry (efrit-reconnect--get session-id :retry)))

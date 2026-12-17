@@ -137,6 +137,72 @@ an answer of abort clears the state."
       (efrit-unsubscribe 'note sub)
       (efrit-reconnect-reset id))))
 
+(ert-deftest test-reconnect-retry-inside-the-budget-is-quiet ()
+  "A request that fails in transit and gets through on a retry inside the
+budget leaves no note in the transcript, and its log lines are at level
+info, which the echo area does not show (tzz, 2026-12-16: \"these
+network errors are super annoying\"; three failures that day each
+recovered on the first retry).  When the budget is spent the failure is
+shown with the count of tries.  A failure the server would repeat is
+logged as an error at once.  With no budget every try is shown."
+  (let* ((id "rc-quiet")
+         (efrit-reconnect-backoff-seconds '(0.05))
+         (efrit-reconnect-max-retries 2)
+         (efrit-reconnect-probe-function (lambda (cb) (funcall cb t)))
+         (efrit-log-buffer " *test-rc-quiet-log*")
+         (efrit-log-level 'info)
+         (case-fold-search nil)
+         (retries 0) (asked 0)
+         (retry (lambda () (cl-incf retries)))
+         (ask (lambda () (cl-incf asked)))
+         (notes nil)
+         (sub (lambda (e) (push (alist-get :text e) notes)))
+         (log (lambda () (with-current-buffer efrit-log-buffer (buffer-string))))
+         (text "API Error (provider_connection_failed): provider closed the stream before sending a completion marker (upstream connection ended mid-stream)"))
+    (efrit-subscribe 'note sub)
+    (unwind-protect
+        (progn
+          (efrit-reconnect-reset id)
+          ;; the first failure: logged by the loop, taken over, retried
+          (efrit-loop--log-api-failure text)
+          (should (efrit-reconnect-handle-failure id text retry ask))
+          (test-rc--drain 0.3)
+          (message "log after one quiet retry:\n%s" (funcall log))
+          (should (= 1 retries))
+          (should (null notes))
+          (should (string-match-p "INFO: API request failed: API Error (provider_connection_failed)" (funcall log)))
+          (should (string-match-p "INFO: reconnect rc-quiet: request failed in transit (.*); retry 1 of 2 in 0.05s" (funcall log)))
+          (should (string-match-p "INFO: reconnect rc-quiet: the endpoint answers again; retrying the request" (funcall log)))
+          (should-not (string-match-p "\\] \\(?:WARN\\|ERROR\\): " (funcall log)))
+          ;; the second: quiet too
+          (should (efrit-reconnect-handle-failure id text retry ask))
+          (test-rc--drain 0.3)
+          (should (= 2 retries))
+          (should (null notes))
+          ;; the third is past the budget: shown, with the count, and asked
+          (should (efrit-reconnect-handle-failure id text retry ask))
+          (message "notes when the budget is spent: %S" notes)
+          (should (= 1 asked))
+          (should (= 1 (length notes)))
+          (should (string-match-p "the connection failed 2 times (.*provider_connection_failed.*); asking what to do"
+                                  (car notes)))
+          ;; a failure the server would repeat is an error at once
+          (efrit-loop--log-api-failure "API Error (invalid_request_error): bad field")
+          (should (string-match-p "ERROR: API request failed: API Error (invalid_request_error)" (funcall log)))
+          ;; no budget: no question ever follows, so each try is shown
+          (efrit-reconnect-reset id)
+          (setq notes nil)
+          (let ((efrit-reconnect-max-retries nil))
+            (should (efrit-reconnect-handle-failure id text retry ask))
+            (test-rc--drain 0.3)
+            (message "notes with no budget: %S" notes)
+            (should (= 3 retries))
+            (should (cl-some (lambda (n) (string-match-p "failed in transit" n)) notes))
+            (should (cl-some (lambda (n) (string-match-p "answers again" n)) notes))))
+      (efrit-unsubscribe 'note sub)
+      (efrit-reconnect-reset id)
+      (when (get-buffer efrit-log-buffer) (kill-buffer efrit-log-buffer)))))
+
 (ert-deftest test-reconnect-answer-through-the-repl-publishes-a-string-label ()
   "`efrit-repl-loop-resume-after-reconnect-answer' tells the UI what it waits
 for; the label must be a string, not the form that computes one (2026-12-09

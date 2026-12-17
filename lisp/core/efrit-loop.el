@@ -549,6 +549,20 @@ nothing done, when no limit question is pending."
 
 
 
+(declare-function efrit-reconnect-transient-p "efrit-reconnect")
+
+(defun efrit-loop--log-api-failure (error)
+  "Log ERROR, the failure of an API request, at the level its handling needs.
+A failure in transit is retried (`efrit-loop--call-api'), and
+efrit-reconnect shows it when the retries run out, so it is logged at
+level info: level error also writes to the echo area, once per try.
+Any other failure ends the turn and is logged as an error."
+  (efrit-log (if (and (require 'efrit-reconnect nil t)
+                      (efrit-reconnect-transient-p error))
+                 'info
+               'error)
+             "API request failed: %s" error))
+
 (defun efrit-loop-api-call (session-id messages callback adapter)
   "Make the canonical async Claude API call for SESSION-ID with MESSAGES.
 CALLBACK is (lambda (response error) ...) called when complete.
@@ -599,7 +613,7 @@ engine has no view of which interface owns them."
              (when (and response (efrit-response-error response))
                (setq error (efrit-error-message (efrit-response-error response))
                      response nil))
-             (when error (efrit-log 'error "API request failed: %s" error))
+             (when error (efrit-loop--log-api-failure error))
              (let ((efrit-loop--streamed-text shown))
                (funcall callback response error)))
            (lambda (text)
@@ -614,7 +628,7 @@ engine has no view of which interface owns them."
                                     (efrit-response-error response)))
            (funcall callback response nil)))
        (lambda (error-msg)
-         (efrit-log 'error "API request failed: %s" error-msg)
+         (efrit-loop--log-api-failure error-msg)
          (funcall callback nil error-msg))))))
 
 (defun efrit-loop--mark-partial (content)
