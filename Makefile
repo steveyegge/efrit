@@ -267,7 +267,8 @@ lint-defun:
 # run: make test-unit TEST_FILES="test/test-api.el test/test-vcs.el".
 # TEST_SELECTOR is a regexp on test names; each suite runs the tests
 # that match: make test-unit TEST_FILES="test/test-vcs.el" TEST_SELECTOR="ahead".
-# It reaches the runner through the environment, so no shell reads it.
+# It reaches the runner through the environment and as it was given
+# ($(value ...)): no shell reads it, and make does not expand a "$" in it.
 # EFRIT_TEST_JOBS (default 4) suites run at once.
 TEST_FILES ?=
 TEST_SELECTOR ?=
@@ -307,7 +308,7 @@ autoloads: lisp/efrit-autoloads.el
 lisp/efrit-autoloads.el: $(EL_FILES) lisp/dev/efrit-gen-autoloads.el
 	@$(EMACS_BATCH) -l lisp/dev/efrit-gen-autoloads.el
 
-test-unit: export EFRIT_TEST_SELECTOR = $(TEST_SELECTOR)
+test-unit: export EFRIT_TEST_SELECTOR = $(value TEST_SELECTOR)
 test-unit:
 	@EFRIT_TEST_EMACS="$(EMACS)" $(EMACS_BATCH) -l lisp/dev/efrit-run-tests.el -f efrit-run-tests-main $(TEST_FILES)
 

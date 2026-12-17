@@ -187,6 +187,32 @@ when TEST_SELECTOR is not given; the empty string selects every test."
   (let ((process-environment (cons "EFRIT_TEST_SELECTOR=" process-environment)))
     (should-not (efrit-run-tests--selector))))
 
+(ert-deftest test-run-tests-make-hands-the-selector-to-the-runner-unchanged ()
+  "`make test-unit TEST_SELECTOR=REGEXP' puts REGEXP in the runner's
+environment as it was given.  To make, a `$' starts a variable
+reference: the selector \"exit-code$\" reached the runner as
+\"exit-code\" (2026-12-17).  The recipe's Emacs is replaced here by a
+command that prints the variable, so no suite runs."
+  (skip-unless (executable-find "make"))
+  (let ((default-directory efrit-run-tests--repo)
+        ;; this suite runs under `make test-unit', whose own variables
+        ;; and flags must not reach the make that is tested
+        (process-environment
+         (cl-remove-if (lambda (entry)
+                         (string-match-p
+                          "\\`\\(?:MAKEFLAGS\\|MFLAGS\\|MAKELEVEL\\|TEST_SELECTOR\\|EFRIT_TEST_SELECTOR\\)="
+                          entry))
+                       process-environment)))
+    (dolist (selector '("test-vcs-ahead" "exit-code$" "a$b" "\\`test-\\(vcs\\|api\\)-"))
+      (with-temp-buffer
+        (let ((status (call-process "make" nil t nil "test-unit"
+                                    "EMACS_BATCH=printenv EFRIT_TEST_SELECTOR; :"
+                                    (concat "TEST_SELECTOR=" selector))))
+          (ert-info ((format "selector %S, make exit %s, output:\n%s"
+                             selector status (buffer-string)))
+            (should (equal 0 status))
+            (should (equal (concat selector "\n") (buffer-string)))))))))
+
 (ert-deftest test-run-tests-ending-tells-a-signal-from-an-exit-code ()
   "`process-exit-status' is the signal number for a killed process, so
 the number alone does not say which of the two happened."
