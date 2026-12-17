@@ -43,6 +43,7 @@
 (require 'efrit-log)
 (require 'efrit-settings)
 (require 'efrit-events)
+(require 'efrit-approval)
 
 (defvar transient-post-exit-hook)
 (declare-function efrit-limits-menu "efrit-limits")
@@ -62,6 +63,23 @@ nil restores the old behaviour: the turn ends at the cap."
 (defcustom efrit-limits-continue-step 50
   "How many more API calls \"continue once\" allows before asking again."
   :type 'integer
+  :group 'efrit-limits)
+
+(defcustom efrit-limits-time-auto-raise-levels '(verify auto YOLO)
+  "Approval levels at which the working-seconds limit is raised without asking.
+When a session at one of these levels reaches `efrit-session-timeout',
+the turn continues for one more step, as the menu's \"continue\" answer
+does, and a note in the transcript says so.  The raise is not counted:
+a turn that keeps working is raised each time it reaches the limit.
+The caps on API calls and on tool calls still ask, and they are the
+ones that stop a turn that loops.
+
+The default leaves the question to level manual, where every step is
+watched.  Remove a level to get the question back there; nil asks at
+every level.  The raise replaces a question that would open: with
+`efrit-limits-ask' nil, or in batch, the turn ends at the limit as
+before."
+  :type '(set (const manual) (const verify) (const auto) (const YOLO))
   :group 'efrit-limits)
 
 (defconst efrit-limits-section "limits"
@@ -446,10 +464,23 @@ Same rule as the sandbox prompt: nothing but the user decides."
   (list :name name :current current :limit limit
         :step (efrit-limits--default-step name) :root root))
 
-(defun efrit-limits--apply-answer (answer)
+(defun efrit-limits-auto-raise-p (name)
+  "Non-nil when limit NAME, reached now, is raised without a question.
+True for the working-seconds limit when a question would open
+\(`efrit-limits-asks-p') and the session whose code runs is at a level
+in `efrit-limits-time-auto-raise-levels'.  Code that runs outside any
+session has no level of its own and is asked."
+  (and (eq name 'session-timeout)
+       (efrit-limits-asks-p)
+       (efrit-approval--session)
+       (memq (efrit-approval-level) efrit-limits-time-auto-raise-levels)
+       t))
+
+(defun efrit-limits--apply-answer (answer &optional unasked)
   "Apply ANSWER (`once', `session', `project', or nil to stop) to the limit in `efrit-limits--context'.
 Returns the new effective limit, or nil when the turn stops.  Notes
-the outcome in the transcript either way."
+the outcome in the transcript either way.  UNASKED, a string, is why
+nobody was asked; the note ends with it."
   (let* ((name (efrit-limits--name))
          (current (efrit-limits--current))
          (root (plist-get efrit-limits--context :root))
@@ -460,11 +491,13 @@ the outcome in the transcript either way."
             ((or 'session 'project) (efrit-limits-set name (efrit-limits--raised) answer root))
             (_ nil))))
     (efrit-limits--note
-     (pcase answer
-       ('once (format "limit reached at %d %s; continuing for %d more" current unit (efrit-limits--step)))
-       ('session (format "limit reached at %d %s; raised to %d for this session" current unit result))
-       ('project (format "limit reached at %d %s; raised to %d for this project (saved)" current unit result))
-       (_ (format "limit reached at %d %s; stopped" current unit)))
+     (concat
+      (pcase answer
+        ('once (format "limit reached at %d %s; continuing for %d more" current unit (efrit-limits--step)))
+        ('session (format "limit reached at %d %s; raised to %d for this session" current unit result))
+        ('project (format "limit reached at %d %s; raised to %d for this project (saved)" current unit result))
+        (_ (format "limit reached at %d %s; stopped" current unit)))
+      (if unasked (format " (%s)" unasked) ""))
      (if answer 'efrit-limits-heading 'efrit-limits-dim))
     result))
 
@@ -476,10 +509,16 @@ limit in force, is shown when it differs from CURRENT.
 Applies the chosen raise and returns the new effective limit, or nil
 when the user stops (or nothing can ask).  Never signals.  While
 another session's prompt is open the menu waits for it; a loop that
-can pause its turn asks through `efrit-limits-question' instead."
+can pause its turn asks through `efrit-limits-question' instead.
+A limit that `efrit-limits-auto-raise-p' covers is raised once with
+no menu."
   (let* ((root (or root (efrit-limits-project-root)))
          (efrit-limits--context (efrit-limits--context-for name current root limit)))
-    (when (efrit-limits-asks-p)
+    (cond
+     ((efrit-limits-auto-raise-p name)
+      (efrit-limits--apply-answer
+       'once (format "not asked at level %s: efrit-limits-time-auto-raise-levels" (efrit-approval-level))))
+     ((efrit-limits-asks-p)
       (efrit-limits--apply-answer
        ;; Reading time is neither tool time nor turn time
        (efrit-with-user-waiting
@@ -489,7 +528,7 @@ can pause its turn asks through `efrit-limits-question' instead."
                    (efrit-limits--ask-with-menu)
                  (efrit-limits--ask-in-echo-area))
              (quit nil)
-             (error (efrit-log 'warn "limits prompt: %s" (error-message-string err)) nil))))))))
+             (error (efrit-log 'warn "limits prompt: %s" (error-message-string err)) nil)))))))))
 
 ;;; The question without a menu
 ;;

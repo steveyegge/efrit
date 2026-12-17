@@ -494,6 +494,8 @@ prompt: the limit is still reached when the iteration runs again."
       nil)
      ((and (efrit-limits-asks-p)
            (efrit-prompt-held-by-other-p)
+           ;; a raise made without asking needs no menu and no pause
+           (not (efrit-limits-auto-raise-p name))
            ;; a policy answer needs no menu: the prompt path answers it
            (not (efrit-prompt-unattended-p))
            (efrit-loop-adapter-handles-waiting-p adapter)

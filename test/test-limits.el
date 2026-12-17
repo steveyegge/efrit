@@ -151,10 +151,13 @@ With it on (the default) the cap asks for a look-back first: test-lookback."
 (ert-deftest test-limits-timeout-asks-like-the-iteration-cap ()
   "The wall clock is a limit like the others: at the cap the menu asks,
 a once-raise adds its step and the turn goes on; declined, the turn
-ends with session-timeout.  Default 1800 s (2026-10-01)."
+ends with session-timeout.  Default 1800 s (2026-10-01).  The question
+is the subject, so no level raises unasked here; that case is
+`test-limits-timeout-is-raised-unasked-by-level'."
   (should (= 1800 (default-value 'efrit-session-timeout)))
   (test-limits--in-project
     (let ((efrit-session-timeout 10) (efrit-limits-ask t) (noninteractive nil)
+          (efrit-limits-time-auto-raise-levels nil)
           (session (efrit-repl-session-create)) (reason nil) (asked nil))
       (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
                 ((symbol-function 'efrit-limits--ask-in-echo-area)
@@ -188,6 +191,7 @@ the time used, not from the old limit; before 0.22.2 \"continue\" set
 numbers."
   (test-limits--in-project
     (let ((efrit-session-timeout 1800) (efrit-limits-ask t) (noninteractive nil)
+          (efrit-limits-time-auto-raise-levels nil)
           (session (efrit-repl-session-create)) (reason nil) (heading nil))
       (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
                 ((symbol-function 'efrit-limits--ask-in-echo-area)
@@ -210,6 +214,64 @@ numbers."
         (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
                   ((symbol-function 'efrit-limits--ask-in-echo-area) (lambda () (car case))))
           (should (= (cdr case) (efrit-limits-ask-to-raise 'session-timeout 5775 nil 1800))))))))
+
+(ert-deftest test-limits-timeout-is-raised-unasked-by-level ()
+  "At level verify, auto or YOLO a turn that reaches the working-seconds
+limit goes on with no question (tzz, 2026-12-16), and the transcript
+note names the level.  At level manual the question opens.  The caps
+on API calls and tool calls ask at every level, and so does code that
+runs outside any session."
+  (test-limits--in-project
+    (dolist (case '((manual . nil) (verify . t) (auto . t) (YOLO . t)))
+      (let* ((level (car case)) (raised-unasked (cdr case))
+             (efrit-session-timeout 10) (efrit-limits-ask t) (noninteractive nil)
+             (session (efrit-repl-session-create)) (reason nil) (asked 0) (notes nil)
+             (listener (lambda (e) (push (alist-get :text e) notes))))
+        (efrit-approval-set level session)
+        (efrit-subscribe 'note listener)
+        (unwind-protect
+            (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
+                      ((symbol-function 'efrit-limits--ask-in-echo-area)
+                       (lambda () (cl-incf asked) nil))
+                      ((symbol-function 'efrit-elapsed-working) (lambda (&rest _) 20)))
+              (test-limits--with-loop
+                  (list (test-limits--response (vector (test-limits--tool-use "a")) "tool_use")
+                        (test-limits--response (vector (test-limits--text "done")) "end_turn"))
+                ;; As the session's code, the way a turn's iterations
+                ;; run: `efrit-repl-loop--api-call' binds the session
+                ;; around each answer and this harness replaces it.  The
+                ;; level read at the limit is that of the running session.
+                (efrit-with-session (efrit-repl-session-id session)
+                  (efrit-repl-continue session "go" (lambda (_s r) (setq reason r))))
+                (message "level %s: reason %S, asked %d, notes %S" level reason asked notes)
+                (if raised-unasked
+                    (progn
+                      (should (equal reason "end_turn"))
+                      (should (= 0 asked))
+                      (should (cl-some (lambda (n)
+                                         (string-match-p
+                                          (format "continuing for 1800 more (not asked at level %s:" level) n))
+                                       notes)))
+                  (should (equal reason "session-timeout"))
+                  (should (> asked 0)))
+                ;; the raise was for this turn only
+                (should (= 10 (efrit-limits-effective 'session-timeout 10)))))
+          (efrit-unsubscribe 'note listener))))
+    ;; the predicate: the time limit only, a session's code only, and
+    ;; only where a question would open
+    (let* ((noninteractive nil) (efrit-limits-ask t)
+           (session (efrit-repl-session-create))
+           (id (efrit-repl-session-id session)))
+      (efrit-approval-set 'auto session)
+      (should (efrit-with-session id (efrit-limits-auto-raise-p 'session-timeout)))
+      (should-not (efrit-with-session id (efrit-limits-auto-raise-p 'max-iterations)))
+      (should-not (efrit-with-session id (efrit-limits-auto-raise-p 'max-tool-calls)))
+      (should-not (let ((efrit-current-session-id nil)) (efrit-limits-auto-raise-p 'session-timeout)))
+      (should-not (efrit-with-session id
+                    (let ((efrit-limits-ask nil)) (efrit-limits-auto-raise-p 'session-timeout))))
+      (should-not (efrit-with-session id
+                    (let ((efrit-limits-time-auto-raise-levels '(YOLO)))
+                      (efrit-limits-auto-raise-p 'session-timeout)))))))
 
 (ert-deftest test-limits-project-time-limit-is-read-back ()
   "A project raise of the time limit is saved and used.  Until 0.22.2
