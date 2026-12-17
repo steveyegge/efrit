@@ -727,7 +727,7 @@ Returns: exists, size, mtime, permissions, is_binary, is_directory, first_line p
   :class read :handler efrit-do--handle-vcs-status :args :tool-input
   :description "Get the current git repository status.
 
-Returns: current branch, upstream tracking info, staged/unstaged/untracked files, stash count, recent commits, and special states (rebasing, merging, etc.)."
+Returns: current branch, upstream tracking info, staged/unstaged/untracked files, stash count, recent commits, and special states (rebasing, merging, etc.). ahead and behind are commit counts against the upstream from the local refs, so behind is as of the last fetch; both are null when the count is unknown (no upstream, detached HEAD, git failed)."
   :params ((path string "Repository path (default: project root)")))
 
 (efrit-deftool "vcs_diff"

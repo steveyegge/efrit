@@ -44,8 +44,6 @@
 (declare-function vc-git-command "vc-git")
 (declare-function vc-git--symbolic-ref "vc-git")
 (declare-function vc-git--git-path "vc-git")
-(declare-function vc-git-log-outgoing "vc-git")
-(declare-function vc-git-log-incoming "vc-git")
 (declare-function magit-status-setup-buffer "magit-status")
 (declare-function magit-diff-working-tree "magit-diff")
 (declare-function magit-diff-staged "magit-diff")
@@ -163,25 +161,30 @@ Git only, read from the repository configuration, no subprocess."
     (let ((default-directory root))
       (ignore-errors (vc-call-backend backend 'working-revision root)))))
 
-(defun efrit-vcs--count-log-lines (fn)
-  "Lines VC's FN (a log-outgoing/incoming function) writes for the default upstream."
-  (with-temp-buffer
-    (condition-case nil
-        (progn
-          (funcall fn (current-buffer) nil)
-          (efrit-vcs--await-buffer (current-buffer))
-          (count-lines (point-min) (point-max)))
-      (error nil))))
-
 (defun efrit-vcs-ahead-behind (&optional dir)
   "(AHEAD . BEHIND) commit counts against the upstream, or nil when unknown.
-Git only; uses VC's outgoing/incoming logs."
-  (when (efrit-vcs-git-p dir)
-    (require 'vc-git)
-    (let ((default-directory (efrit-vcs-root dir)))
-      (let ((ahead (efrit-vcs--count-log-lines #'vc-git-log-outgoing))
-            (behind (efrit-vcs--count-log-lines #'vc-git-log-incoming)))
-        (and ahead behind (cons ahead behind))))))
+The counts are unknown outside a Git tree, on a detached HEAD, on a
+branch with no upstream, and when git fails; a git failure is logged
+with git's own words.
+
+git counts from the local refs, so BEHIND is as of the last fetch.
+VC's incoming log is not the source: it fetches, and a status read
+must not contact the remote.  Its lines are not commits either, since
+the short log draws a graph."
+  (when-let* ((upstream (efrit-vcs-upstream dir))
+              (root (efrit-vcs-root dir)))
+    (condition-case err
+        (let* ((operation (format "counting commits against %s" upstream))
+               (output (efrit-vcs--git root operation "rev-list" "--left-right" "--count"
+                                       "HEAD...@{upstream}")))
+          (unless (string-match "\\`\\([0-9]+\\)[ \t]+\\([0-9]+\\)[ \t\n]*\\'" output)
+            (signal 'efrit-vcs-error
+                    (list (format "%s failed: git printed %S, not two counts" operation output))))
+          (cons (string-to-number (match-string 1 output))
+                (string-to-number (match-string 2 output))))
+      (efrit-vcs-error
+       (efrit-log 'warn "vcs: ahead and behind are unknown: %s" (cadr err))
+       nil))))
 
 (defun efrit-vcs-special-state (&optional dir)
   "Which multi-step Git operation is in progress in DIR's tree, or nil.

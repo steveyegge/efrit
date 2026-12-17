@@ -30,6 +30,98 @@ uncommitted changes (a.txt edited, new.txt untracked)."
            ,@body)
        (delete-directory root t))))
 
+(defun test-vcs--git (directory &rest args)
+  "Run git with ARGS in DIRECTORY; return its lines, signal on failure.
+The identity and the signing setting go on the command line, so a
+commit works in a clone that has no configuration of its own."
+  (let ((default-directory (file-name-as-directory directory)))
+    (apply #'process-lines "git" "-c" "user.email=t@example.invalid" "-c" "user.name=t"
+           "-c" "commit.gpgsign=false" args)))
+
+(defun test-vcs--commit (directory file)
+  "Commit a new FILE in the repository DIRECTORY."
+  (with-temp-file (expand-file-name file directory) (insert file "\n"))
+  (test-vcs--git directory "add" "--" file)
+  (test-vcs--git directory "commit" "-q" "-m" (concat "add " file)))
+
+(defmacro test-vcs--with-upstream (&rest body)
+  "Run BODY as `test-vcs--with-repo' does, with the branch pushed.
+REMOTE is bound to a bare repository; the branch of ROOT tracks its
+copy there."
+  (declare (indent 0))
+  `(test-vcs--with-repo
+     (let ((remote (file-name-as-directory (make-temp-file "efrit-vcs-remote-" t))))
+       (unwind-protect
+           (progn
+             (test-vcs--git remote "init" "-q" "--bare")
+             (test-vcs--git root "remote" "add" "origin" remote)
+             (test-vcs--git root "push" "-q" "-u" "origin" "HEAD")
+             ,@body)
+         (delete-directory remote t)))))
+
+(defmacro test-vcs--with-warnings (&rest body)
+  "Run BODY with WARNED bound to the texts `efrit-log' gets at level warn."
+  (declare (indent 0))
+  `(let ((warned nil))
+     (cl-letf (((symbol-function 'efrit-log)
+                (lambda (level fmt &rest args)
+                  (when (eq level 'warn) (push (apply #'format fmt args) warned)))))
+       ,@body)))
+
+(ert-deftest test-vcs-ahead-behind-counts-commits-against-the-upstream ()
+  "The pair is (AHEAD . BEHIND) from the local refs.  A commit that
+another clone pushed counts only after a fetch: a status read does
+not contact the remote."
+  (test-vcs--with-upstream
+    (should (equal '(0 . 0) (efrit-vcs-ahead-behind root)))
+    (test-vcs--commit root "local.txt")
+    (should (equal '(1 . 0) (efrit-vcs-ahead-behind root)))
+    (let ((clone (file-name-as-directory (make-temp-file "efrit-vcs-clone-" t))))
+      (unwind-protect
+          (progn
+            (test-vcs--git clone "clone" "-q" remote ".")
+            (test-vcs--commit clone "theirs.txt")
+            (test-vcs--git clone "push" "-q" "origin" "HEAD")
+            (should (equal '(1 . 0) (efrit-vcs-ahead-behind root)))
+            (test-vcs--git root "fetch" "-q")
+            (should (equal '(1 . 1) (efrit-vcs-ahead-behind root))))
+        (delete-directory clone t)))))
+
+(ert-deftest test-vcs-ahead-counts-each-commit-of-a-merge-once ()
+  "A merge commit and the commits it brings count as git counts them:
+VC's short log draws a graph, and its lines are not commits."
+  (test-vcs--with-upstream
+    (let ((branch (efrit-vcs-branch root)))
+      (test-vcs--git root "checkout" "-q" "-b" "side")
+      (test-vcs--commit root "side.txt")
+      (test-vcs--git root "checkout" "-q" branch)
+      (test-vcs--commit root "trunk.txt")
+      (test-vcs--git root "merge" "-q" "--no-ff" "-m" "merge side" "side")
+      (should (equal '("3") (test-vcs--git root "rev-list" "--count" "@{upstream}..HEAD")))
+      (should (equal '(3 . 0) (efrit-vcs-ahead-behind root))))))
+
+(ert-deftest test-vcs-ahead-behind-is-unknown-without-an-upstream ()
+  "A branch with no upstream has no counts: nil, with no git run to
+fail and nothing logged.  The same outside a Git tree."
+  (test-vcs--with-repo
+    (test-vcs--with-warnings
+      (should-not (efrit-vcs-ahead-behind root))
+      (should-not (efrit-vcs-ahead-behind temporary-file-directory))
+      (should-not warned))))
+
+(ert-deftest test-vcs-ahead-behind-logs-a-git-failure-and-is-unknown ()
+  "When git cannot count (the remote-tracking ref is gone), the pair is
+nil and the log holds git's own words once."
+  (test-vcs--with-upstream
+    (test-vcs--git root "update-ref" "-d" (concat "refs/remotes/" (efrit-vcs-upstream root)))
+    (test-vcs--with-warnings
+      (should-not (efrit-vcs-ahead-behind root))
+      (ert-info ((format "warnings: %S" warned))
+        (should (= 1 (length warned)))
+        (should (string-match-p "ahead and behind are unknown: counting commits against origin/"
+                                (car warned)))
+        (should (string-match-p "failed (git exit [0-9]+): ." (car warned)))))))
+
 (ert-deftest test-vcs-repo-facts ()
   (test-vcs--with-repo
     (should (eq 'Git (efrit-vcs-backend root)))

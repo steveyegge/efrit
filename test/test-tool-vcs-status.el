@@ -9,6 +9,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'efrit-test-sandbox-helpers)
 (require 'json)
 
@@ -61,9 +62,54 @@
     ;; These fields should exist (values depend on branch state)
     (should (or (null (alist-get 'upstream result))
                 (stringp (alist-get 'upstream result))))
-    (should (integerp (alist-get 'ahead result)))
-    (should (integerp (alist-get 'behind result)))
+    ;; nil is "unknown": the checkout under test may have no upstream
+    (should (or (null (alist-get 'ahead result)) (natnump (alist-get 'ahead result))))
+    (should (or (null (alist-get 'behind result)) (natnump (alist-get 'behind result))))
     (should (member (alist-get 'detached result) '(t :json-false)))))
+
+(ert-deftest test-vcs-status-ahead-and-behind-are-null-when-unknown ()
+  "A branch with no upstream reports `ahead' and `behind' as JSON null,
+not 0: 0 says that the branch is level with its upstream.  With an
+upstream the two fields are the commit counts."
+  (skip-unless (executable-find "git"))
+  (let* ((root (file-name-as-directory (file-truename (make-temp-file "efrit-vcs-status-" t))))
+         (remote (file-name-as-directory (make-temp-file "efrit-vcs-status-remote-" t))))
+    (unwind-protect
+        (cl-flet ((git (directory &rest args)
+                    ;; Each call names its directory.  `default-directory'
+                    ;; is per buffer, and the code under test can leave
+                    ;; another buffer current: a git call that relied on
+                    ;; a binding made before it ran in the checkout.
+                    (let ((default-directory directory))
+                      (apply #'process-lines "git" "-c" "user.email=t@example.invalid"
+                             "-c" "user.name=t" "-c" "commit.gpgsign=false" args)))
+                  (status ()
+                    (let ((response (efrit-tool-vcs-status `((path . ,root)))))
+                      (message "vcs_status: %s" (json-encode response))
+                      (should (test-vcs-status--success-p response))
+                      response)))
+          (git root "init" "-q")
+          (with-temp-file (expand-file-name "a.txt" root) (insert "one\n"))
+          (git root "add" "a.txt")
+          (git root "commit" "-q" "-m" "first")
+          (let* ((response (status))
+                 (result (test-vcs-status--get-result response)))
+            (should-not (alist-get 'upstream result))
+            (should-not (alist-get 'ahead result))
+            (should-not (alist-get 'behind result))
+            (should (string-match-p "\"ahead\":null,\"behind\":null" (json-encode response))))
+          (git remote "init" "-q" "--bare")
+          (git root "remote" "add" "origin" remote)
+          (git root "push" "-q" "-u" "origin" "HEAD")
+          (with-temp-file (expand-file-name "b.txt" root) (insert "two\n"))
+          (git root "add" "b.txt")
+          (git root "commit" "-q" "-m" "second")
+          (let ((result (test-vcs-status--get-result (status))))
+            (should (string-prefix-p "origin/" (alist-get 'upstream result)))
+            (should (equal 1 (alist-get 'ahead result)))
+            (should (equal 0 (alist-get 'behind result)))))
+      (delete-directory root t)
+      (delete-directory remote t))))
 
 (ert-deftest test-vcs-status-stash-count ()
   "Test that stash count is present."

@@ -87,8 +87,10 @@ standard tool response with repository status."
        `((backend . ,(symbol-name (efrit-vcs-backend root)))
          (current_branch . ,(or branch "HEAD"))
          (upstream . ,(efrit-vcs-upstream root))
-         (ahead . ,(or (car ahead-behind) 0))
-         (behind . ,(or (cdr ahead-behind) 0))
+         ;; nil is JSON null: an unknown count must not read as
+         ;; "level with the upstream"
+         (ahead . ,(car ahead-behind))
+         (behind . ,(cdr ahead-behind))
          (detached . ,(if branch :json-false t))
          (staged_files . ,(vconcat (plist-get file-info :staged)))
          (unstaged_files . ,(vconcat (plist-get file-info :unstaged)))
