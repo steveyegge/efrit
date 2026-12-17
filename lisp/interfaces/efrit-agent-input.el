@@ -31,6 +31,7 @@
 (require 'efrit-brief)
 (require 'efrit-questions)
 (require 'efrit-agent-fold)
+(require 'efrit-tool-utils)   ; efrit-checkout-root
 (require 'wid-edit)
 
 ;; Forward declarations
@@ -1090,13 +1091,29 @@ it is an agent buffer, else the default agent buffer, created."
    ((derived-mode-p 'efrit-agent-mode) (current-buffer))
    (t (efrit-agent--get-buffer))))
 
+(defun efrit-agent--session-directory ()
+  "The directory a new session of this agent buffer works in.
+A directory that somebody chose stays as given: the directory an
+instance was made for, and the directory of `efrit-agent-set-directory'
+\(both are the instance's :project).  A buffer that took its directory
+from the place where the command ran works in the checkout that
+contains that directory.  Project grants and settings are kept in the
+checkout, and a session rooted below it reads as a second project."
+  (if (plist-get efrit-agent--instance :project)
+      default-directory
+    (or (efrit-checkout-root (file-name-as-directory (expand-file-name default-directory)))
+        default-directory)))
+
 (defun efrit-agent--create-repl-session ()
   "Give this agent buffer a fresh REPL session; return it.
+The session and the buffer work in `efrit-agent--session-directory'.
 The one place a buffer's session is made: a session exists from here
 on, before any turn, and `session-opened' says so, so a sync host
 tells its peers (the peer's list lacked an agent
 opened after it connected, until that agent's first turn; the first
 RET and /restart made their session without the event)."
+  ;; one directory for the session and the buffer, not two
+  (setq default-directory (efrit-agent--session-directory))
   (setq efrit-agent--repl-session (efrit-repl-session-create default-directory))
   (setf (efrit-repl-session-buffer efrit-agent--repl-session) (current-buffer))
   (efrit-publish 'session-opened `((:session-id . ,(efrit-repl-session-id efrit-agent--repl-session))

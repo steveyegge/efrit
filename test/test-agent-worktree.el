@@ -143,6 +143,41 @@ its default-directory and its buffer name together."
       (ignore-errors (delete-directory a t))
       (ignore-errors (delete-directory b t)))))
 
+(ert-deftest test-wt-unchosen-directory-lifts-to-the-checkout ()
+  "A session made in a buffer whose directory nobody chose works in the
+checkout that contains the directory, and so does the buffer.  A
+directory that somebody chose stays as given: `/cd', also when the
+buffer gets a new session afterwards, and an instance made for it."
+  (skip-unless (executable-find "git"))
+  (test-wt--with-repo root
+    (let ((sub (file-name-as-directory (expand-file-name "sub" root)))
+          (unchosen (generate-new-buffer " *efrit-wt-unchosen*"))
+          (chosen nil)
+          (efrit-agent--projects nil))
+      (make-directory sub)
+      (efrit-sandbox-forget-git-toplevels)
+      (unwind-protect
+          (progn
+            (with-current-buffer unchosen
+              (setq default-directory sub)
+              (efrit-agent-mode)
+              (let ((session (efrit-agent--create-repl-session)))
+                (message "unchosen: session root %s, buffer directory %s"
+                         (efrit-repl-session-project-root session) default-directory)
+                (should (equal root (efrit-repl-session-project-root session)))
+                (should (equal root default-directory)))
+              (efrit-agent-set-directory sub)
+              (let ((session (efrit-agent--create-repl-session)))
+                (message "after /cd: session root %s" (efrit-repl-session-project-root session))
+                (should (equal sub (efrit-repl-session-project-root session)))
+                (should (equal sub default-directory))))
+            (setq chosen (efrit-agent-instance-create sub "chosen"))
+            (should (equal sub (efrit-repl-session-project-root
+                                (buffer-local-value 'efrit-agent--repl-session chosen))))
+            (should (equal sub (buffer-local-value 'default-directory chosen))))
+        (when (buffer-live-p unchosen) (kill-buffer unchosen))
+        (when (buffer-live-p chosen) (kill-buffer chosen))))))
+
 (provide 'test-agent-worktree)
 
 ;;; test-agent-worktree.el ends here
