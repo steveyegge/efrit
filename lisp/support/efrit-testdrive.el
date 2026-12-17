@@ -168,7 +168,7 @@
 (declare-function efrit-usage-context "efrit-usage")
 (declare-function efrit-tools-eval-sexp "efrit-tools")
 (declare-function efrit-buffer-watch-note-read "efrit-buffer-watch")
-(declare-function efrit-buffer-watch-changes "efrit-buffer-watch")
+(declare-function efrit-buffer-watch-changed-p "efrit-buffer-watch")
 (declare-function efrit-buffer-watch-describe "efrit-buffer-watch")
 (declare-function efrit-sandbox-request-editable-p "efrit-sandbox")
 (declare-function efrit-sandbox-request-edited "efrit-sandbox")
@@ -1707,9 +1707,9 @@ was failing every time.)"
       (insert "alpha\nbeta\n")
       (efrit-buffer-watch-note-read (current-buffer))
       (goto-char (point-min)) (insert "zero\n")
-      (let ((changes (efrit-buffer-watch-changes (current-buffer))))
-        (efrit-testdrive--check (and changes (string-match-p "changed" (efrit-buffer-watch-describe changes (current-buffer))))
-                                (format "%s" (and changes (efrit-buffer-watch-describe changes (current-buffer))))))))
+      (let ((changed (efrit-buffer-watch-changed-p (current-buffer))))
+        (efrit-testdrive--check (and changed (string-match-p "changed" (efrit-buffer-watch-describe (current-buffer))))
+                                (format "%s" (and changed (efrit-buffer-watch-describe (current-buffer))))))))
   (efrit-testdrive--step 7 "The sandbox runs the edited form when the prompt edits it, once only"
     (let* ((efrit-sandbox-request-function
             (lambda (req)

@@ -33,19 +33,46 @@
 (ert-deftest test-buffer-watch-reports-a-change-since-the-read ()
   (with-temp-buffer
     (insert "line one\nline two\n")
-    (should-not (efrit-buffer-watch-changes (current-buffer)))   ; never read
+    (should-not (efrit-buffer-watch-changed-p (current-buffer)))   ; never read
     (efrit-buffer-watch-note-read (current-buffer))
-    (should-not (efrit-buffer-watch-changes (current-buffer)))   ; unchanged
+    (should-not (efrit-buffer-watch-changed-p (current-buffer)))   ; unchanged
     (goto-char (point-min)) (forward-line 1) (insert "INSERTED ")
-    (let ((change (efrit-buffer-watch-changes (current-buffer))))
-      (should change)
-      (when (efrit-buffer-watch-available-p)
-        (should (= 2 (plist-get change :line)))
-        (should (<= (plist-get change :begin) 10 (plist-get change :end))))
-      (should (string-match-p "changed since you read it" (efrit-buffer-watch-describe change (current-buffer)))))
+    (should (efrit-buffer-watch-changed-p (current-buffer)))
+    (should (string-match-p "changed since you read it" (efrit-buffer-watch-describe (current-buffer))))
     ;; a new read resets
     (efrit-buffer-watch-note-read (current-buffer))
-    (should-not (efrit-buffer-watch-changes (current-buffer)))))
+    (should-not (efrit-buffer-watch-changed-p (current-buffer)))))
+
+(ert-deftest test-buffer-watch-leaves-the-change-hooks-alone ()
+  "A read puts nothing on the buffer's change hooks.
+With a `track-changes' tracker registered at each read, text removed
+while `inhibit-modification-hooks' was bound made the next insertion
+fail an assertion in the tracker's `before-change-functions' entry, and
+Emacs then emptied that hook for the buffer.  An agent buffer lost its
+own function there and every later change logged a warning (2026-12-16:
+171 entries in `track-changes--error-log' when it was found, after one
+read_buffer of the agent buffer).  The change is still reported."
+  (with-temp-buffer
+    (let ((calls 0))
+      (add-hook 'before-change-functions (lambda (&rest _) (setq calls (1+ calls))) nil t)
+      (insert "0123456789 0123456789 0123456789\n")
+      (let ((before before-change-functions)
+            (after after-change-functions))
+        (efrit-buffer-watch-note-read (current-buffer))
+        (should (equal before before-change-functions))
+        (should (equal after after-change-functions))
+        (goto-char (point-max))
+        (insert "tail")
+        ;; text removed with the hooks inhibited, as a renderer does
+        (let ((inhibit-modification-hooks t))
+          (delete-region 5 (point-max)))
+        (setq calls 0)
+        (goto-char (point-max))
+        (insert "x")
+        (message "before-change-functions after the insert: %S, calls %d" before-change-functions calls)
+        (should (= 1 calls))
+        (should (equal before before-change-functions))
+        (should (efrit-buffer-watch-changed-p (current-buffer)))))))
 
 (ert-deftest test-edit-buffer-refuses-stale-positions ()
   (with-temp-buffer

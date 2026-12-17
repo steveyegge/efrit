@@ -468,20 +468,20 @@ inside every grant."
   "Two sessions reading one buffer each compare against their own read:
 a second session's read does not reset the first one's watch; forgetting
 a session drops its reads."
-  (let ((efrit-buffer-watch--trackers (make-hash-table :test 'eq :weakness 'key)))
+  (let ((efrit-buffer-watch--reads (make-hash-table :test 'eq :weakness 'key)))
     (with-temp-buffer
       (insert "abc")
       (let ((buffer (current-buffer)))
         (let ((efrit-current-session-id "adv-f-A")) (efrit-buffer-watch-note-read buffer))
         (insert "d")
         (let ((efrit-current-session-id "adv-f-B")) (efrit-buffer-watch-note-read buffer))
-        (let ((efrit-current-session-id "adv-f-A")) (should (efrit-buffer-watch-changes buffer)))
-        (let ((efrit-current-session-id "adv-f-B")) (should-not (efrit-buffer-watch-changes buffer)))
+        (let ((efrit-current-session-id "adv-f-A")) (should (efrit-buffer-watch-changed-p buffer)))
+        (let ((efrit-current-session-id "adv-f-B")) (should-not (efrit-buffer-watch-changed-p buffer)))
         (insert "e")
-        (let ((efrit-current-session-id "adv-f-B")) (should (efrit-buffer-watch-changes buffer)))
+        (let ((efrit-current-session-id "adv-f-B")) (should (efrit-buffer-watch-changed-p buffer)))
         (efrit-session-forget "adv-f-A")
-        (let ((efrit-current-session-id "adv-f-A")) (should-not (efrit-buffer-watch-changes buffer)))
-        (let ((efrit-current-session-id "adv-f-B")) (should (efrit-buffer-watch-changes buffer)))))))
+        (let ((efrit-current-session-id "adv-f-A")) (should-not (efrit-buffer-watch-changed-p buffer)))
+        (let ((efrit-current-session-id "adv-f-B")) (should (efrit-buffer-watch-changed-p buffer)))))))
 
 ;;;; D18: the git branch of a worktree
 

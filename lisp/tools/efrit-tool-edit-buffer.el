@@ -150,10 +150,10 @@ Returns a string describing the edit operation."
         (efrit-sandbox-check-buffer buffer "edit_buffer")
         ;; The user (or another tool) may have changed the buffer since
         ;; the model read it: positions are then stale.  Refuse the
-        ;; positional edit and say what moved, so the model re-reads.
-        (when-let* ((change (and (or replace (integerp position))
-                                 (efrit-buffer-watch-changes buffer))))
-          (error "%s" (efrit-buffer-watch-describe change buffer)))
+        ;; positional edit and say why, so the model re-reads.
+        (when (and (or replace (integerp position))
+                   (efrit-buffer-watch-changed-p buffer))
+          (error "%s" (efrit-buffer-watch-describe buffer)))
 
         ;; Edit the buffer
         (with-current-buffer buffer

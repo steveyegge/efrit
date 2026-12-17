@@ -215,8 +215,8 @@ on "the block at point" without re-reading fontified text.
 Before `eval_sexp` parses a form, `efrit-elisp-fix` balances it
 (strays closers dropped, missing closers appended, an open string
 closed) when `read` fails, and the tool result tells the model what
-was fixed.  `efrit-buffer-watch` records a tick or `track-changes`
-state when `read_buffer` runs; `edit_buffer` refuses positional edits
+was fixed.  `efrit-buffer-watch` records the buffer's modification
+tick when `read_buffer` runs; `edit_buffer` refuses positional edits
 when the buffer changed since.  A sandbox prompt for a shell line or
 an elisp form can be edited before allowing (`e`); the edited text is
 handed to the asking tool once through `efrit-sandbox-take-edited-input`
