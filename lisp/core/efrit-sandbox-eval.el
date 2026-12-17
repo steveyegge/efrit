@@ -84,6 +84,16 @@
     ;; that set it to return `session' would grant its own requests
     efrit-prompt-policy-function efrit-prompt-session-policy-function
     efrit-prompt-turn-unattended
+    ;; the options that the default of a per-turn limit comes from,
+    ;; and the switch of the circuit breaker: a form that set one
+    ;; would raise its own cap with no question to the user.  The
+    ;; `efrit-limits' prefix covers the functions that raise a limit,
+    ;; not these options, which other modules define.  An alias is a
+    ;; second name for the same cell, so each alias is listed too.
+    efrit-repl-loop-max-iterations efrit-do-async-max-iterations
+    efrit-session-timeout efrit-executor-session-timeout
+    efrit-do-max-tool-calls-per-session efrit-do-max-tool-calls-by-level
+    efrit-do-circuit-breaker-enabled
     ;; the tool catalog and registry: a form could reclass `edit_file'
     ;; as a read for the reviewer, or register a tool around the
     ;; define_tool prompt

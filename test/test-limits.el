@@ -349,6 +349,36 @@ and prompt time booked outside any session inflated every turn."
   (should (efrit-sandbox-eval-inspect '(efrit-limits-set 'max-iterations 9999 'session)))
   (should (efrit-sandbox-eval-inspect '(setq efrit-limits-ask nil))))
 
+(ert-deftest test-limits-eval-cannot-set-the-option-behind-a-limit ()
+  "A form may not set the user option that a limit's default comes from,
+nor switch the circuit breaker off: either one raises the form's own
+cap with no question to the user.  The same holds for each alias of
+such an option, which is a second name for the same cell."
+  (require 'efrit-sandbox-eval)
+  (require 'efrit-do-circuit-breaker)
+  (require 'efrit-do-async-loop)
+  (require 'efrit-executor)
+  (let* ((options (append (mapcar #'efrit-limits--variable efrit-limits-known)
+                          '(efrit-do-async-max-iterations
+                            efrit-do-max-tool-calls-by-level
+                            efrit-do-circuit-breaker-enabled)))
+         (aliases nil)
+         (passed nil))
+    (mapatoms (lambda (symbol)
+                (when (and (not (memq symbol options))
+                           (memq (indirect-variable symbol) options))
+                  (push symbol aliases))))
+    (message "options: %S, aliases found: %S" options aliases)
+    (should (memq 'efrit-executor-session-timeout aliases))
+    (dolist (variable (append options aliases))
+      (dolist (form `((setq ,variable 9999)
+                      (let ((,variable 9999)) (ignore))
+                      (set ',variable 9999)))
+        (unless (efrit-sandbox-eval-inspect form)
+          (push form passed))))
+    (ert-info ((format "forms that passed the inspection: %S" (reverse passed)))
+      (should-not passed))))
+
 (ert-deftest test-limits-circuit-breaker-cap-asks-and-raises ()
   "At the tool-call cap the breaker asks; a raise lets the call through."
   (require 'efrit-do-circuit-breaker)
