@@ -783,7 +783,7 @@ it decides how the argv is read out of ARGS."
          ((and efrit-sandbox-shell-refuse-emacs-equivalents
                (stringp line)
                (let ((efrit-sandbox-shell-emacs-equivalents
-                      (cons '("git" . "vcs_status, vcs_diff, vcs_log, vcs_blame, or vc-* / efrit-vcs")
+                      (cons '("git" . "vcs_status, vcs_diff, vcs_log, vcs_blame, vcs_stage, vcs_unstage, vcs_commit, vcs_push, or vc-* / efrit-vcs")
                             efrit-sandbox-shell-emacs-equivalents)))
                  (and (efrit-sandbox-shell-emacs-does-it-p line)
                       (not (efrit-sandbox--mentioned-shell-p line))

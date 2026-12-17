@@ -776,6 +776,40 @@ Returns: Per-line commit info (hash, author, date, message) with content."
            (start_line number "Range start (1-indexed)")
            (end_line number "Range end (inclusive)")))
 
+(efrit-deftool "vcs_stage"
+  :class write :handler efrit-do--handle-vcs-stage :args :tool-input
+  :description "Stage files for the next git commit. Name each file; a directory is refused. A file that no longer exists is staged as a deletion. Needs the write grant on the repository.
+
+Returns: the staged names, relative to the repository root."
+  :params ((files (array string) "Files to stage (required)" :required t)
+           (path string "A path inside the repository (default: project root)")))
+
+(efrit-deftool "vcs_unstage"
+  :class write :handler efrit-do--handle-vcs-unstage :args :tool-input
+  :description "Take files out of the git index. The work tree keeps its content. Needs the write grant on the repository.
+
+Returns: the unstaged names, relative to the repository root."
+  :params ((files (array string) "Files to unstage (required)" :required t)
+           (path string "A path inside the repository (default: project root)")))
+
+(efrit-deftool "vcs_commit"
+  :class write :handler efrit-do--handle-vcs-commit :args :tool-input
+  :description "Create a git commit. With files, those files are staged and the commit holds only them; other staged changes stay staged. Without files, the commit holds what is staged, and an empty index is an error. Never amends. The user's hooks, identity and signing settings apply. Needs the write grant on the repository.
+
+Use this tool, not eval_sexp or the shell: git from eval_sexp is refused.
+
+Returns: the id of the new commit and the branch."
+  :params ((message string "The commit message, subject line first (required)" :required t)
+           (files (array string) "Files the commit holds; they are staged first (default: what is staged)")
+           (path string "A path inside the repository (default: project root)")))
+
+(efrit-deftool "vcs_push"
+  :class exec :handler efrit-do--handle-vcs-push :args :tool-input
+  :description "Push the current branch to its upstream branch, as a bare git push does. Never forced. The user is asked every time; no grant covers it. Fails when the branch has no upstream or HEAD is detached. Call it only when the user asked for a push.
+
+Returns: the branch, its upstream and git's output."
+  :params ((path string "A path inside the repository (default: project root)")))
+
 (efrit-deftool "elisp_docs"
   :class read :handler efrit-do--handle-elisp-docs :args :tool-input
   :description "Look up Emacs Lisp documentation. Returns structured data without opening help buffers.

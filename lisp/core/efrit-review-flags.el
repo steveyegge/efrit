@@ -201,7 +201,7 @@ OWN-PREFIXES are symbol prefixes that count as the file's own (a
                                          (memq head '(shell-command shell-command-to-string call-process
                                                       process-lines start-process make-process async-shell-command))
                                          (let ((efrit-sandbox-shell-emacs-equivalents
-                                                (cons '("git" . "vcs_status, vcs_diff, vcs_log, vcs_blame")
+                                                (cons '("git" . "vcs_status, vcs_diff, vcs_log, vcs_blame, vcs_stage, vcs_unstage, vcs_commit, vcs_push")
                                                       efrit-sandbox-shell-emacs-equivalents)))
                                            (ignore-errors (efrit-sandbox-shell-emacs-equivalents line))))))
                    (push (cons 'shell (format "Emacs does this natively: %s. The sandbox refuses it without asking; reject and name the facility"

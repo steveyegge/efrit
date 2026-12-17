@@ -94,6 +94,10 @@
 (declare-function efrit-tool-vcs-diff "efrit-tool-vcs-diff")
 (declare-function efrit-tool-vcs-log "efrit-tool-vcs-log")
 (declare-function efrit-tool-vcs-blame "efrit-tool-vcs-blame")
+(declare-function efrit-tool-vcs-stage "efrit-tool-vcs-write")
+(declare-function efrit-tool-vcs-unstage "efrit-tool-vcs-write")
+(declare-function efrit-tool-vcs-commit "efrit-tool-vcs-write")
+(declare-function efrit-tool-vcs-push "efrit-tool-vcs-write")
 (declare-function efrit-tool-elisp-docs "efrit-tool-elisp-docs")
 (declare-function efrit-tool--get-project-root "efrit-tool-utils")
 (declare-function efrit-set-project-root "efrit-tool-utils")
@@ -1073,6 +1077,33 @@ preview tests it; the parser hands it over as `:null'."
   :fields ("path" "start_line" "end_line")
   :fn efrit-tool-vcs-blame
   :label "VCS Blame Result")
+
+(efrit-define-simple-tool-handler efrit-do--handle-vcs-stage "vcs_stage"
+  :require efrit-tool-vcs-write
+  :required ("files")
+  :fields (("files" . efrit-do--vector-to-list) "path")
+  :fn efrit-tool-vcs-stage
+  :label "VCS Stage Result")
+
+(efrit-define-simple-tool-handler efrit-do--handle-vcs-unstage "vcs_unstage"
+  :require efrit-tool-vcs-write
+  :required ("files")
+  :fields (("files" . efrit-do--vector-to-list) "path")
+  :fn efrit-tool-vcs-unstage
+  :label "VCS Unstage Result")
+
+(efrit-define-simple-tool-handler efrit-do--handle-vcs-commit "vcs_commit"
+  :require efrit-tool-vcs-write
+  :required ("message")
+  :fields ("message" ("files" . efrit-do--vector-to-list) "path")
+  :fn efrit-tool-vcs-commit
+  :label "VCS Commit Result")
+
+(efrit-define-optional-input-handler efrit-do--handle-vcs-push "vcs_push"
+  :require efrit-tool-vcs-write
+  :fields ("path")
+  :fn efrit-tool-vcs-push
+  :label "VCS Push Result")
 
 (defun efrit-do--handle-set-project-root (tool-input)
   "Handle set_project_root: refused under the scope sandbox.

@@ -288,6 +288,174 @@ default abbreviates both) so callers can report them."
                 (list (format "version control command timed out after %ds"
                               efrit-vcs-async-timeout)))))))
 
+;;;; Index, commit and push (Git)
+;;
+;; The operations that change a repository.  The index exists only in
+;; Git, so each of them signals `efrit-vcs-error' on another backend.
+;; Paths reach git relative to the root and after a `--': a name that
+;; starts with `-' stays a path.
+
+(defcustom efrit-vcs-push-timeout 90
+  "Seconds `efrit-vcs-push' waits for git before it stops the push.
+A push talks to another host.  git runs as an asynchronous process,
+so Emacs stays responsive meanwhile; this is how long a host that
+does not answer is waited for.  Raise it for a slow link or a large
+push."
+  :type 'integer
+  :group 'efrit-vcs)
+
+(defun efrit-vcs--git-root (operation &optional dir)
+  "The root of DIR's tree when it is a Git tree.
+Otherwise signal `efrit-vcs-error': OPERATION, a noun phrase, needs Git."
+  (pcase-let ((`(,backend . ,root) (efrit-vcs-require dir)))
+    (unless (eq backend 'Git)
+      (signal 'efrit-vcs-error
+              (list (format "%s needs Git, and %s is a %s tree"
+                            operation (abbreviate-file-name root) backend))))
+    (require 'vc-git)
+    root))
+
+(defun efrit-vcs--git (root operation &rest args)
+  "Run git with ARGS in ROOT and return its output.
+A failure signals `efrit-vcs-error' that names OPERATION, the exit
+status and what git printed.  `vc-git-command' is told never to
+signal: its own error carries the command line and not git's words.
+git reads each path argument as a literal name
+\(GIT_LITERAL_PATHSPECS).  Without that, git itself expands `*' and
+the `:(' forms, and one argument stages files that nobody named."
+  (with-temp-buffer
+    (setq default-directory root)
+    (let* ((process-environment (cons "GIT_LITERAL_PATHSPECS=1" process-environment))
+           (status (apply #'vc-git-command t t nil args)))
+      (unless (eql status 0)
+        (signal 'efrit-vcs-error
+                (list (format "%s failed (git exit %s): %s"
+                              operation status (string-trim (buffer-string))))))
+      (buffer-string))))
+
+(defun efrit-vcs--relative-files (files root)
+  "FILES as names relative to ROOT.
+Signal `efrit-vcs-error' for a name that is not below ROOT.  ROOT
+itself is refused too: it would stand for every file in the tree."
+  (mapcar (lambda (file)
+            (let ((relative (file-relative-name (expand-file-name file root) root)))
+              (when (or (file-name-absolute-p relative)
+                        (member relative '("." ".."))
+                        (string-prefix-p "../" relative))
+                (signal 'efrit-vcs-error
+                        (list (format "%s is not a file below the repository root %s"
+                                      file (abbreviate-file-name root)))))
+              relative))
+          files))
+
+(defun efrit-vcs--change-index (operation git-arguments files dir)
+  "Run git with GIT-ARGUMENTS on FILES of DIR's Git tree.
+OPERATION names the change for an error: \"staging\", \"unstaging\".
+Returns FILES relative to the root."
+  (let* ((root (efrit-vcs--git-root operation dir))
+         (files (efrit-vcs--relative-files files root)))
+    (unless files
+      (signal 'efrit-vcs-error (list (format "%s needs at least one file" operation))))
+    (apply #'efrit-vcs--git root (format "%s %s" operation (string-join files ", "))
+           (append git-arguments (list "--") files))
+    files))
+
+(defun efrit-vcs-stage (files &optional dir)
+  "Stage FILES in DIR's Git tree for the next commit.
+A file that no longer exists is staged as a deletion.  Returns the
+names relative to the root."
+  (efrit-vcs--change-index "staging" '("add") files dir))
+
+(defun efrit-vcs-unstage (files &optional dir)
+  "Take FILES out of the index of DIR's Git tree.
+The work tree keeps its content.  Returns the names relative to the root."
+  (efrit-vcs--change-index "unstaging" '("reset" "-q") files dir))
+
+(defun efrit-vcs--staged-files (root)
+  "The names of the files with staged changes in ROOT, relative to it."
+  (split-string (efrit-vcs--git root "listing the staged files"
+                                "diff" "--cached" "--name-only" "-z")
+                "\0" t))
+
+(defun efrit-vcs-commit (message &optional files dir)
+  "Commit to DIR's Git tree with MESSAGE; return the id of the new commit.
+With FILES, they are staged and the commit holds them only: other
+staged changes stay staged.  Without FILES the commit holds what is
+staged, and an empty index is an error.  MESSAGE goes to git as
+given.  git runs the user's hooks and uses their identity and signing
+settings.  Nothing is amended."
+  (unless (and (stringp message) (not (string-blank-p message)))
+    (signal 'efrit-vcs-error (list "a commit needs a message")))
+  (let* ((root (efrit-vcs--git-root "a commit" dir))
+         (named (and files (efrit-vcs-stage files root)))
+         (committed (or named (efrit-vcs--staged-files root))))
+    (unless committed
+      (signal 'efrit-vcs-error
+              (list (format "a commit in %s needs staged changes, and nothing is staged"
+                            (abbreviate-file-name root)))))
+    (apply #'efrit-vcs--git root "the commit" "commit" "-m" message
+           (and named (cons "--" named)))
+    ;; A buffer that visits a committed file shows the state from
+    ;; before the commit in its mode line until VC reads it again.
+    ;; The commit exists by now: a failure here is logged, not signalled.
+    (dolist (file committed)
+      (when-let* ((buffer (find-buffer-visiting (expand-file-name file root))))
+        (condition-case err
+            (with-current-buffer buffer (vc-refresh-state))
+          (error (efrit-log 'warn "vcs: the VC state of %s was not refreshed after the commit: %s"
+                            file (error-message-string err))))))
+    (efrit-vcs-working-revision root)))
+
+(defun efrit-vcs-push-target (&optional dir)
+  "What a push from DIR's Git tree would push: (BRANCH . UPSTREAM).
+Signal `efrit-vcs-error' on a detached HEAD or a branch with no
+upstream: `efrit-vcs-push' does not choose a remote."
+  (let* ((root (efrit-vcs--git-root "a push" dir))
+         (branch (or (efrit-vcs-branch root)
+                     (signal 'efrit-vcs-error
+                             (list (format "a push needs a branch, and %s is on a detached HEAD"
+                                           (abbreviate-file-name root))))))
+         (upstream (or (efrit-vcs-upstream root)
+                       (signal 'efrit-vcs-error
+                               (list (format "a push of %s needs an upstream branch, and it has none (git push -u REMOTE %s sets one)"
+                                             branch branch))))))
+    (cons branch upstream)))
+
+(defun efrit-vcs-push (&optional dir)
+  "Push the current branch of DIR's Git tree as a bare `git push' does.
+Never forced.  The branch must have an upstream
+\(`efrit-vcs-push-target').  git runs as an asynchronous process and
+is waited for up to `efrit-vcs-push-timeout' seconds while timers and
+redisplay run.  git may not ask for a password on a terminal
+\(GIT_TERMINAL_PROMPT=0): there is none, and the question would hang
+until the timeout.  A remote that needs a password and has no
+credential helper or agent fails with git's own message.  Returns
+git's output."
+  (pcase-let* ((root (efrit-vcs--git-root "a push" dir))
+               (`(,branch . ,upstream) (efrit-vcs-push-target root)))
+    (let ((buffer (generate-new-buffer " *efrit-vcs-push*"))
+          (process nil))
+      (unwind-protect
+          (let ((default-directory root)
+                (process-environment (cons "GIT_TERMINAL_PROMPT=0" process-environment))
+                (efrit-vcs-async-timeout efrit-vcs-push-timeout))
+            (setq process (vc-git-command buffer 'async nil "push"))
+            (set-process-query-on-exit-flag process nil)
+            (condition-case err
+                (efrit-vcs--await-buffer buffer)
+              (efrit-vcs-error
+               (signal 'efrit-vcs-error
+                       (list (format "the push of %s to %s was stopped: %s" branch upstream (cadr err))))))
+            (let ((output (with-current-buffer buffer (string-trim (buffer-string))))
+                  (status (process-exit-status process)))
+              (unless (eql status 0)
+                (signal 'efrit-vcs-error
+                        (list (format "the push of %s to %s failed (git exit %s): %s"
+                                      branch upstream status output))))
+              output))
+        (when (process-live-p process) (delete-process process))
+        (kill-buffer buffer)))))
+
 ;;;; Worktrees (Git)
 
 (defun efrit-vcs-worktree-add (branch destination &optional dir)
