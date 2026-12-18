@@ -66,7 +66,7 @@ first bd command. (bd 1.0.4 removed `bd sync` — do not use it.)
 
 For all changes (necessary, not sufficient):
 - ✅ `make compile` passes (includes the top-level-form lint)
-- ✅ `emacs --batch` execution without errors
+- ✅ `make test-unit TEST_FILES="test/<file>.el"` passes for the test files of the change (one batch Emacs per file; failures print their backtrace and condition)
 
 For changes to live behavior (UI, sessions, async loops, buffers, timers):
 - ✅ Verify through `bin/efrit` against a live daemon (see docs/CHANNEL.md).
@@ -210,8 +210,8 @@ make compile
 # Run tests (if available)
 make test
 
-# Quick elisp check
-emacs --batch --eval "(progn (require 'efrit) (message \"OK\"))"
+# ERT suites, one batch Emacs per file; TEST_SELECTOR is a regexp on test names
+make test-unit TEST_FILES="test/test-vcs.el" TEST_SELECTOR="ahead"
 
 # Live verification channel (see docs/CHANNEL.md and Verification Requirements)
 bin/efrit ping
