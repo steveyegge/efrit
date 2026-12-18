@@ -494,7 +494,7 @@ are left out, as `efrit-repl-session-get-api-messages' does."
 ;; efrit-session-build-tool-result is now an alias to the canonical
 ;; efrit-api-build-tool-result in efrit-api.el which handles:
 ;; - Text strings
-;; - Image results as ((image . ...)) alists
+;; - Content blocks that go with the text (the image of read_image)
 ;; - Error marking with is_error field
 (require 'efrit-api)
 (defalias 'efrit-session-build-tool-result 'efrit-api-build-tool-result

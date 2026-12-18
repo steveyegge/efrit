@@ -136,6 +136,20 @@ Returns: (tool-id tool-name input-hash) or nil if not a tool_use block."
         ((consp block) (or (cdr (assoc key block))
                            (cdr (assq (intern key) block))))))
 
+(defun efrit-content-text (content)
+  "The text of CONTENT, the content of a message or of a tool_result.
+A string is returned as it is.  Of a vector or a list of content
+blocks, the text blocks are joined; a block of another type (an
+image, a tool call) adds nothing."
+  (cond ((stringp content) content)
+        ((or (vectorp content) (listp content))
+         (mapconcat (lambda (block)
+                      (if (equal (efrit-content-block-get block "type") "text")
+                          (or (efrit-content-block-get block "text") "")
+                        ""))
+                    (append content nil) ""))
+        (t "")))
+
 (defun efrit-content-dead-thinking-p (block)
   "Non-nil when BLOCK is a thinking block the API refuses on replay.
 That is a `thinking' block with no text or no signature."

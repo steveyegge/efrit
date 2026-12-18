@@ -151,6 +151,7 @@ Returns a plist with keys:
   (let* ((tool-id (gethash "id" item))
          (tool-input (gethash "input" item))
          (tool-result nil)
+         (blocks nil)
          (is-error nil)
          (session-complete nil)
          (completion-message nil))
@@ -161,6 +162,7 @@ Returns a plist with keys:
     (condition-case err
         (let ((result (efrit-executor--execute-tool item session)))
           (setq tool-result (efrit-tool-result-text result)
+                blocks (efrit-tool-result-blocks result)
                 is-error (efrit-tool-result-error-p result))
           (when (efrit-tool-result-complete-p result)
             (setq session-complete t
@@ -185,6 +187,7 @@ Returns a plist with keys:
 
     ;; Return structured result
     (list :result tool-result
+          :blocks blocks
           :is-error is-error
           :tool-id tool-id
           :session-complete session-complete
@@ -234,7 +237,8 @@ Returns a plist with keys:
             (push (efrit-session-build-tool-result
                    (plist-get tool-result :tool-id)
                    (plist-get tool-result :result)
-                   (plist-get tool-result :is-error))
+                   (plist-get tool-result :is-error)
+                   (plist-get tool-result :blocks))
                   tool-result-blocks)
 
             ;; Track session state changes
@@ -589,17 +593,19 @@ Returns a plist with:
          ((string= type "tool_use")
           (let* ((tool-id (efrit-tool-use-id item))
                  (is-error nil)
+                 (blocks nil)
                  (tool-result
                   (condition-case tool-err
                       (let ((result (efrit-executor--execute-tool item session)))
-                        (setq is-error (efrit-tool-result-error-p result))
+                        (setq is-error (efrit-tool-result-error-p result)
+                              blocks (efrit-tool-result-blocks result))
                         (efrit-tool-result-text result))
                     (error
                      (setq is-error t)
                      (format "Error: %s" (error-message-string tool-err))))))
             (setq result-text (concat result-text tool-result))
             ;; Use canonical tool_result builder
-            (push (efrit-api-build-tool-result tool-id tool-result is-error)
+            (push (efrit-api-build-tool-result tool-id tool-result is-error blocks)
                   tool-result-blocks))))))
     (list :result-text result-text
           :tool-result-blocks (nreverse tool-result-blocks))))

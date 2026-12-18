@@ -749,27 +749,21 @@ a non-empty vector, or the last message's shape is unrecognized."
 
 ;;; Tool Result Building
 
-(defun efrit-api-build-tool-result (tool-id result &optional is-error)
+(defun efrit-api-build-tool-result (tool-id result &optional is-error blocks)
   "Build a tool_result content block for TOOL-ID with RESULT.
 When IS-ERROR is non-nil, marks the result as an error.
 
-RESULT can be:
-- A string: returned as text content
-- An alist with an `image' key: returned as an image content block
-- Anything else: converted to string via `format'
+RESULT is the text of the result; a value that is not a string is
+converted with `format'.  BLOCKS is a list of content blocks that go
+to the model with the text (the image of a read_image call).  With
+BLOCKS the content is a vector: a text block for RESULT, then BLOCKS.
+Without BLOCKS the content is the text itself.
 
 Returns an alist in the format required by the Anthropic API."
-  (let ((content
-         (cond
-          ;; Check for image response format
-          ((and (listp result)
-                (alist-get 'image result))
-           ;; Return as array containing the image block
-           (vector (alist-get 'image result)))
-          ;; String result - use as-is
-          ((stringp result) result)
-          ;; Everything else - convert to string
-          (t (format "%s" result)))))
+  (let* ((text (if (stringp result) result (format "%s" result)))
+         (content (if blocks
+                      (vconcat (list `((type . "text") (text . ,text))) blocks)
+                    text)))
     `((type . "tool_result")
       (tool_use_id . ,tool-id)
       (content . ,content)

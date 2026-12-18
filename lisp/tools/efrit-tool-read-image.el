@@ -131,9 +131,9 @@ and users commonly need to view images from anywhere (Desktop, Downloads, etc.).
             ;; Read and encode the image
             (let ((base64-data (efrit-tool-read-image--encode-base64 path)))
 
-              ;; Return special image response format
-              ;; This will be detected and converted to an image content block
-              ;; by the API layer (efrit-api-build-tool-result)
+              ;; The handler (efrit-do--handle-read-image) attaches the
+              ;; `image' block to the tool result and sends the
+              ;; metadata as its text
               `((success . t)
                 (image . ((type . "image")
                           (source . ((type . "base64")

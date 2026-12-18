@@ -758,7 +758,7 @@ crashed on the first such entry (`stringp')."
      (cond
       ((stringp content) (efrit-agent--add-claude-message content))
       ((or (vectorp content) (listp content))
-       (let ((text (string-trim (efrit-repl-session--content-text content)))
+       (let ((text (string-trim (efrit-content-text content)))
              (tools (delq nil (mapcar (lambda (b)
                                         (and (equal (efrit-content-block-get b "type") "tool_use")
                                              (efrit-content-block-get b "name")))

@@ -310,12 +310,19 @@ never read as."
   "Execute a tool specified by TOOL-ITEM hash table.
 TOOL-ITEM should contain \\='name\\=' and \\='input\\=' keys.
 Returns an `efrit-tool-result' (see efrit-result-struct.el).
-Applies circuit breaker limits to prevent infinite loops."
-  (let ((efrit-do--denied-by-dispatch nil))
-    (let ((text (efrit-do--execute-tool-string tool-item)))
-      (efrit-do--classify-result
-       (and tool-item (gethash "name" tool-item))
-       text efrit-do--denied-by-dispatch))))
+Applies circuit breaker limits to prevent infinite loops.
+The content blocks that the handler attached
+\(`efrit-tool-result-attach-block') go in the result's `blocks' slot,
+unless the call failed."
+  (let ((efrit-do--denied-by-dispatch nil)
+        (efrit-tool-result-attached-blocks nil))
+    (let* ((text (efrit-do--execute-tool-string tool-item))
+           (result (efrit-do--classify-result
+                    (and tool-item (gethash "name" tool-item))
+                    text efrit-do--denied-by-dispatch)))
+      (unless (efrit-tool-result-error-p result)
+        (setf (efrit-tool-result-blocks result) (reverse efrit-tool-result-attached-blocks)))
+      result)))
 
 ;;; One tool call from outside a model loop
 ;;

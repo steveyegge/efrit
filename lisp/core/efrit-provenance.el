@@ -76,8 +76,10 @@ resume instead of starting again at 1."
         (when (or (vectorp content) (and (listp content) content (not (stringp content))))
           (dolist (b (append content nil))
             (when (equal (efrit-content-block-get b "type") "tool_result")
-              (let ((c (efrit-content-block-get b "content")))
-                (when (and (stringp c) (string-match "\\`#\\([0-9]+\\) " c))
+              ;; the content is a string, or text and other blocks (an
+              ;; image): the id is at the start of the text either way
+              (let ((c (efrit-content-text (efrit-content-block-get b "content"))))
+                (when (string-match "\\`#\\([0-9]+\\) " c)
                   (setq top (max top (string-to-number (match-string 1 c)))))))))))
     top))
 

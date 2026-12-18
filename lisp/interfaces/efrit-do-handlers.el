@@ -56,6 +56,7 @@
 (require 'efrit-todo)
 (require 'efrit-sandbox)
 (require 'efrit-events)
+(require 'efrit-result-struct)   ; efrit-tool-result-attach-block
 
 ;; Forward declarations
 (declare-function efrit-tool-emacs-apropos "efrit-tool-emacs-apropos")
@@ -1207,21 +1208,28 @@ call it, so answer clearly instead of silently obeying."
   :label "Diagnostics Result")
 
 (defun efrit-do--handle-read-image (tool-input)
-  "Handle read_image tool to read and return image data for Claude vision.
-Returns the image as base64-encoded data that Claude can analyze visually."
+  "Handle read_image: send the image to the model with a text about the file.
+The image goes to the model as a content block of the tool result
+\(`efrit-tool-result-attach-block').  The string returned here is the
+text of that result: the path, the size and the type of the file.  A
+failed read returns the tool's error and attaches nothing."
   (require 'efrit-tool-read-image)
   (or (efrit-do--validate-hash-table tool-input "read_image")
       (efrit-do--validate-required tool-input "read_image" "path")
       (let* ((args (efrit-do--extract-fields tool-input '("path")))
              (result (efrit-tool-read-image args)))
-        (if (and (listp result) (alist-get 'success result))
-            (let* ((metadata (alist-get 'metadata result))
-                   (path (alist-get 'path metadata))
-                   (size (alist-get 'size metadata))
-                   (mime (alist-get 'mime_type metadata)))
+        ;; `eq' t: a failed read has `:json-false' here, which is non-nil
+        (if (eq (alist-get 'success result) t)
+            (let ((metadata (alist-get 'metadata result))
+                  (warnings (alist-get 'warnings result)))
+              (when-let* ((image (alist-get 'image result)))
+                (efrit-tool-result-attach-block image))
               (efrit-do--format-tool-result
-               `((success . t) (path . ,path) (size . ,size) (mime_type . ,mime)
-                 (note . "Image data loaded. Claude can now analyze this image visually."))
+               `((success . t)
+                 (path . ,(alist-get 'path metadata))
+                 (size . ,(alist-get 'size metadata))
+                 (mime_type . ,(alist-get 'mime_type metadata))
+                 ,@(when warnings `((warnings . ,warnings))))
                "Read Image Result"))
           (efrit-do--format-tool-result result "Read Image Result")))))
 

@@ -1372,7 +1372,8 @@ continues the loop."
                 (push (efrit-api-build-tool-result
                        tool-id
                        (efrit-provenance-stamp session-id tool-id tool-name input tool-result (not is-error))
-                       is-error)
+                       is-error
+                       (efrit-tool-result-blocks result))
                       results)
                 ;; session_complete keeps Claude's final message for
                 ;; the user (ef-ter); the dispatcher extracted it

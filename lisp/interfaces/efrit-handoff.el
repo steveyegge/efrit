@@ -79,13 +79,13 @@
            ("tool_use" (format "[call %s %s]" (gethash "name" block)
                                (truncate-string-to-width (format "%S" (gethash "input" block)) 200 nil nil "…")))
            ("tool_result" (format "[result: %s]" (truncate-string-to-width
-                                                  (format "%s" (gethash "content" block)) 400 nil nil "…")))))
+                                                  (efrit-content-text (gethash "content" block)) 400 nil nil "…")))))
         ((listp block)
          (pcase (alist-get 'type block)
            ("text" (alist-get 'text block))
            ("tool_use" (format "[call %s]" (alist-get 'name block)))
            ("tool_result" (format "[result: %s]" (truncate-string-to-width
-                                                  (format "%s" (alist-get 'content block)) 400 nil nil "…")))))))
+                                                  (efrit-content-text (alist-get 'content block)) 400 nil nil "…")))))))
 
 (defun efrit-handoff-transcript (session)
   "SESSION's API history as plain text, roles marked, cut to `efrit-handoff-max-chars' from the front."

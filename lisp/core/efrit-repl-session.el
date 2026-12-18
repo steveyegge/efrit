@@ -74,6 +74,20 @@ three (2026-09-25), hence the emphasis."
   :type 'string
   :group 'efrit-repl)
 
+(defcustom efrit-repl-image-tokens 1600
+  "Tokens the context guard counts for one image in the history.
+The guard estimates tokens from characters, and the base64 data of an
+image is many times longer than what the image costs.  Counted by the
+length of its data, a screenshot of 240 kB is about 90 thousand tokens
+to the guard, which then elides older tool results to make room.
+
+The default is an estimate and was not measured.  The count of a real
+request is in the usage of its response.  Raise the value when
+requests with images fail because the context is too long; lower it
+when the guard elides history too early."
+  :type 'integer
+  :group 'efrit-repl)
+
 (defconst efrit-repl-elided-marker "[elided: %s, %d characters, to fit the context window]"
   "Text that replaces a message body the context guard removed.")
 
@@ -296,7 +310,7 @@ prepended (see `efrit-context-wrap-user-input')."
                                  'user-message
                                  (efrit-budget-estimate-tokens
                                   (if (stringp api-content) api-content
-                                    (efrit-repl-session--content-text api-content))))
+                                    (efrit-content-text api-content))))
       ;; Update activity timestamp
       (setf (efrit-repl-session-last-activity session) timestamp)
       (efrit-log 'debug "REPL session %s: added user message (%d chars)"
@@ -311,7 +325,7 @@ turn is taken up again without a new message (efrit-deferred)."
            when (and (equal (efrit-content-block-get m "role") "user")
                      (not (efrit-repl-session-tool-result-message-p m)))
            return (let ((content (efrit-content-block-get m "content")))
-                    (if (stringp content) content (efrit-repl-session--content-text content)))))
+                    (if (stringp content) content (efrit-content-text content)))))
 
 (defun efrit-repl-session-add-assistant-message (session content)
   "Add an assistant message to SESSION's conversation.
@@ -582,17 +596,6 @@ is a string or text blocks."
               (cl-some (lambda (b) (equal (efrit-content-block-get b "type") "tool_result"))
                        (append content nil))))))
 
-(defun efrit-repl-session--content-text (content)
-  "The text of a message CONTENT: a string, or the text blocks of a vector joined."
-  (cond ((stringp content) content)
-        ((or (vectorp content) (listp content))
-         (mapconcat (lambda (block)
-                      (if (equal (efrit-content-block-get block "type") "text")
-                          (or (efrit-content-block-get block "text") "")
-                        ""))
-                    (append content nil) ""))
-        (t "")))
-
 (defun efrit-repl-session-turn-text (session mark)
   "Everything the assistant said in SESSION after history MARK, joined.
 Each assistant message with text contributes, in order, separated by a
@@ -604,7 +607,7 @@ tool calls and a one-line sign-off (2026-10-26)."
     (dolist (msg (nthcdr (or mark 0) (efrit-repl-session-api-messages session)))
       (when (equal (efrit-content-block-get msg "role") "assistant")
         (let ((text (string-trim
-                     (efrit-repl-session--content-text
+                     (efrit-content-text
                       (efrit-content-block-get msg "content")))))
           (unless (string-empty-p text)
             (push text texts)))))
@@ -618,7 +621,7 @@ gets the answer of the turns it started and never an older one."
         (answer nil))
     (dolist (msg messages)
       (when (equal (efrit-content-block-get msg "role") "assistant")
-        (let ((text (efrit-repl-session--content-text
+        (let ((text (efrit-content-text
                      (efrit-content-block-get msg "content"))))
           (unless (string-empty-p text)
             (setq answer text)))))
@@ -638,13 +641,20 @@ gets the answer of the turns it started and never an older one."
           (t 0))))
 
 (defun efrit-repl-session--block-chars (block)
-  "Characters of one content BLOCK."
+  "Characters of one content BLOCK, as the context guard counts them.
+An image counts as `efrit-repl-image-tokens' tokens, not as the
+length of its base64 data.  A tool_result whose content is a list of
+blocks counts as the sum of those blocks."
   (pcase (efrit-content-block-get block "type")
     ("text" (length (or (efrit-content-block-get block "text") "")))
+    ("image" (ceiling (* efrit-repl-image-tokens efrit-budget--chars-per-token)))
     ("tool_result"
      (let ((c (efrit-content-block-get block "content")))
-       (if (stringp c) (length c)
-         (length (format "%S" c)))))
+       (cond ((stringp c) (length c))
+             ((or (vectorp c) (consp c))
+              (cl-loop for inner in (append c nil)
+                       sum (efrit-repl-session--block-chars inner)))
+             (t 0))))
     ("tool_use" (length (format "%S" (efrit-content-block-get block "input"))))
     (_ (length (format "%S" block)))))
 

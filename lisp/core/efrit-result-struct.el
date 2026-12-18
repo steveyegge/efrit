@@ -29,17 +29,38 @@
 ;;   text     what the model is told (the handler's string)
 ;;   message  the completion message (signal complete), or the
 ;;            question (signal waiting)
+;;   blocks   content blocks that go to the model after the text (an
+;;            image from read_image); nil for most tools
 
 ;;; Code:
 
 (require 'cl-lib)
+(require 'efrit-log)
 
 (cl-defstruct (efrit-tool-result (:constructor efrit-tool-result-create)
                                  (:copier nil))
   (status 'ok)      ; ok | error | denied | interrupted
   (signal nil)      ; nil | complete | waiting
   (text "")         ; the tool_result text the model sees
-  (message nil))    ; completion message or question, per signal
+  (message nil)     ; completion message or question, per signal
+  (blocks nil))     ; content blocks sent to the model after the text
+
+(defvar efrit-tool-result-attached-blocks 'no-call
+  "Content blocks the tool call in progress attached to its result, newest first.
+`efrit-do--execute-tool' binds it to nil around a call and moves the
+blocks to the `blocks' slot of the result.  Outside a call it holds
+the symbol `no-call'.")
+
+(defun efrit-tool-result-attach-block (block)
+  "Attach BLOCK, a content block, to the result of the tool call in progress.
+A handler returns a string, and that string is the text of its
+result.  A block that is not text (an image) reaches the model this
+way.  Outside a tool call nothing takes the block: it is dropped, and
+the log says so."
+  (if (listp efrit-tool-result-attached-blocks)
+      (push block efrit-tool-result-attached-blocks)
+    (efrit-log 'warn "tool result: a content block of type %s was attached outside a tool call and is dropped"
+               (alist-get 'type block))))
 
 (defun efrit-tool-result-error-p (result)
   "Non-nil if RESULT is a failure of any kind (error, denied, interrupted)."
