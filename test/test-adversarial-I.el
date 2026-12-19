@@ -2,7 +2,7 @@
 
 ;;; Commentary:
 
-;; One test per behaviour change in the agent input (question menu,
+;; One test per behaviour change in the agent input (questions,
 ;; queue, steer, prompt rewrite, grill-me), the chooser, @mentions
 ;; (reads, walks, drops, pastes), tool rows (code fences, failures,
 ;; display_hint ids, diff buttons), the dashboard, the diagnose popup,
@@ -11,7 +11,7 @@
 ;; stand in for the project and the data directory; no network, no
 ;; user files.  What needs a drawn transient menu or a frame export is
 ;; tested at the function below the GUI (the key assignment, the
-;; deliver step, the target buffer), not by opening the menu.
+;; target buffer), not by opening the menu.
 
 ;;; Code:
 
@@ -37,10 +37,6 @@
 
 (defvar efrit-project-root)
 (defvar efrit-grill-me)
-(defvar efrit-choice--on-answer)
-(defvar efrit-choice--answer)
-(defvar transient--prefix)
-(defvar transient-post-exit-hook)
 
 ;;;; Harness
 
@@ -81,7 +77,6 @@
     (with-current-buffer buffer
       (when efrit-agent--spinner-timer (cancel-timer efrit-agent--spinner-timer))
       (when efrit-agent--elapsed-timer (cancel-timer efrit-agent--elapsed-timer))
-      (efrit-agent--cancel-question-menu-timer)
       (when efrit-agent--repl-session
         (efrit-repl-session-set-queue efrit-agent--repl-session nil)
         (efrit-repl-session-set-status efrit-agent--repl-session 'idle)))
@@ -111,33 +106,28 @@ Call under `cl-letf' with the returned closure as the stub."
 
 ;;;; L1: the agent input
 
-(ert-deftest test-adversarial-I-question-menu-answer-goes-to-the-asking-buffer ()
-  "Two sessions ask with options; the first menu's pick is sent in the
-first buffer, not in the second one that asked later."
+(ert-deftest test-adversarial-I-question-answer-goes-to-the-asking-buffer ()
+  "Two sessions ask with options.  An option picked in the first buffer
+is sent in the first buffer, and the question of the second buffer,
+which asked later, stays open for its own answer."
   (let* ((a (test-i--agent-buffer "*efrit-I-a*"))
          (b (test-i--agent-buffer "*efrit-I-b*"))
-         (sent nil) (callbacks nil)
-         (efrit-agent-auto-show nil)
-         (efrit-agent-question-menu t))
+         (sent nil)
+         (efrit-agent-auto-show nil))
     (unwind-protect
         (cl-letf (((symbol-function 'efrit-agent--repl-send)
-                   (lambda (input &optional _api) (push (cons (current-buffer) input) sent) t))
-                  ((symbol-function 'efrit-agent-question-menu-available-p) (lambda () t))
-                  ((symbol-function 'efrit-choice-open)
-                   (cl-function (lambda (_heading _items cb &key multi &allow-other-keys)
-                                  (ignore multi) (push cb callbacks) t)))
-                  ((symbol-function 'efrit-agent-display) #'ignore)
-                  ((symbol-function 'run-at-time) (lambda (_s _r fn &rest args) (apply fn args) nil)))
+                   (lambda (input &optional _api) (push (cons (current-buffer) input) sent) t)))
           (dolist (buf (list a b))
             (with-current-buffer buf
               (efrit-repl-session-set-status efrit-agent--repl-session 'waiting)
               (efrit-agent-show-question "Colour?" '("red" "blue") buf)))
-          (should (= 2 (length callbacks)))
-          ;; the first menu (a's) answers: into a
-          (funcall (cadr callbacks) "blue")
+          ;; option 2 in a: into a
+          (with-current-buffer a (efrit-agent-input-select-option 2))
+          (message "sent after the pick in a: %S" sent)
           (should (equal (list (cons a "blue")) sent))
-          ;; b's question is still pending; its menu answers into b
-          (funcall (car callbacks) "red")
+          ;; b's question is still pending; option 1 there answers into b
+          (should (buffer-local-value 'efrit-agent--pending-question b))
+          (with-current-buffer b (efrit-agent-input-select-option 1))
           (should (equal (cons b "red") (car sent))))
       (test-i--kill-agent-buffer a)
       (test-i--kill-agent-buffer b))))
@@ -177,25 +167,6 @@ skipped with a note."
         (should-not (efrit-agent-mentions-content-blocks "here @shot.png"))
         (should (string-match-p "image not attached" (efrit-agent-mentions-expand "here @shot.png"))))
       (should (= 1 (length (efrit-agent-mentions-content-blocks "here @shot.png")))))))
-
-(ert-deftest test-adversarial-I-choice-deliver-cancels-a-menu-closed-pending ()
-  "A non-blocking menu that exits still pending delivers `cancelled' and
-clears its callback and hook; closing the question menu from the
-agent buffer drops a stale callback even with no transient up."
-  (let ((got nil))
-    (let ((efrit-choice--on-answer (lambda (answer) (setq got answer)))
-          (efrit-choice--answer 'pending)
-          (transient-post-exit-hook (list #'efrit-choice--deliver)))
-      (efrit-choice--deliver)
-      (should (eq 'cancelled got))
-      (should-not efrit-choice--on-answer)
-      (should-not (memq #'efrit-choice--deliver transient-post-exit-hook)))
-    (test-i--in-agent-buffer
-      (let ((efrit-choice--on-answer (lambda (_answer) nil))
-            (efrit-choice--answer 'pending)
-            (transient--prefix nil))
-        (efrit-agent--close-question-menu)
-        (should-not efrit-choice--on-answer)))))
 
 (ert-deftest test-adversarial-I-queued-and-steered-inputs-get-the-api-text ()
   "A queued input is sent with its mentions expanded; a steer event
@@ -402,8 +373,7 @@ drop names it through a different path than `temporary-file-directory'
   "With a six-option question pending, 5 and 6 answer it (not type the
 digit); 1-9 are candidates for completion."
   (test-i--in-agent-buffer
-    (pcase-let ((`(,stub ,sent) (test-i--record-sends))
-                (efrit-agent-question-menu nil))
+    (pcase-let ((`(,stub ,sent) (test-i--record-sends)))
       (cl-letf (((symbol-function 'efrit-agent--repl-send) stub))
         (efrit-repl-session-set-status efrit-agent--repl-session 'waiting)
         (efrit-agent-show-question "Which?" '("a" "b" "c" "d" "e" "f") (current-buffer))

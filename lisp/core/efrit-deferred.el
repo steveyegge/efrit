@@ -39,7 +39,7 @@
 ;; session's tool runs inside the first prompt's command loop, so a
 ;; prompt of its own cannot open and a wait for the first one would
 ;; freeze it; the request is kept for the user instead, and its
-;; question menu opens when the first prompt closes.  The record
+;; question waits in the agent buffer of the second session.  The record
 ;; carries which reason it was (`away' or `prompt-busy'), so the
 ;; result the model reads, the note and the question say the right
 ;; thing.

@@ -373,8 +373,11 @@
 
     ;; Input handling
     (define-key map (kbd "C-c C-s") #'efrit-agent-send-input)
-    ;; Number keys 1-4 for option selection are handled separately in input mode
-    ;; to avoid interfering with normal typing
+    ;; A digit answers the pending question from the transcript too
+    ;; (point on an option widget, or anywhere above the input).  The
+    ;; item resolves to nothing when no question has that option.
+    (dolist (n (number-sequence 1 9))
+      (define-key map (kbd (number-to-string n)) (efrit-agent-input--option-item n)))
 
     map)
   "Keymap for `efrit-agent-mode'.")
@@ -531,9 +534,6 @@ Status is shown in the header-line at top of window.
   ;; save whatever else joins the hook)
   (add-hook 'kill-buffer-hook #'efrit-agent--save-session-on-kill nil t)
   (add-hook 'kill-buffer-hook #'efrit-agent--cleanup-timer nil t)
-  ;; an open question's menu sits in the minibuffer area and would
-  ;; outlive the buffer it asks for
-  (add-hook 'kill-buffer-hook #'efrit-agent--close-question-on-kill nil t)
   (add-hook 'kill-buffer-hook #'efrit-agent--forget-session-on-kill t t)
   ;; A running turn or queued inputs die with the buffer: ask first
   (add-hook 'kill-buffer-query-functions #'efrit-agent--kill-buffer-query nil t)

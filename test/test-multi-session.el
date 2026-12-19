@@ -76,8 +76,7 @@ buffer of the event's session, not in the default agent buffer."
       (should (eq 'working (buffer-local-value 'efrit-agent--status b)))
       (should (eq 'idle (buffer-local-value 'efrit-agent--status a)))
       ;; a question waits only in its buffer
-      (let ((efrit-agent-question-menu nil))
-        (efrit-publish 'question `((:session-id . ,ida) (:question . "Which?") (:options . ("x" "y")))))
+      (efrit-publish 'question `((:session-id . ,ida) (:question . "Which?") (:options . ("x" "y"))))
       (should (buffer-local-value 'efrit-agent--pending-question a))
       (should-not (buffer-local-value 'efrit-agent--pending-question b)))))
 
@@ -116,20 +115,6 @@ current when the sentinel fired."
       (should (equal (efrit-repl-session-id sb) (nth 2 seen)))
       ;; the current buffer is not switched to the agent buffer
       (should-not (eq b (nth 3 seen))))))
-
-(ert-deftest test-ms-question-menu-timer-is-per-buffer ()
-  "Closing the menu in one buffer leaves the other buffer's opener alone."
-  (test-ms--with-two a b
-    (let ((fired nil))
-      (with-current-buffer b
-        (setq efrit-agent--question-menu-timer
-              (run-at-time 10 nil (lambda () (setq fired t)))))
-      (with-current-buffer a
-        (efrit-agent--close-question-menu))
-      (should (timerp (buffer-local-value 'efrit-agent--question-menu-timer b)))
-      (should (memq (buffer-local-value 'efrit-agent--question-menu-timer b) timer-list))
-      (with-current-buffer b (efrit-agent--cancel-question-menu-timer))
-      (should-not fired))))
 
 (ert-deftest test-ms-sandbox-turn-state-is-per-session ()
   "A's deny-all and once grant do not reach B; B's begin-turn does not clear A's."
@@ -248,29 +233,6 @@ remembers them in a frame parameter; a second toggle restores them."
           (should-not (efrit-agent--hidden-set root)))
       (kill-buffer a)
       (delete-directory root t))))
-
-(ert-deftest test-ms-killing-a-waiting-buffer-takes-its-question-menu-down ()
-  "The question menu lives in the minibuffer area: a buffer killed with
-its question open must close the menu, or it stands with nothing to
-answer to.  A buffer with no question leaves any menu alone.  The close
-is keyed by the killed buffer, so another session's chooser stays."
-  (let ((closed nil)
-        (efrit-agent-auto-show nil)
-        (kill-buffer-query-functions nil)
-        (a (test-ms--agent-buffer " *ms-q-a*" temporary-file-directory))
-        (b (test-ms--agent-buffer " *ms-q-b*" temporary-file-directory)))
-    (unwind-protect
-        (cl-letf (((symbol-function 'efrit-choice-close)
-                   (lambda (&optional key) (push key closed) t)))
-          (with-current-buffer a
-            (setq efrit-agent--pending-question (list "Which?" '("x" "y") nil nil)
-                  efrit-agent--status 'waiting))
-          (kill-buffer b)
-          (should (null closed))
-          (kill-buffer a)
-          (should (equal (list a) closed)))
-      (dolist (buf (list a b))
-        (when (buffer-live-p buf) (kill-buffer buf))))))
 
 (ert-deftest test-ms-killing-a-viewer-buffer-keeps-the-owners-session ()
   "A buffer that renders a session under `efrit-agent--session-id' without

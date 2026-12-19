@@ -245,7 +245,6 @@ state is left alone."
     (with-current-buffer buffer
       (when efrit-agent--spinner-timer (cancel-timer efrit-agent--spinner-timer))
       (when efrit-agent--elapsed-timer (cancel-timer efrit-agent--elapsed-timer))
-      (efrit-agent--cancel-question-menu-timer)
       (when efrit-agent--repl-session
         (efrit-repl-session-set-queue efrit-agent--repl-session nil)
         (efrit-repl-session-set-status efrit-agent--repl-session 'idle)))

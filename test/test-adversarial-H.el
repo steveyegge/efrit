@@ -296,8 +296,7 @@ is scrolled but its point is not moved to the end."
   "C-c C-e on a transcript with a folded turn does not lift the fold's
 tool bodies out from under it."
   (test-h--in-agent-buffer
-    (let ((session (efrit-agent-repl-session))
-          (efrit-agent-question-menu nil))
+    (let ((session (efrit-agent-repl-session)))
       (cl-letf (((symbol-function 'efrit-agent--auto-save-session) #'ignore))
         (efrit-agent--add-user-message "fix the spinner")
         (let ((id (efrit-agent-show-tool-start "read_file" nil)))

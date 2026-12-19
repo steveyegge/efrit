@@ -42,6 +42,10 @@
 ;; letters a-z skipping efrit's own (t, q, RET).  More choices than
 ;; the pool has keys (33) is a list, not a menu: the caller gets
 ;; `completing-read-multiple'.
+;;
+;; The model's own questions (request_user_input) do not use this
+;; chooser.  The agent buffer shows their options as one list and
+;; answers them with its own keys (efrit-agent-input.el).
 
 ;;; Code:
 
@@ -54,7 +58,6 @@
 ;; transient is loaded on demand (`efrit-choice--menu-available-p');
 ;; the compiler needs the names it would otherwise learn from it
 (defvar transient--prefix)
-(declare-function transient-quit-all "transient" ())
 (declare-function transient-define-prefix "transient")
 (eieio-declare-slots command)
 
@@ -244,8 +247,7 @@ item."
 
 (defun efrit-choice--answer-remotely (answer)
   "Apply ANSWER (one value, or a list of values for a multi chooser) as its key would.
-Then close the menu so its post-exit hook leaves the wait (blocking
-use) or delivers the answer (non-blocking use)."
+Then close the menu so its post-exit hook leaves the wait."
   (if efrit-choice--multi
       (progn
         (dolist (it efrit-choice--items) (setf (nth 3 it) nil))
@@ -354,155 +356,6 @@ runs inside the other prompt's command loop."
                         (cons :typed (read-string (concat heading " ")))
                       (quit 'cancelled)))
             (answer answer))))))))
-
-;;;; Non-blocking use: the agent buffer's questions
-
-(defvar efrit-choice--on-answer nil
-  "Callback of a non-blocking chooser, called with the answer once.")
-
-(defun efrit-choice--deliver ()
-  "After the menu closes in non-blocking mode: hand the answer to the callback.
-A menu that closed still `pending' (C-g, or another transient took
-the keyboard and exited) is delivered as `cancelled': the callback
-and the hook are cleared either way.  Left in place, the stale
-callback deferred every later `efrit-choice-open' for the rest of
-the Emacs session and fired on the next blocking chooser's answer.
-Transient runs this hook only for a real exit, not when one prefix
-replaces another, so a menu still on screen is never cancelled here."
-  (when efrit-choice--on-answer
-    (remove-hook 'transient-post-exit-hook #'efrit-choice--deliver)
-    (let ((fn efrit-choice--on-answer)
-          (answer (if (eq efrit-choice--answer 'pending) 'cancelled efrit-choice--answer)))
-      (setq efrit-choice--on-answer nil)
-      (funcall fn answer))
-    ;; a chooser that waited behind this one takes its place
-    (efrit-choice--open-deferred)))
-
-(defvar efrit-choice--deferred nil
-  "Non-blocking choosers waiting for the open prompt or chooser to close, oldest first.
-Each is (KEY HEADING ITEMS ON-ANSWER DETAIL MULTI ALLOW-TYPED).  One
-session's chooser per entry; a third session's question must not
-replace the second's.")
-
-(defvar efrit-choice--key nil
-  "The KEY the open non-blocking chooser was asked for with, or nil.
-`efrit-choice-close' with a key leaves another key's chooser alone.")
-
-(defun efrit-choice-open-p (&optional key)
-  "Non-nil when a non-blocking chooser is open or about to open.
-With KEY, only when that chooser was opened with KEY."
-  (and efrit-choice--on-answer
-       (eq efrit-choice--answer 'pending)
-       (or (null key) (eq efrit-choice--key key))))
-
-(defun efrit-choice--busy-p ()
-  "Non-nil while a chooser asked for now must wait.
-A modal prompt is up (`efrit-prompt--owner': the sandbox menu, a
-blocking `efrit-choice-read'), or a non-blocking chooser is still on
-screen; either would share this file's state and the keyboard with a
-new one."
-  (or (bound-and-true-p efrit-prompt--owner)
-      (and efrit-choice--on-answer (eq efrit-choice--answer 'pending))))
-
-(defun efrit-choice--defer (args first)
-  "Queue the chooser ARGS, at the front when FIRST, and watch for `prompt-closed'."
-  (setq efrit-choice--deferred
-        (if first (cons args efrit-choice--deferred) (append efrit-choice--deferred (list args))))
-  (efrit-subscribe 'prompt-closed #'efrit-choice--open-deferred))
-
-(defun efrit-choice--open-deferred (&rest _)
-  "Take the oldest waiting chooser and open it, when nothing holds it back any more.
-Runs as the `prompt-closed' subscriber and after a non-blocking chooser
-delivered its answer.  The chooser opens from a timer: the caller is
-inside the prompt's unwind or transient's exit hook.  A `prompt-closed'
-for a nested prompt leaves the outer one open; the queue then waits
-for the next one."
-  (when (and efrit-choice--deferred (not (efrit-choice--busy-p)))
-    (let ((args (pop efrit-choice--deferred)))
-      (unless efrit-choice--deferred
-        (efrit-unsubscribe 'prompt-closed #'efrit-choice--open-deferred))
-      (run-at-time 0 nil (lambda ()
-                           ;; a prompt opened before the timer ran:
-                           ;; back to the front, it is still the oldest
-                           (if (efrit-choice--busy-p)
-                               (efrit-choice--defer args t)
-                             (apply #'efrit-choice--open-now args)))))))
-
-(defun efrit-choice--open-now (key heading items on-answer detail multi allow-typed)
-  "Open the chooser for HEADING and ITEMS; see `efrit-choice-open' for the arguments."
-  (setq efrit-choice--key key
-        efrit-choice--heading heading
-        efrit-choice--detail detail
-        efrit-choice--items (efrit-choice--assign-keys items)
-        efrit-choice--multi multi
-        efrit-choice--allow-typed allow-typed
-        efrit-choice--answer 'pending
-        efrit-choice--depth nil
-        efrit-choice--on-answer on-answer)
-  (efrit-choice--define-menu)
-  (add-hook 'transient-post-exit-hook #'efrit-choice--deliver)
-  (run-at-time 0 nil (lambda ()
-                       (condition-case nil
-                           (efrit-log-errors-with-backtrace "choice: the menu failed to open"
-                             (call-interactively #'efrit-choice-menu))
-                         (error nil)))))
-
-(cl-defun efrit-choice-open (heading items on-answer &key detail multi (allow-typed t) key)
-  "Open the chooser for HEADING and ITEMS without waiting; call ON-ANSWER later.
-ON-ANSWER gets the same values `efrit-choice-read' returns, or
-`typed' when the user chose to type (the caller then reads from its
-own input).  A menu closed unanswered is not reopened here: the agent
-buffer keeps the question in its prompt and 1-9 keys, so the user can
-answer there.  Returns non-nil when a menu was opened.  KEY names the
-asker (the agent buffer): `efrit-choice-close' with the same KEY takes
-down this chooser, open or waiting, and no other's.
-
-While a modal prompt is up (`efrit-prompt--owner': the sandbox menu,
-a blocking `efrit-choice-read'), the chooser is not opened: the two
-would share this file's state and the keyboard, and the second menu
-failed to define itself (2026-11-11: \"choice: Wrong type argument:
-stringp, nil\" while a grant prompt was open).  It opens when that
-prompt closes; the question stays answerable in the agent buffer
-meanwhile.  Choosers wait in the order they were asked for, one
-session's after another's, behind an open chooser too."
-  (cond
-   ((or (not (efrit-choice--menu-available-p)) (> (length items) efrit-choice-menu-max))
-    nil)
-   ((or (efrit-choice--busy-p) efrit-choice--deferred)
-    (efrit-choice--defer (list key heading items on-answer detail multi allow-typed) nil)
-    (efrit-log 'info "choice: menu for %S waits for the open prompt or chooser to close" heading)
-    nil)
-   (t
-    (efrit-choice--open-now key heading items on-answer detail multi allow-typed)
-    t)))
-
-(defun efrit-choice-close (&optional key)
-  "Close a non-blocking chooser without an answer (the question was answered elsewhere).
-With KEY, only the chooser opened with KEY (see `efrit-choice-open')
-and KEY's waiting ones; another key's chooser on screen or in the queue
-stays.  A chooser opened with no key belongs to nobody and is closed by
-any call: a stale callback left by a C-g must not hold every later
-chooser back.  Without KEY, the open chooser and every waiting one.  A
-forgotten waiting chooser's question stays answerable in its agent
-buffer, and a menu that came up later for a question answered meanwhile
-would take the keyboard for nothing.  Returns non-nil when the open
-chooser was the one closed."
-  (when efrit-choice--deferred
-    (setq efrit-choice--deferred
-          (and key (cl-remove-if (lambda (entry) (eq (car entry) key)) efrit-choice--deferred)))
-    (unless efrit-choice--deferred
-      (efrit-unsubscribe 'prompt-closed #'efrit-choice--open-deferred)))
-  (when (and efrit-choice--on-answer
-             (or (null key) (null efrit-choice--key) (eq efrit-choice--key key)))
-    (setq efrit-choice--on-answer nil
-          efrit-choice--key nil)
-    (remove-hook 'transient-post-exit-hook #'efrit-choice--deliver)
-    (when (and (bound-and-true-p transient--prefix)
-               (eq (oref transient--prefix command) 'efrit-choice-menu))
-      (transient-quit-all))
-    ;; the next waiting chooser takes the screen the closed one held
-    (efrit-choice--open-deferred)
-    t))
 
 (provide 'efrit-choice)
 

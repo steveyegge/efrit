@@ -319,8 +319,7 @@ a person."
   (test-td--fresh
     (setq efrit-testdrive--root (efrit-testdrive--make-project))
     (let* ((agent (generate-new-buffer "*efrit[drive-13]*"))
-           (efrit-testdrive--buffer-name (buffer-name agent))
-           (efrit-agent-question-menu nil))
+           (efrit-testdrive--buffer-name (buffer-name agent)))
       (with-current-buffer agent
         (setq default-directory efrit-testdrive--root)
         (efrit-agent-mode)

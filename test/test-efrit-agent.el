@@ -60,8 +60,7 @@ next turn's rows are untouched by the previous fold."
   (with-efrit-agent-test-buffer
     (efrit-agent--init-regions)
     (efrit-agent--setup-regions)
-    (let ((session (efrit-agent-repl-session))
-          (efrit-agent-question-menu nil))
+    (let ((session (efrit-agent-repl-session)))
       (cl-letf (((symbol-function 'efrit-agent--auto-save-session) #'ignore))
         (efrit-agent--add-user-message "fix the spinner")
         (let ((id (efrit-agent-show-tool-start "read_file" nil)))
@@ -131,7 +130,6 @@ showed only the sign-off on 2026-10-26."
     (efrit-agent--init-regions)
     (efrit-agent--setup-regions)
     (let ((session (efrit-agent-repl-session))
-          (efrit-agent-question-menu nil)
           (efrit-agent-fold-narration-max-lines 3))
       (cl-letf (((symbol-function 'efrit-agent--auto-save-session) #'ignore))
         (efrit-agent--add-user-message "analyze articles 1-12")
@@ -219,7 +217,6 @@ body while the arrows said collapsed (2026-11-10)."
     (efrit-agent--init-regions)
     (efrit-agent--setup-regions)
     (let ((session (efrit-agent-repl-session))
-          (efrit-agent-question-menu nil)
           (efrit-agent-display-mode 'smart))
       (cl-letf (((symbol-function 'efrit-agent--auto-save-session) #'ignore))
         (efrit-agent--add-user-message "scan")
@@ -264,7 +261,6 @@ toggle records it."
     (efrit-agent--init-regions)
     (efrit-agent--setup-regions)
     (let ((session (efrit-agent-repl-session))
-          (efrit-agent-question-menu nil)
           (efrit-agent-display-mode 'smart))
       (cl-letf (((symbol-function 'efrit-agent--auto-save-session) #'ignore))
         (efrit-agent--add-user-message "scan")
@@ -311,8 +307,7 @@ set)."
   (with-efrit-agent-test-buffer
     (efrit-agent--init-regions)
     (efrit-agent--setup-regions)
-    (let ((session (efrit-agent-repl-session)) (sent nil)
-          (efrit-agent-question-menu nil))
+    (let ((session (efrit-agent-repl-session)) (sent nil))
       (cl-letf (((symbol-function 'efrit-agent--repl-send)
                  (lambda (input &optional _api) (push input sent) t)))
         (efrit-repl-session-set-status session 'waiting)
@@ -364,38 +359,114 @@ set)."
         (efrit-agent--submit-checked-options)
         (should (equal '("a; c") sent))))))
 
-(ert-deftest test-efrit-agent-multi-question-answers-with-the-chosen-set ()
-  "A multi question opens the chooser with toggles; the menu's answer (a
-list) is sent as the options joined by \"; \"; an empty set says none;
-a single-choice menu answer maps to the option number."
+(defun test-efrit-agent--ask (question options &optional multi)
+  "Show QUESTION with OPTIONS in the current agent test buffer.
+The session of the buffer waits, as it does after request_user_input,
+and point is in the input.  MULTI makes the options checkboxes."
+  (efrit-repl-session-set-status (efrit-agent-repl-session) 'waiting)
+  (efrit-agent-show-question question options (current-buffer) multi)
+  (goto-char (point-max))
+  (efrit-agent--maybe-enable-input-mode))
+
+(defun test-efrit-agent--press (key)
+  "Run the command that KEY has at point in the current buffer."
+  (call-interactively (key-binding (kbd key))))
+
+(ert-deftest test-efrit-agent-multi-question-digits-toggle-and-ret-sends ()
+  "In a multi question the digit N toggles option N in the list in the
+chat and sends nothing.  RET on an empty input sends the checked
+options joined by \"; \".  <return>, the event of a graphical Emacs,
+runs the same command."
   (with-efrit-agent-test-buffer
     (efrit-agent--init-regions)
     (efrit-agent--setup-regions)
-    (let ((session (efrit-agent-repl-session))
-          (sent nil) (opened nil)
-          (efrit-agent-question-menu t))
+    (let ((sent nil))
       (cl-letf (((symbol-function 'efrit-agent--repl-send)
-                 (lambda (input &optional _api) (push input sent) t))
-                ((symbol-function 'efrit-agent-question-menu-available-p) (lambda () t))
-                ((symbol-function 'efrit-choice-open)
-                 (cl-function (lambda (heading items cb &key multi &allow-other-keys)
-                                (setq opened (list heading (mapcar (lambda (i) (nth 1 i)) items) multi cb))
-                                t)))
-                ((symbol-function 'run-at-time) (lambda (_s _r fn &rest args) (apply fn args) nil)))
-        (efrit-repl-session-set-status session 'waiting)
-        (efrit-agent-show-question "Which to adopt?" '("alpha" "beta" "gamma") (current-buffer) t)
-        (should (eq t (nth 2 opened)))
-        (should (equal '("alpha" "beta" "gamma") (nth 1 opened)))
-        ;; the menu answers with a set
-        (funcall (nth 3 opened) '("alpha" "gamma"))
-        (should (equal '("alpha; gamma") sent))
-        ;; single choice: the menu's value is the option text -> its number
-        (setq sent nil)
-        (efrit-repl-session-set-status session 'waiting)
-        (efrit-agent-show-question "Colour?" '("red" "blue") (current-buffer))
-        (should-not (nth 2 opened))
-        (funcall (nth 3 opened) "blue")
-        (should (equal '("blue") sent))))))
+                 (lambda (input &optional _api) (push input sent) t)))
+        (test-efrit-agent--ask "Which to adopt?" '("alpha" "beta" "gamma") t)
+        (let ((boxes efrit-agent--option-widgets)
+              (text (buffer-substring-no-properties (point-min) (point-max))))
+          (ert-info ((format "buffer:\n%s" text))
+            (should (string-match-p "1  alpha[^\n]*\n[^\n]*2  beta[^\n]*\n[^\n]*3  gamma" text)))
+          (should (= 3 (length boxes)))
+          (test-efrit-agent--press "2")
+          (should (equal '(nil t nil) (mapcar #'widget-value boxes)))
+          (should-not sent)
+          (should efrit-agent--pending-question)
+          ;; the same digit again clears the option
+          (test-efrit-agent--press "2")
+          (should (equal '(nil nil nil) (mapcar #'widget-value boxes)))
+          ;; the question has no option 4: the digit is typed
+          (should (eq 'self-insert-command (key-binding (kbd "4"))))
+          (test-efrit-agent--press "1")
+          (test-efrit-agent--press "3")
+          (should (eq 'efrit-agent-input-send (key-binding (kbd "RET"))))
+          (should (eq 'efrit-agent-input-send (key-binding [return])))
+          (test-efrit-agent--press "RET")
+          (should (equal '("alpha; gamma") sent)))))))
+
+(ert-deftest test-efrit-agent-multi-question-ret-with-nothing-checked-sends-nothing ()
+  "RET on an empty input with no option checked does not answer.  The
+answer \"none of them\" comes from the Submit button, so a stray RET
+cannot give it.  Typed text is sent as the answer, as for any question."
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'efrit-agent--repl-send)
+                 (lambda (input &optional _api) (push input sent) t)))
+        (test-efrit-agent--ask "Which?" '("a" "b") t)
+        (test-efrit-agent--press "RET")
+        (should-not sent)
+        (should efrit-agent--pending-question)
+        (should (eq 'waiting efrit-agent--status))
+        (insert "neither, do c")
+        (test-efrit-agent--press "RET")
+        (should (equal '("neither, do c") sent))))))
+
+(ert-deftest test-efrit-agent-question-opens-no-popup ()
+  "A question with options is answered in the agent buffer.  No transient
+menu opens for it: an open menu takes every key and every mouse click,
+so the list in the chat and the input do not respond."
+  (require 'transient)
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (let ((noninteractive nil)
+          (opened nil))
+      (cl-letf (((symbol-function 'transient-setup)
+                 (lambda (&optional name &rest _) (push name opened)))
+                ((symbol-function 'run-at-time)
+                 (lambda (_seconds _repeat function &rest args) (apply function args) nil)))
+        (dolist (multi '(nil t))
+          (test-efrit-agent--ask "Colour?" '("red" "blue") multi)
+          (ert-info ((format "multi %s, transient menus opened: %S" multi opened))
+            (should-not opened)
+            (should efrit-agent--pending-question)))))))
+
+(ert-deftest test-efrit-agent-digit-is-an-option-key-only-on-an-empty-input ()
+  "With a question pending, a digit answers while the input is empty,
+in the input and in the transcript.  With text in the input the digit
+is part of a typed answer: \"do 2 first\" answered with option 2 at the
+\"2\" and dropped the text."
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'efrit-agent--repl-send)
+                 (lambda (input &optional _api) (push input sent) t)))
+        (test-efrit-agent--ask "Which?" '("a" "b" "c"))
+        (should-not (eq 'self-insert-command (key-binding (kbd "2"))))
+        (insert "do ")
+        (should (eq 'self-insert-command (key-binding (kbd "2"))))
+        (should-not sent)
+        ;; the transcript is read-only, so a digit there is never text
+        (efrit-agent--clear-input)
+        (goto-char (point-min))
+        (efrit-agent--maybe-enable-input-mode)
+        (should-not efrit-agent-input-mode)
+        (test-efrit-agent--press "2")
+        (should (equal '("b") sent))))))
 
 (ert-deftest test-efrit-agent-fold-history-folds-earlier-turns ()
   "A buffer with several finished turns and no folds (a transcript from
@@ -432,8 +503,7 @@ answers it as an option; a final message without choices does not."
     (efrit-agent--init-regions)
     (efrit-agent--setup-regions)
     (let ((session (efrit-agent-repl-session))
-          (sent nil)
-          (efrit-agent-question-menu nil))
+          (sent nil))
       (cl-letf (((symbol-function 'efrit-agent--repl-send)
                  (lambda (input &optional _api) (push input sent) t))
                 ((symbol-function 'efrit-agent--auto-save-session) #'ignore))
@@ -1207,31 +1277,6 @@ with it: every mark drawn mid-turn vanished (2026-09-25)."
       ;; and the sent-mark rewrite still finds it afterwards
       (efrit-agent--unmark-queued-message "later please")
       (should (efrit-agent--find-user-message "later please" nil)))))
-
-(ert-deftest test-efrit-agent-question-menu-does-not-open-after-the-answer ()
-  "The question menu opens from a timer; an answer before the timer runs
-cancels it, so no menu appears over an answered question."
-  (with-efrit-agent-test-buffer
-    (efrit-agent--init-regions)
-    (efrit-agent--setup-regions)
-    (let ((opened nil) (timers nil))
-      (cl-letf (((symbol-function 'efrit-agent-question-menu-available-p) (lambda () t))
-                ((symbol-function 'efrit-agent--open-question-menu)
-                 (lambda (&rest _) (setq opened t)))
-                ((symbol-function 'run-at-time)
-                 (lambda (_s _r fn &rest args)
-                   (let ((tm (timer-create)))
-                     (timer-set-function tm fn args)
-                     (push tm timers) tm)))
-                ((symbol-function 'cancel-timer)
-                 (lambda (tm) (setq timers (delq tm timers)))))
-        (efrit-agent--add-question "Which colour?" '("red" "blue"))
-        (should efrit-agent--question-menu-timer)
-        ;; answer arrives before the timer fires
-        (efrit-agent--on-question-answered '((:response . "blue")))
-        (should-not efrit-agent--question-menu-timer)
-        (should-not timers)
-        (should-not opened)))))
 
 ;;; Buffer creation tests
 

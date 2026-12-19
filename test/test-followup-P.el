@@ -5,7 +5,7 @@
 ;; B2 of the adversarial review follow-up (finding M1): while session
 ;; A's modal prompt is open, session B's sandbox request is kept for
 ;; the user (efrit-deferred) instead of waiting on A's command loop;
-;; B's question menu opens when A's prompt closes.  Plus the write
+;; B's question waits in B's agent buffer.  Plus the write
 ;; denial on efrit-settings's registry and confirmed copies, which the
 ;; housekeeping rule let through with a data directory outside
 ;; `.efrit/' (fix2-T).
@@ -95,13 +95,6 @@ Throwaway data directory; the review and the limits are off."
       (setq efrit-agent--repl-session (efrit-repl-session-create root))
       (setf (efrit-repl-session-buffer efrit-agent--repl-session) buf))
     buf))
-
-(defun test-followup-p--wait-until (pred seconds)
-  "Run timers until PRED is non-nil or SECONDS pass; return PRED's value."
-  (let ((deadline (+ (float-time) seconds)) (got nil))
-    (while (and (not (setq got (funcall pred))) (< (float-time) deadline))
-      (sit-for 0.05))
-    got))
 
 ;;;; The sandbox check while another session's prompt is open
 
@@ -229,23 +222,22 @@ and the result says so.  The same with the deferral switched off."
 
 ;;;; Through the REPL loop and the agent buffer
 
-(ert-deftest test-followup-p-b-pauses-under-a-prompt-and-its-menu-opens-when-a-closes ()
+(ert-deftest test-followup-p-b-pauses-under-a-prompt-and-is-answered-in-its-buffer ()
   "Two REPL sessions in one Emacs.  A's prompt is open; B's turn reaches an
 unusual write.  B's turn pauses waiting-for-user with a permission
 question (no prompt function call, `permission-deferred' and `question'
-events for B), the question is in B's agent buffer, and its menu is
-held back while A's prompt is open; `prompt-closed' for A opens it.
-B's answer `Allow' runs the write and the turn ends."
+events for B), and the question is in B's agent buffer with its
+options.  It stays open when A's prompt closes.  B's answer `Allow'
+runs the write and the turn ends."
   (let* ((efrit-agent-auto-show nil)
          (root-b (file-name-as-directory (make-temp-file "efrit-followup-p-b-" t)))
          (b (test-followup-p--agent-buffer " *followup-p-b*" root-b))
          (session (buffer-local-value 'efrit-agent--repl-session b))
          (id-b (efrit-repl-session-id session))
          (id-a "followup-p-session-A")
-         (calls nil) (events nil) (reasons nil) (menu-opened 0)
+         (calls nil) (events nil) (reasons nil)
          (listener (lambda (e) (push (cons (alist-get :type e) (alist-get :session-id e)) events)))
-         (efrit-prompt--owner id-a)
-         (efrit-choice--deferred nil) (efrit-choice--on-answer nil) (efrit-choice--answer nil))
+         (efrit-prompt--owner id-a))
     (test-followup-p--with-loop
         (list (test-followup-p--response
                (vector (test-followup-p--use "t1" "read_file" "path" "a")
@@ -255,63 +247,53 @@ B's answer `Allow' runs the write and the turn ends."
               (test-followup-p--response (vector (test-followup-p--text "done")) "end_turn"))
         (test-followup-p--write-tool "/nowhere/outside/b.txt")
         (lambda (req) (push (efrit-sandbox-request-tool req) calls) nil)
-      (dolist (type '(question permission-deferred sandbox-deferred permission-answered prompt-closed))
+      (dolist (type '(question permission-deferred sandbox-deferred permission-answered))
         (efrit-subscribe type listener))
-      (cl-letf (((symbol-function 'efrit-agent-question-menu-available-p) (lambda () t))
-                ((symbol-function 'efrit-choice--menu-available-p) (lambda () t))
-                ((symbol-function 'efrit-choice--define-menu) (lambda () t))
-                ((symbol-function 'efrit-choice-menu) (lambda () (interactive) (cl-incf menu-opened))))
-        (unwind-protect
-            (progn
-              (efrit-repl-continue session "edit it" (lambda (_s r) (push r reasons)))
-              ;; paused on the permission question, nobody prompted
-              (should (equal '("waiting-for-user") reasons))
-              (should (eq 'waiting (efrit-repl-session-status session)))
-              (should (null calls))
-              (let ((pending (efrit-repl-session-pending-question session)))
-                (should pending)
-                (should (eq 'permission (plist-get (nth 3 pending) :kind)))
-                (should (equal "t2" (plist-get (nth 3 pending) :tool-id)))
-                (should (string-match-p "another session's prompt" (nth 0 pending))))
-              (should (member (cons 'permission-deferred id-b) events))
-              (should (member (cons 'question id-b) events))
-              (should (member (cons 'sandbox-deferred id-b) events))
-              (let ((texts (test-followup-p--result-texts session)))
-                (should (= 3 (length texts)))
-                (should (string-match-p "another session's prompt" (nth 1 texts)))
-                (should (string-match-p "not run" (nth 2 texts))))
-              ;; the question is in B's buffer; its menu waited for the prompt
-              (should (buffer-local-value 'efrit-agent--pending-question b))
-              (should (eq 'waiting (buffer-local-value 'efrit-agent--status b)))
-              (should (test-followup-p--wait-until (lambda () efrit-choice--deferred) 2))
-              (should (= 0 menu-opened))
-              ;; A's prompt closes: the held-back chooser is released
-              ;; (efrit-choice reopens it from a timer)
-              (setq efrit-prompt--owner nil)
-              (efrit-publish 'prompt-closed `((:label . "edit_file's sandbox request") (:session-id . ,id-a)))
-              (should (null efrit-choice--deferred))
-              (should (member (cons 'prompt-closed id-a) events))
-              (should (test-followup-p--wait-until (lambda () (> menu-opened 0)) 2))
-              ;; the user allows: the write runs, the turn ends
-              (let* ((meta (nth 3 (efrit-repl-session-pending-question session)))
-                     (deferred (efrit-deferred-from-meta meta)))
-                (setf (efrit-repl-session-pending-question session) nil)
-                (should (eq 'allow (efrit-repl-loop-resume-after-deferred-answer
-                                    session deferred "Allow it once and go on" (lambda (_s r) (push r reasons))))))
-              (should (equal '("end_turn" "waiting-for-user") reasons))
-              (should (eq 'idle (efrit-repl-session-status session)))
-              (should (equal '("ok" "written" "ok") (test-followup-p--result-texts session)))
-              (should (member (cons 'permission-answered id-b) events))
-              (should (null calls)))
-          (efrit-choice-close)
-          (dolist (type '(question permission-deferred sandbox-deferred permission-answered prompt-closed))
-            (efrit-unsubscribe type listener))
-          (with-current-buffer b
-            (efrit-agent--cancel-question-menu-timer)
-            (when efrit-agent--repl-session
-              (efrit-repl-session-set-status efrit-agent--repl-session 'idle)))
-          (kill-buffer b)
-          (delete-directory root-b t))))))
+      (unwind-protect
+          (progn
+            (efrit-repl-continue session "edit it" (lambda (_s r) (push r reasons)))
+            ;; paused on the permission question, nobody prompted
+            (should (equal '("waiting-for-user") reasons))
+            (should (eq 'waiting (efrit-repl-session-status session)))
+            (should (null calls))
+            (let ((pending (efrit-repl-session-pending-question session)))
+              (should pending)
+              (should (eq 'permission (plist-get (nth 3 pending) :kind)))
+              (should (equal "t2" (plist-get (nth 3 pending) :tool-id)))
+              (should (string-match-p "another session's prompt" (nth 0 pending))))
+            (should (member (cons 'permission-deferred id-b) events))
+            (should (member (cons 'question id-b) events))
+            (should (member (cons 'sandbox-deferred id-b) events))
+            (let ((texts (test-followup-p--result-texts session)))
+              (should (= 3 (length texts)))
+              (should (string-match-p "another session's prompt" (nth 1 texts)))
+              (should (string-match-p "not run" (nth 2 texts))))
+            ;; the question is in B's buffer, with its options
+            (should (eq 'waiting (buffer-local-value 'efrit-agent--status b)))
+            (should (cadr (buffer-local-value 'efrit-agent--pending-question b)))
+            ;; A's prompt closes: B's question stays open in its buffer
+            (setq efrit-prompt--owner nil)
+            (efrit-publish 'prompt-closed `((:label . "edit_file's sandbox request") (:session-id . ,id-a)))
+            (should (buffer-local-value 'efrit-agent--pending-question b))
+            (should (eq 'waiting (efrit-repl-session-status session)))
+            ;; the user allows: the write runs, the turn ends
+            (let* ((meta (nth 3 (efrit-repl-session-pending-question session)))
+                   (deferred (efrit-deferred-from-meta meta)))
+              (setf (efrit-repl-session-pending-question session) nil)
+              (should (eq 'allow (efrit-repl-loop-resume-after-deferred-answer
+                                  session deferred "Allow it once and go on" (lambda (_s r) (push r reasons))))))
+            (should (equal '("end_turn" "waiting-for-user") reasons))
+            (should (eq 'idle (efrit-repl-session-status session)))
+            (should (equal '("ok" "written" "ok") (test-followup-p--result-texts session)))
+            (should (member (cons 'permission-answered id-b) events))
+            (should (null calls)))
+        (dolist (type '(question permission-deferred sandbox-deferred permission-answered))
+          (efrit-unsubscribe type listener))
+        (with-current-buffer b
+          (when efrit-agent--repl-session
+            (efrit-repl-session-set-status efrit-agent--repl-session 'idle)))
+        (kill-buffer b)
+        (delete-directory root-b t)))))
 
 (ert-deftest test-followup-p-replay-takes-the-normal-path-and-can-defer-again ()
   "After the user's allow, the replayed batch goes through the sandbox

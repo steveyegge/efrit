@@ -80,7 +80,6 @@ so these tests skip without it."
           (efrit-sync-host--streams (make-hash-table :test 'equal))
           (efrit-sync-message-flush-seconds 0.05)
           (efrit-agent-auto-show nil)
-          (efrit-agent-question-menu nil)
           (root (file-name-as-directory (make-temp-file "efrit-acp-root-" t)))
           (efrit-agent--projects (list root))
           (state (make-temp-file "efrit-acp-state-" t))

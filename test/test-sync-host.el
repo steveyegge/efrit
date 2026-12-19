@@ -30,7 +30,6 @@ directory and the peer connects to it as \"local\"."
           (efrit-sync-host--streams (make-hash-table :test 'equal))
           (efrit-sync-message-flush-seconds 0.05)
           (efrit-agent-auto-show nil)
-          (efrit-agent-question-menu nil)
           (test-sh--key "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB test")
           (efrit-sync-auth-sign-function
            (lambda (message) (concat "SIG:" test-sh--key ":" (secure-hash 'sha256 message))))

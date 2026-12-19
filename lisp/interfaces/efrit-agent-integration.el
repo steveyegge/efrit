@@ -429,7 +429,6 @@ to the current agent buffer, which is whatever the user is reading."
       (efrit-agent--add-user-message (format "%s" response)))
     (setq efrit-agent--pending-question nil
           efrit-agent--pending-question-multi nil)
-    (efrit-agent--close-question-menu)
     (setq efrit-agent--status 'working)
     (efrit-agent--reset-input-prompt)))
 

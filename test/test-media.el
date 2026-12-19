@@ -358,7 +358,6 @@ stays visible between the folds; the rows before and after it fold."
   (require 'efrit-agent)
   (test-media--with
     (let ((efrit-agent-auto-show nil)
-          (efrit-agent-question-menu nil)
           (file (efrit-media-generate-sync "a cat" :kind 'image)))
       (with-current-buffer (efrit-agent--get-buffer)
         (let ((inhibit-read-only t)) (erase-buffer))

@@ -58,21 +58,32 @@ persists and accumulates conversation context.")
 
 ;;; Question Display
 
-(declare-function efrit-choice-open "efrit-choice")
-(declare-function efrit-choice-close "efrit-choice" (&optional key))
-(declare-function efrit-choice-open-p "efrit-choice" (&optional key))
 (declare-function efrit-review-answer-escalation "efrit-review")
-(defvar transient--prefix)
-(eieio-declare-slots command)
-(declare-function transient--emergency-exit "transient")
-(declare-function transient-active-prefix "transient")
 (declare-function efrit-agent-turn-starts "efrit-agent-core" (&optional end))
 (declare-function efrit-repl-loop-resume-after-reconnect-answer "efrit-repl-loop")
 (declare-function efrit-repl-loop-resume-after-limits-answer "efrit-repl-loop")
 
-(defvar-local efrit-agent--question-menu-timer nil
-  "The timer that will open this buffer's question menu, or nil.
-Buffer-local: another session's question must not cancel it.")
+;; A question is answered in the agent buffer, from one list: the
+;; option widgets in the transcript, their digit keys, RET, or typed
+;; text.  No transient menu opens for a question.  An open transient
+;; takes every key and every mouse click, so the widgets and the input
+;; do not respond while it is up.
+
+(defun efrit-agent--option-digits (options)
+  "The digit keys of OPTIONS as \"1/2/3\": one for each option, nine at most."
+  (mapconcat #'number-to-string (number-sequence 1 (min 9 (length options))) "/"))
+
+(defun efrit-agent--option-keys-hint (options multi)
+  "The line under the OPTIONS of a question that says how to answer.
+MULTI is non-nil for a question that takes several options."
+  (let ((digits (efrit-agent--option-digits options))
+        (all-have-digits (<= (length options) 9)))
+    (cond
+     (multi
+      (format "   %s toggle%s; RET on an empty input sends the checked options; or type an answer\n"
+              digits (if all-have-digits "" " (TAB to a box and SPC for the others)")))
+     (all-have-digits (format "   Press %s or type an answer\n" digits))
+     (t "   TAB to a choice and RET or type an answer\n"))))
 
 (defun efrit-agent--add-question (question &optional options)
   "Add a QUESTION from Claude to the conversation region.
@@ -99,12 +110,7 @@ Returns the question ID for tracking responses."
         (goto-char (efrit-agent--insertion-point))
         (setq start (point))
         (efrit-agent--insert-option-widgets options multi)
-        (insert (propertize (if multi
-                                "   toggle (All / None), then press Submit; or type an answer\n"
-                              (format "   %s or type an answer\n"
-                                      (if (<= (length options) 9)
-                                          (format "Press %s" (mapconcat #'number-to-string (number-sequence 1 (length options)) "/"))
-                                        "TAB to a choice and RET")))
+        (insert (propertize (efrit-agent--option-keys-hint options multi)
                             'face 'efrit-agent-timestamp))
         (insert "\n")
         (add-text-properties start (point)
@@ -116,28 +122,7 @@ Returns the question ID for tracking responses."
             (set-marker (car ind) (point))))))
     ;; Update input prompt to indicate we're waiting
     (efrit-agent--update-input-prompt question options)
-    ;; A menu for the choices, on top of the transcript.  Opened from
-    ;; the command loop: this runs inside a tool result callback.
-    (when (and options (efrit-agent-question-menu-available-p))
-      (let ((buf (current-buffer)))
-        (efrit-agent--cancel-question-menu-timer)
-        (setq efrit-agent--question-menu-timer
-              (run-at-time 0 nil (lambda ()
-                                   (efrit-log-errors-with-backtrace "question menu timer"
-                                     (setq efrit-agent--question-menu-timer nil)
-                                     (when (buffer-live-p buf)
-                                       (with-current-buffer buf
-                                         ;; Answered meanwhile (from Lisp, a
-                                         ;; fast typist)?  Then no menu.
-                                         (when efrit-agent--pending-question
-                                           (efrit-agent--open-question-menu
-                                            question options efrit-agent--pending-question-multi))))))))))
     q-id))
-
-(defun efrit-agent--cancel-question-menu-timer ()
-  (when (timerp efrit-agent--question-menu-timer)
-    (cancel-timer efrit-agent--question-menu-timer))
-  (setq efrit-agent--question-menu-timer nil))
 
 (defvar-local efrit-agent--option-widgets nil
   "The checkbox widgets of the pending multi question, in option order.")
@@ -173,7 +158,9 @@ nothing (`efrit-agent--pending-question' is nil by then)."
                                     :help-echo "RET, SPC, x or mouse-1: toggle; Submit sends the checked set"
                                     nil)))
             (push box efrit-agent--option-widgets)
-            (insert " " (propertize opt 'face 'efrit-agent-option)))
+            ;; the number is the digit key of the box, as on a button
+            (insert " " (propertize (if (<= idx 9) (format "%d  %s" idx opt) opt)
+                                    'face 'efrit-agent-option)))
         (let ((n idx))
           (widget-create 'push-button
                          :keymap efrit-agent-option-widget-map
@@ -232,103 +219,39 @@ all are checked already, or when NONE."
           (widget-value-set box value))))
     (message "efrit: %s" (if value "all options checked; Submit sends them" "all options cleared"))))
 
+(defun efrit-agent--multi-question-pending-p ()
+  "Non-nil while this buffer waits on a question that takes several options."
+  (and efrit-agent--pending-question
+       efrit-agent--pending-question-multi
+       (eq efrit-agent--status 'waiting)))
+
+(defun efrit-agent--checked-options ()
+  "The options of the pending multi question whose boxes are checked, in order."
+  (cl-loop for box in efrit-agent--option-widgets
+           for option in (cadr efrit-agent--pending-question)
+           when (widget-value box) collect option))
+
+(defun efrit-agent--toggle-option (n)
+  "Check or clear the box of option N (1-indexed) of the pending multi question."
+  (let ((box (or (nth (1- n) efrit-agent--option-widgets)
+                 (user-error "Option %d of this question has no box to toggle" n))))
+    (efrit-agent--with-render
+      (widget-value-set box (not (widget-value box))))))
+
 (defun efrit-agent--submit-checked-options ()
   "Answer the pending multi question with the checked widgets' options."
   (when efrit-agent--pending-question
-    (let* ((options (cadr efrit-agent--pending-question))
-           (chosen (cl-loop for box in efrit-agent--option-widgets
-                            for opt in options
-                            when (widget-value box) collect opt))
+    (let* ((chosen (efrit-agent--checked-options))
            (text (if chosen (string-join chosen "; ") "none of them")))
       (efrit-agent--clear-input)
       (efrit-agent--answer-question text))))
-
-(defun efrit-agent--close-question-menu ()
-  "Make sure no question menu is up or about to come up.
-Cancels the pending opener (the timer may not have run yet when the
-answer arrives from Lisp: the opener then fired after the answer and
-the menu stood over an idle buffer, 2026-09-25) and exits the menu if
-it is showing.  `transient-current-command' is bound only while a
-suffix runs, so `transient-active-prefix' is the check."
-  (efrit-agent--cancel-question-menu-timer)
-  ;; `efrit-choice-close' is idempotent: it drops the chooser's
-  ;; callback (a stale one after C-g deferred every later menu) and
-  ;; quits the menu when it is showing.  Keyed by this buffer: another
-  ;; session's chooser on screen or waiting its turn is not ours to
-  ;; take down.  `transient--prefix' is read directly, not through
-  ;; `transient-active-prefix': that one is nil while the popup is
-  ;; still delayed by `transient-show-popup' (0.5 s for tzz), so an
-  ;; answer inside that window left the menu to come up over an idle
-  ;; buffer and eat every key after (drive 2026-09-30: `1' bound to
-  ;; the menu four sections later, then a hang).
-  (let ((closed (and (fboundp 'efrit-choice-close) (efrit-choice-close (current-buffer)))))
-    (when (and (boundp 'transient--prefix)
-               transient--prefix
-               (eq (oref transient--prefix command) 'efrit-choice-menu)
-               ;; ours, or a menu no chooser owns any more
-               (or closed (not (and (fboundp 'efrit-choice-open-p) (efrit-choice-open-p)))))
-      ;; `transient-quit-one' is an empty command: the exit happens in
-      ;; transient's pre-command hook when the USER invokes it.  Called
-      ;; from Lisp it did nothing and the menu stayed up (2026-09-26).
-      ;; This is what transient itself uses to tear down asynchronously.
-      (transient--emergency-exit 'efrit))))
-
-(defun efrit-agent--close-question-on-kill ()
-  "On `kill-buffer-hook': take down the menu of this buffer's open question.
-The chooser lives in the minibuffer area, not in the buffer: a buffer
-killed while its question (a deferred permission, a question of the
-model's) was still open left the menu up with nothing behind it to
-take the answer."
-  (when (or efrit-agent--pending-question (eq efrit-agent--status 'waiting))
-    (ignore-errors (efrit-agent--close-question-menu))))
-
-;;; Question menu (transient)
-
-(defcustom efrit-agent-question-menu t
-  "When non-nil, a question with options opens a menu of the choices.
-The choices are still shown in the transcript and 1-9 still select
-them; the menu is a layer on top.  Closing it (q, C-g) leaves the
-question waiting for a typed answer."
-  :type 'boolean
-  :group 'efrit-agent)
-
-(defun efrit-agent-question-menu-available-p ()
-  "Non-nil when the choices menu can be shown."
-  (and efrit-agent-question-menu
-       (not noninteractive)
-       (require 'efrit-choice nil t)))
-
-(defun efrit-agent--question-menu-answered (answer buffer)
-  "`efrit-choice-open' callback: ANSWER chosen in the menu for BUFFER's question.
-A single pick is the option's text; a multi pick is the chosen options
-joined with \"; \"; `typed' leaves the question in the input for a
-typed answer; `cancelled' leaves it too (q is not an answer).  BUFFER
-is the agent buffer that opened the menu, bound into the callback: a
-global held the last buffer to ask, so a second session's question
-sent the user's pick to the wrong session."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (pcase answer
-        ((or 'typed 'cancelled) (efrit-agent-display (current-buffer) t))
-        ((pred listp)
-         (when efrit-agent--pending-question
-           (let ((text (if answer (string-join answer "; ") "none of them")))
-             (efrit-agent--clear-input)
-             (efrit-agent--answer-question text))))
-        ((pred stringp)
-         (when efrit-agent--pending-question
-           (let ((n (1+ (or (cl-position answer (cadr efrit-agent--pending-question) :test #'equal) -1))))
-             (if (> n 0)
-                 (when (efrit-agent--select-option n) (efrit-agent--clear-input))
-               (efrit-agent--clear-input)
-               (efrit-agent--answer-question answer)))))))))
 
 (defvar-local efrit-agent-answer-function nil
   "When non-nil, a function of one argument that delivers the answer to a question.
 Nil: the answer goes to this buffer's own session.  A buffer that
 shows another Emacs's session (efrit-sync) sets it to a function that
-sends the answer to the host; the widgets, the 1-9 keys, the menu and
-a typed answer all pass through here, so they work there unchanged.
+sends the answer to the host; the widgets, the 1-9 keys and a typed
+answer all pass through here, so they work there unchanged.
 The function's caller does not mark the question answered: the
 session's own `question-answered' event does, when the host took it.")
 
@@ -346,16 +269,6 @@ session's own `question-answered' event does, when the host took it.")
         (efrit-executor-respond text))
       (setq efrit-agent--status 'working)))
     t))
-
-(defun efrit-agent--open-question-menu (question options &optional multi)
-  "Show the chooser for QUESTION with OPTIONS in this agent buffer.
-MULTI makes the options toggles with RET to submit."
-  (when (efrit-agent-question-menu-available-p)
-    (let ((buffer (current-buffer)))
-      (efrit-choice-open question
-                         (mapcar (lambda (o) (list nil o o)) options)
-                         (lambda (answer) (efrit-agent--question-menu-answered answer buffer))
-                         :multi multi :key buffer))))
 
 (defun efrit-agent--set-input-prompt (text)
   "Replace the input prompt with TEXT.
@@ -413,11 +326,9 @@ have been sent back to Claude as part of the user's answer."
 Shows context about what input is expected."
   (efrit-agent--set-input-prompt
    (cond
-    ((and options efrit-agent--pending-question-multi) "Answer (or toggle in the menu): ")
-    (options (format "Answer (or %s): "
-                     (mapconcat #'number-to-string
-                                (number-sequence 1 (min 9 (length options)))
-                                "/")))
+    ((and options efrit-agent--pending-question-multi)
+     (format "Answer (%s toggle, RET sends): " (efrit-agent--option-digits options)))
+    (options (format "Answer (or %s): " (efrit-agent--option-digits options)))
     (t "Answer: "))))
 
 (defvar-local efrit-agent-input-prompt-function nil
@@ -457,17 +368,28 @@ Returns nil if no options or N is out of range."
           (setq efrit-agent--status 'working)))
         t))))
 
+(defun efrit-agent--input-empty-p ()
+  "Non-nil when the input region holds nothing but whitespace."
+  (string-empty-p (string-trim (or (efrit-agent--get-input) ""))))
+
 (defun efrit-agent-input--option-available-p (n)
-  "Non-nil when a pending question has an option N to pick."
+  "Non-nil when the digit N is the key of option N of a pending question.
+That holds while the input is empty.  With text in the input the
+digit is part of a typed answer: \"do 2 first\" must not answer with
+option 2 at the \"2\"."
   (and (eq efrit-agent--status 'waiting)
-       (> (length (cadr efrit-agent--pending-question)) (1- n))))
+       (> (length (cadr efrit-agent--pending-question)) (1- n))
+       (efrit-agent--input-empty-p)))
 
 (defun efrit-agent-input-select-option (n)
-  "Answer the pending question with its option N."
+  "Answer the pending question with its option N.
+In a question that takes several options, check or clear option N
+instead.  RET on an empty input then sends the checked options."
   (interactive "p")
-  (if (efrit-agent--select-option n)
-      (efrit-agent--clear-input)
-    (user-error "No pending question with an option %d" n)))
+  (cond
+   ((efrit-agent--multi-question-pending-p) (efrit-agent--toggle-option n))
+   ((efrit-agent--select-option n) (efrit-agent--clear-input))
+   (t (user-error "No pending question with an option %d" n))))
 
 (defun efrit-agent-input--option-item (n)
   "A menu-item for digit N: the option command while a question has
@@ -816,6 +738,13 @@ its clarifying questions before acting (`efrit-grill-me')."
   (let* ((rich (efrit-agent--input-with-properties))
          (input (efrit-agent--get-input)))
     (cond
+     ;; a question that takes several options: the answer is the
+     ;; checked boxes, not the (empty) input
+     ((and (efrit-agent--input-empty-p) (efrit-agent--multi-question-pending-p))
+      (if (efrit-agent--checked-options)
+          (efrit-agent--submit-checked-options)
+        (message "Efrit: no option is checked. Press %s to check one, Submit to answer with none, or type an answer"
+                 (efrit-agent--option-digits (cadr efrit-agent--pending-question)))))
      ((or (null input) (string-empty-p (string-trim input)))
       (message "Nothing to send"))
      ;; A /command runs here and sends nothing
@@ -1027,7 +956,6 @@ API-INPUT, when given, is what the model receives in place of INPUT
          (when pending
            (setf (efrit-repl-session-pending-question session) nil))
          (setq efrit-agent--pending-question nil)
-         (efrit-agent--close-question-menu)
          (efrit-agent--reset-input-prompt)
          ;; the question is closed: watchers of this session (efrit-sync)
          ;; take their option buttons down.  The line itself was drawn
@@ -1283,8 +1211,8 @@ SESSION is the REPL session, STOP-REASON indicates why the turn ended."
      (and session (efrit-repl-session-buffer session))))
   ;; A final message that lists choices and asks which ("1. ... 2. ...
   ;; Which one?") is a question the model forgot to ask through
-  ;; request_user_input.  Register it as one, so 1/2/3 and the menu
-  ;; work; the user typed "1" RET into a new turn otherwise (2026-10-20).
+  ;; request_user_input.  Register it as one, so the digit keys
+  ;; answer it; the user typed "1" RET into a new turn otherwise (2026-10-20).
   (when (and session (member stop-reason '("end_turn" "session-complete" "unknown")))
     (when-let* ((parsed (efrit-questions-parse-prose-choices
                          (efrit-repl-session-last-answer session)))
@@ -1298,15 +1226,7 @@ SESSION is the REPL session, STOP-REASON indicates why the turn ended."
         (with-current-buffer buffer
           (setq efrit-agent--pending-question
                 (list (car parsed) (cdr parsed) (format-time-string "%Y-%m-%dT%H:%M:%S%z")))
-          (efrit-agent--update-input-prompt (car parsed) (cdr parsed))
-          (when (efrit-agent-question-menu-available-p)
-            (let ((buf buffer) (q (car parsed)) (opts (cdr parsed)))
-              (run-at-time 0 nil (lambda ()
-                                   (efrit-log-errors-with-backtrace "prose-choice menu timer"
-                                     (when (and (buffer-live-p buf)
-                                                (buffer-local-value 'efrit-agent--pending-question buf))
-                                       (with-current-buffer buf
-                                         (efrit-agent--open-question-menu q opts))))))))))))
+          (efrit-agent--update-input-prompt (car parsed) (cdr parsed))))))
   ;; Reset prompt if we were waiting -- but keep the Answer: prompt when
   ;; the turn paused on request_user_input (ef-dcn).  This callback runs
   ;; from the API response handler, whose current buffer is NOT the agent

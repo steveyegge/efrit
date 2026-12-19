@@ -311,7 +311,6 @@
 (defvar magit-save-repository-buffers)
 (defvar transient--prefix)
 (declare-function transient-quit-all "transient")
-(declare-function transient--emergency-exit "transient")
 (eieio-declare-slots command)
 (declare-function dired-noselect "dired")
 (declare-function dired-mark-files-regexp "dired")
@@ -1133,13 +1132,6 @@ was failing every time.)"
         (let ((done (efrit-testdrive--wait-for #'efrit-testdrive--turn-ended-p nil "the answer to be repeated")))
           (cond
            ((not done) (cons 'FAIL "no completion after the answer"))
-           ;; the choices menu must be gone with the answer, shown or
-           ;; still delayed by `transient-show-popup' (2026-09-30: it
-           ;; came up later over the idle buffer and swallowed keys)
-           ((and (boundp 'transient--prefix) transient--prefix
-                 (eq (oref transient--prefix command) 'efrit-choice-menu))
-            (ignore-errors (transient--emergency-exit 'drive))
-            (cons 'FAIL "the question menu is still active after the answer"))
            ((string-match-p "blue" (downcase (efrit-testdrive--reply-text))) 'PASS)
            (t (cons 'FAIL "the answer was not repeated back"))))))))
   (efrit-testdrive--step 3 "Cancel stops a running turn and the buffer is idle again"
@@ -1246,7 +1238,7 @@ was failing every time.)"
                        (buf (efrit-testdrive--agent-buffer))
                        (status-while-asked (efrit-repl-session-status (efrit-testdrive--session))))
                   (when asked
-                    ;; the user answers through the agent buffer, as the menu would
+                    ;; the user answers through the agent buffer
                     (with-current-buffer buf
                       (efrit-agent--repl-send "Keep waiting and resume when it is back"))
                     (efrit-testdrive--wait-for (lambda () (cl-some (lambda (n) (string-match-p "still no answer" n)) notes)) 5)
