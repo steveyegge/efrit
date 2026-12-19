@@ -46,8 +46,9 @@
 (defmacro test-repl-loop--with-mocks (responses tool-result &rest body)
   "Run BODY with the REPL API and tool dispatch stubbed.
 RESPONSES is a form evaluating to a list of mock responses, returned
-in order by the stubbed API call (synchronously).  TOOL-RESULT is the
-string every stubbed tool dispatch returns."
+in order by the stubbed API call (synchronously).  A string in
+RESPONSES is delivered as an API error.  TOOL-RESULT is the string
+every stubbed tool dispatch returns."
   (declare (indent 2) (debug t))
   `(let ((test-responses ,responses)
          ;; These tests exercise the loop, not the reviewer (on by
@@ -59,9 +60,9 @@ string every stubbed tool dispatch returns."
      (cl-letf (((symbol-function 'efrit-repl-loop--api-call)
                 (lambda (_session _messages callback)
                   (let ((response (pop test-responses)))
-                    (if response
-                        (funcall callback response nil)
-                      (funcall callback nil "mock response queue empty")))))
+                    (cond ((stringp response) (funcall callback nil response))
+                          (response (funcall callback response nil))
+                          (t (funcall callback nil "mock response queue empty"))))))
                ((symbol-function 'efrit-do--execute-tool-string)
                 (lambda (_tool-item) ,tool-result))
                ;; Agent buffer rendering is irrelevant here
@@ -446,6 +447,99 @@ not run with part of its input."
       (should (equal reason "end_turn"))
       (should (= 0 ran))
       (should (= 1 (length test-responses))))))
+
+(defconst test-repl-loop--overflow-error
+  "API Error: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 1200 tokens > 1000 maximum\"}}curl: (22) The requested URL returned error: 400"
+  "The error of a request over the context window, as the streaming transport reports it.")
+
+(defun test-repl-loop--tool-heavy-session ()
+  "A session whose history holds three tool results of 700 characters."
+  (let ((session (efrit-repl-session-create)))
+    (efrit-repl-session-add-user-message session "q")
+    (dotimes (i 3)
+      (let ((id (format "old-%d" i)))
+        (efrit-repl-session-add-assistant-message
+         session (vector (test-repl-loop--make-tool-use id "read_file" '(("path" . "a")))))
+        (efrit-repl-session-add-tool-result session id (make-string 700 ?r))))
+    (efrit-repl-session-add-assistant-message session (vector (test-repl-loop--make-text "a")))
+    session))
+
+(defun test-repl-loop--tool-result-texts (session)
+  "The text of each tool result in SESSION's history, oldest first."
+  (cl-loop for message in (efrit-repl-session-api-messages session)
+           when (efrit-repl-session-tool-result-message-p message)
+           collect (alist-get 'content (aref (alist-get 'content message) 0))))
+
+(ert-deftest test-repl-loop-prompt-too-long-elides-and-sends-again-once ()
+  "A request that the API refuses as too long does not end the turn.
+The history is elided with the count that the error states, and the
+request goes out again.  A session stopped on \"prompt is too long:
+1002399 tokens > 1000000 maximum\", and every later input failed the
+same way, because it sent the same history (2026-12-18)."
+  (let ((efrit-repl-context-budget nil)
+        (efrit-repl-context-headroom 0.15)
+        (efrit-usage-context-window 1000000)
+        (efrit-usage-context-windows nil)
+        (session (test-repl-loop--tool-heavy-session))
+        (reason nil) (notes nil))
+    (test-repl-loop--with-mocks
+        (list test-repl-loop--overflow-error
+              (test-repl-loop--make-response (vector (test-repl-loop--make-text "done")) "end_turn"))
+        "unused"
+      (let ((sub (lambda (e) (push (alist-get :text e) notes))))
+        (efrit-subscribe 'note sub)
+        (unwind-protect
+            (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+          (efrit-unsubscribe 'note sub)))
+      (let ((results (test-repl-loop--tool-result-texts session)))
+        (message "reason %S, responses left %d, notes %S, result lengths %S"
+                 reason (length test-responses) notes (mapcar #'length results))
+        (should (equal reason "end_turn"))
+        (should (null test-responses))
+        (should (equal "done" (efrit-repl-session-last-answer session)))
+        ;; 1200 counted, 1000 allowed: down to 850 takes the two oldest results
+        (should (string-prefix-p "[elided: " (nth 0 results)))
+        (should (string-prefix-p "[elided: " (nth 1 results)))
+        (should (= 700 (length (nth 2 results))))
+        (should (cl-some (lambda (note) (string-match-p "1200 tokens" note)) notes))))))
+
+(ert-deftest test-repl-loop-prompt-too-long-twice-ends-the-turn ()
+  "The refused request is sent again once.  A second refusal ends the turn
+with the error.  The next turn sends again once more."
+  (let ((efrit-repl-context-budget nil)
+        (efrit-repl-context-headroom 0.15)
+        (efrit-usage-context-window 1000000)
+        (efrit-usage-context-windows nil)
+        (session (test-repl-loop--tool-heavy-session))
+        (reason nil))
+    (test-repl-loop--with-mocks
+        (list test-repl-loop--overflow-error
+              test-repl-loop--overflow-error
+              (test-repl-loop--make-response (vector (test-repl-loop--make-text "never sent")) "end_turn"))
+        "unused"
+      (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+      (message "first turn: reason %S, responses left %d" reason (length test-responses))
+      (should (equal reason "api-error"))
+      (should (= 1 (length test-responses)))
+      (setq test-responses
+            (list test-repl-loop--overflow-error
+                  (test-repl-loop--make-response (vector (test-repl-loop--make-text "second turn")) "end_turn")))
+      (efrit-repl-continue session "again" (lambda (_s r) (setq reason r)))
+      (message "second turn: reason %S, responses left %d, result lengths %S"
+               reason (length test-responses)
+               (mapcar #'length (test-repl-loop--tool-result-texts session)))
+      (should (equal reason "end_turn"))
+      (should (equal "second turn" (efrit-repl-session-last-answer session))))))
+
+(ert-deftest test-repl-loop-prompt-too-long-error-names-the-handoff ()
+  "The error of a request that stays too long names /handoff as the next step.
+A token count can hold the digits 401, and the text must not read as
+rejected credentials."
+  (let ((shown (efrit-repl-loop--explain-api-error
+                "API Error: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 1040123 tokens > 1000000 maximum\"}}")))
+    (message "shown: %s" shown)
+    (should (string-match-p "/handoff" shown))
+    (should-not (string-match-p "Credentials" shown))))
 
 (ert-deftest test-repl-loop-api-error-fails-turn ()
   "An API error ends the turn with the api-error reason, and publishes

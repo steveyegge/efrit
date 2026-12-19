@@ -134,6 +134,7 @@ requiring an active efrit-do session (ef-dcn).")
    ;; a tool batch run again after a deferred permission edits the
    ;; history (efrit-deferred, 0.33.0)
    :rewrite-tool-result-fn #'efrit-repl-session-rewrite-tool-result
+   :shrink-history-fn #'efrit-repl-session-shrink-after-overflow
    ;; Store Claude's final message so the conversation context carries
    ;; into the next turn
    :on-end-turn-fn #'efrit-repl-session-add-assistant-message
@@ -198,6 +199,10 @@ Returns the session ID."
          ;; a new turn never inherits a limit question an earlier one
          ;; paused on (an input that was not routed as its answer)
          (efrit-loop-limits-forget session-id)
+         ;; Not every end of a turn passes `efrit-loop--finish' (an API
+         ;; error, an abort at the connection question).  The new turn
+         ;; may send its first request that is too long again.
+         (efrit-loop-overflow-forget session-id)
          ;; result ids continue from where the history left them
          (efrit-provenance-begin-turn session-id (efrit-repl-session-api-messages session))
          (efrit-diagnostics-baseline-begin-turn)
@@ -484,6 +489,10 @@ for an API error."
      ((efrit-models-model-error-p msg)
       (format "%s\n\nThe endpoint does not serve model %s.  Run M-x efrit-select-model (C-u to probe candidates) or C-u M-x efrit-doctor."
               msg efrit-default-model))
+     ;; before the credentials case: its "401" also matches the digits
+     ;; of a token count ("1040123 tokens")
+     ((string-match-p "prompt is too long" msg)
+      (format "%s\n\nThe request is larger than the model accepts, and eliding old tool results did not make it fit.  Type /handoff to continue from a summary of this conversation." msg))
      ((string-match-p "401\\|authentication\\|Unauthorized" msg)
       (format "%s\n\nCredentials were rejected.  If the key is minted per session it may have expired; refresh it and run M-x efrit-doctor." msg))
      (t msg))))

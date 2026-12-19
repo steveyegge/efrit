@@ -58,12 +58,17 @@ reviewer-facing request text is the handoff."
                      (setq asked prompt)
                      (funcall callback "Task: fix a.el\nDone: read it\nLeft: the fix\nNext: edit a" nil)
                      nil)))
+          ;; what the API counted for the old history
+          (setf (efrit-repl-session-context-offset session) 400000)
           (let ((l (lambda (e) (push e events))))
             (efrit-subscribe 'handoff l)
             (unwind-protect
                 (with-current-buffer buf (efrit-handoff))
               (efrit-unsubscribe 'handoff l)))
           (should (string-match-p "USER:" asked))
+          ;; the count belonged to the old history: the context guard
+          ;; must not add it to the handoff text
+          (should-not (efrit-repl-session-context-offset session))
           (should-not (equal old-id (efrit-repl-session-id session)))
           (should (equal old-id (efrit-repl-session-meta-get session :handoff-from)))
           (let ((msgs (efrit-repl-session-api-messages session)))
@@ -184,7 +189,11 @@ Next: y" nil)
          (new nil))
     (unwind-protect
         (cl-letf (((symbol-function 'efrit-agent-display) #'ignore))
+          (setf (efrit-repl-session-context-offset session) 1234)
           (setq new (with-current-buffer buf (efrit-fork "try-b")))
+          ;; the copy counts the copied history as the original does
+          (should (= 1234 (efrit-repl-session-context-offset
+                           (buffer-local-value 'efrit-agent--repl-session new))))
           (should (buffer-live-p new))
           (should-not (eq new buf))
           (let ((copy (buffer-local-value 'efrit-agent--repl-session new)))

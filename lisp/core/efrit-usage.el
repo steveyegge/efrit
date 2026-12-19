@@ -97,6 +97,15 @@ The nullable cache fields arrive as `:null' from the streaming parser."
   (let ((value (and (hash-table-p table) (gethash key table))))
     (if (numberp value) value 0)))
 
+(defun efrit-usage-input-total (usage)
+  "Input tokens of the request that USAGE reports.
+USAGE is the usage table of a response.  The sum of the uncached
+input, the cache reads and the cache writes is what the request
+occupied of the model's context window."
+  (+ (efrit-usage--n usage "input_tokens")
+     (efrit-usage--n usage "cache_read_input_tokens")
+     (efrit-usage--n usage "cache_creation_input_tokens")))
+
 (defun efrit-usage--on-api-response (event)
   "Subscriber: fold EVENT's :usage into the session's record.
 An event relayed from another Emacs (`:remote') is counted there, and
@@ -110,7 +119,7 @@ when that session id is also live here the two would be added twice."
            (cr (efrit-usage--n usage "cache_read_input_tokens"))
            (cw (efrit-usage--n usage "cache_creation_input_tokens")))
       ;; Everything the model read this request = live context size
-      (setf (efrit-usage-context u) (+ in cr cw))
+      (setf (efrit-usage-context u) (efrit-usage-input-total usage))
       (cl-incf (efrit-usage-input u) in)
       (cl-incf (efrit-usage-output u) out)
       (cl-incf (efrit-usage-cache-read u) cr)

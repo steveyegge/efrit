@@ -150,6 +150,7 @@ again with the framed handoff as the user's message."
     (setf (efrit-repl-session-api-messages session)
           (list `((role . "user") (content . ,framed))))
     (setf (efrit-repl-session-budget session) (efrit-budget-create))
+    (efrit-repl-session-forget-context-count session)
     (when (fboundp 'efrit-session-diff-forget)
       (efrit-session-diff-forget (efrit-repl-session-id session)))
     (efrit-repl-session-meta-put session :handoff-from old-id)
@@ -236,6 +237,9 @@ BUFFER is the agent buffer to fork (default current).  Returns the new buffer."
         (setf (efrit-repl-session-api-messages copy) (copy-tree (efrit-repl-session-api-messages session) t))
         (setf (efrit-repl-session-conversation copy) (copy-sequence (efrit-repl-session-conversation session)))
         (setf (efrit-repl-session-meta copy) (copy-sequence (efrit-repl-session-meta session)))
+        ;; the same history has the same size: the copy's context guard
+        ;; counts its first request as the original's would
+        (setf (efrit-repl-session-context-offset copy) (efrit-repl-session-context-offset session))
         (efrit-repl-session-meta-put copy :forked-from (efrit-repl-session-id session))
         (setf (efrit-repl-session-title copy)
               (format "fork of %s" (or (efrit-repl-session-title session) (efrit-repl-session-id session))))

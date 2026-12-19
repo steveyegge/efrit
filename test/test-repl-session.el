@@ -127,6 +127,129 @@ kept; a note is published; the elision persists in the history."
     (let ((efrit-repl-context-budget 123))
       (should (= 123 (efrit-repl-session-context-budget))))))
 
+(defun test-repl-session--result-text (session index)
+  "The content of the tool result that message INDEX of SESSION's history carries."
+  (cdr (assq 'content
+             (aref (cdr (assq 'content (nth index (efrit-repl-session-api-messages session)))) 0))))
+
+(defun test-repl-session--usage (input cache-read cache-write)
+  "A usage table as a response carries it, with INPUT, CACHE-READ and CACHE-WRITE tokens."
+  (let ((usage (make-hash-table :test 'equal)))
+    (puthash "input_tokens" input usage)
+    (puthash "cache_read_input_tokens" cache-read usage)
+    (puthash "cache_creation_input_tokens" cache-write usage)
+    usage))
+
+(ert-deftest test-repl-session-fit-context-uses-the-count-the-api-reported ()
+  "The guard counts the input tokens that the last response reported,
+plus an estimate of the messages added after it.  The estimate from
+characters alone was 584,516 tokens for a request that the API counted
+at 1,004,049 (2026-12-18): the history was token-dense tool results,
+and the system prompt and the tools were not in the estimate."
+  (let ((session (efrit-repl-session-create))
+        (efrit-repl-context-budget 1000))
+    (efrit-repl-session-add-user-message session "q")
+    (dotimes (i 3)
+      (test-repl-session--tool-round session (format "t%d" i) (make-string 700 ?r)))
+    ;; by characters the history is about 620 tokens: under the budget
+    (should (= 0 (efrit-repl-session-fit-context session)))
+    ;; the API counted 990 for the request that carried it, cache included
+    (efrit-publish 'api-response
+                   `((:session-id . ,(efrit-repl-session-id session))
+                     (:usage . ,(test-repl-session--usage 10 900 80))
+                     (:stop-reason . "tool_use")))
+    (should (= 0 (efrit-repl-session-fit-context session)))
+    (test-repl-session--tool-round session "t3" (make-string 350 ?n))
+    ;; 990 and about 106 for the new round: over.  One elision of 700
+    ;; characters (181 tokens) fits it
+    (let ((changed (efrit-repl-session-fit-context session)))
+      (message "changed %d, characters of each message: %S" changed
+               (mapcar #'efrit-repl-session--message-chars (efrit-repl-session-api-messages session)))
+      (should (= 1 changed)))
+    (should (string-prefix-p "[elided: a tool result, 700 characters"
+                             (test-repl-session--result-text session 2)))
+    (should (= 700 (length (test-repl-session--result-text session 4))))
+    (should (= 350 (length (test-repl-session--result-text session 8))))
+    ;; the count follows the elision: a second pass has nothing to do
+    (should (= 0 (efrit-repl-session-fit-context session)))))
+
+(ert-deftest test-repl-session-fit-context-never-counts-below-its-estimate ()
+  "A response that reports fewer input tokens than the guard's estimate
+does not lower the count.  A gateway that reports only the uncached
+part of the input would otherwise switch the guard off."
+  (let ((session (efrit-repl-session-create)))
+    (efrit-repl-session-add-user-message session "q")
+    (dotimes (i 3)
+      (test-repl-session--tool-round session (format "t%d" i) (make-string 700 ?r)))
+    ;; about 620 tokens by characters
+    (let ((efrit-repl-context-budget 1000))
+      (should (= 0 (efrit-repl-session-fit-context session))))
+    (efrit-publish 'api-response
+                   `((:session-id . ,(efrit-repl-session-id session))
+                     (:usage . ,(test-repl-session--usage 5 0 0))
+                     (:stop-reason . "end_turn")))
+    (message "estimate %S, offset %S"
+             (efrit-repl-session-request-estimate session)
+             (efrit-repl-session-context-offset session))
+    (should (< (efrit-repl-session-context-offset session) 0))
+    (let ((efrit-repl-context-budget 500))
+      (should (= 1 (efrit-repl-session-fit-context session))))))
+
+(ert-deftest test-repl-session-fit-context-leaves-unsent-messages-alone ()
+  "The guard counts and elides the messages that a request carries.
+Messages older than `efrit-repl-max-history' are stored and not sent.
+Counted, they made the guard elide when the request fitted, and the
+first elisions went to messages that no request carried (2026-12-18:
+65 of 296 stored messages)."
+  (let ((session (efrit-repl-session-create))
+        (efrit-repl-max-history 2))
+    (cl-letf (((symbol-function 'efrit-publish) #'ignore))
+      (efrit-repl-session-add-user-message session "q1")
+      (test-repl-session--tool-round session "old" (make-string 300 ?o))
+      (test-repl-session--assistant session "a1")
+      (efrit-repl-session-add-user-message session "q2")
+      (test-repl-session--tool-round session "t1" (make-string 300 ?r))
+      (test-repl-session--tool-round session "t2" (make-string 300 ?s))
+      (test-repl-session--assistant session "a2")
+      ;; ten stored; the six of the second turn are sent, about 185 tokens
+      (let ((efrit-repl-context-budget 200))
+        (let ((sent (efrit-repl-session-get-api-messages session)))
+          (should (= 6 (length sent)))
+          (should (equal "q2" (cdr (assq 'content (car sent))))))
+        (should (= 0 (efrit-repl-session-fit-context session))))
+      (should (= 300 (length (test-repl-session--result-text session 2))))
+      ;; over the budget: the oldest SENT tool result goes, 67 tokens
+      (let ((efrit-repl-context-budget 150))
+        (should (= 1 (efrit-repl-session-fit-context session))))
+      (message "characters of each message: %S"
+               (mapcar #'efrit-repl-session--message-chars (efrit-repl-session-api-messages session)))
+      (should (= 300 (length (test-repl-session--result-text session 2))))
+      (should (string-prefix-p "[elided: a tool result, 300 characters"
+                               (test-repl-session--result-text session 6)))
+      (should (= 300 (length (test-repl-session--result-text session 8)))))))
+
+(ert-deftest test-repl-session-shrink-after-overflow-elides-with-the-api-count ()
+  "When the API refuses a request as too long, it states its count and
+its maximum.  The guard elides with that count, down to that maximum
+less the headroom, whatever its own estimate and window setting say."
+  (let ((session (efrit-repl-session-create))
+        (efrit-repl-context-budget nil)
+        (efrit-repl-context-headroom 0.15)
+        (efrit-usage-context-window 1000000)
+        (efrit-usage-context-windows nil))
+    (cl-letf (((symbol-function 'efrit-publish) #'ignore))
+      (efrit-repl-session-add-user-message session "q")
+      (dotimes (i 3)
+        (test-repl-session--tool-round session (format "t%d" i) (make-string 700 ?r)))
+      (efrit-repl-session-add-user-message session "next")
+      (should (= 0 (efrit-repl-session-fit-context session)))
+      ;; 1200 counted, 1000 allowed: down to 850 takes two elisions of 181 tokens
+      (should (= 2 (efrit-repl-session-shrink-after-overflow session 1200 1000)))
+      (should (string-prefix-p "[elided: " (test-repl-session--result-text session 2)))
+      (should (string-prefix-p "[elided: " (test-repl-session--result-text session 4)))
+      (should (= 700 (length (test-repl-session--result-text session 6))))
+      (should (= 0 (efrit-repl-session-fit-context session))))))
+
 (ert-deftest test-repl-session-persist-round-trip-keeps-api-messages ()
   "Saved API messages come back with symbol keys and vector content: the
 serializer used string keys against symbol-keyed messages and every
@@ -180,6 +303,31 @@ the new one; a current record is left alone."
       (should-not (efrit-repl-session-upgrade new))
       (should (equal (list (cons old new)) (progn (puthash "x" old efrit-repl-session--registry)
                                                   (efrit-repl-session-upgrade-all)))))))
+
+(ert-deftest test-repl-session-upgrade-keeps-meta-and-adds-the-context-count-slots ()
+  "A record from the 18-slot layout, the last one before the context
+guard kept the API's count, is rebuilt with its meta and its history.
+The two new slots are nil, and the guard runs on the rebuilt session.
+A live session has this layout when `efrit-reload' loads the new
+definition."
+  (let* ((messages (list '((role . "user") (content . "q"))))
+         (old (record 'efrit-repl-session
+                      "repl-18" '(1 2) '(3 4) 'idle nil '(conv) messages 'budget
+                      nil nil "/root/" "title" nil nil '("queued") nil 7
+                      '(:branch "b")))
+         (efrit-repl-session--registry (make-hash-table :test 'equal))
+         (efrit-repl-session--active nil))
+    (should (= 19 (length old)))
+    (let ((new (efrit-repl-session-upgrade old)))
+      (should new)
+      (should (equal '(:branch "b") (efrit-repl-session-meta new)))
+      (should (equal '("queued") (efrit-repl-session-queue new)))
+      (should (= 7 (efrit-repl-session-turn-waiting-mark new)))
+      (should (eq messages (efrit-repl-session-api-messages new)))
+      (should-not (efrit-repl-session-request-estimate new))
+      (should-not (efrit-repl-session-context-offset new))
+      (should (= 0 (efrit-repl-session-fit-context new)))
+      (should (integerp (efrit-repl-session-request-estimate new))))))
 
 (defun test-repl-session--block (&rest pairs)
   "A content block as the stream assembles it: a hash table with string keys from PAIRS."

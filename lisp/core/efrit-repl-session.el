@@ -52,16 +52,19 @@ Older turns are compressed/summarized when this limit is exceeded."
 
 (defcustom efrit-repl-context-budget nil
   "Most input tokens one request may carry, or nil for the model's window.
-The history sent with each request is estimated from its size in
-characters, and when it is over this budget the oldest tool results
-are elided, then the oldest user messages, until it fits.  Assistant
+The size of a request is the input count that a response reported,
+corrected by an estimate from characters for what changed after it.
+When the size is over this budget the oldest tool results are
+elided, then the oldest user messages, until it fits.  Assistant
 messages stay.  nil means `efrit-usage-window' less
 `efrit-repl-context-headroom'."
   :type '(choice (const :tag "From efrit-usage-context-window" nil) integer)
   :group 'efrit-repl)
 
 (defcustom efrit-repl-context-headroom 0.15
-  "Fraction of the context window kept free for the answer and the tools schema."
+  "Fraction of the context window that the context guard keeps free.
+The answer needs room, and the messages added after the last measured
+request are counted by an estimate that can be low."
   :type 'number
   :group 'efrit-repl)
 
@@ -144,7 +147,11 @@ session persists and accumulates conversation context."
   ;; Added 2026-10-14: small persisted facts about where the session
   ;; lives: :worktree (a checkout efrit made for it), :branch, :folder
   ;; (a logical group in the dashboard)
-  (meta nil))
+  (meta nil)
+  ;; What the context guard needs to count a request as the API does
+  ;; (see "Context guard" below)
+  (request-estimate nil)                  ; The guard's estimate, in tokens, of the request sent last
+  (context-offset nil))                   ; Input tokens the API reported for a request, less that estimate
 
 ;;; Session ID Generation
 
@@ -189,7 +196,10 @@ session persists and accumulates conversation context."
         interrupt-requested queue steering)
     (17 id created-at last-activity status buffer conversation api-messages budget
         current-turn-tools current-turn-start project-root title pending-question
-        interrupt-requested queue steering turn-waiting-mark))
+        interrupt-requested queue steering turn-waiting-mark)
+    (18 id created-at last-activity status buffer conversation api-messages budget
+        current-turn-tools current-turn-start project-root title pending-question
+        interrupt-requested queue steering turn-waiting-mark meta))
   "Slot names of earlier `efrit-repl-session' definitions, by slot count.
 The current definition is read from `cl-struct-slot-info'.")
 
@@ -532,7 +542,8 @@ has none, so ids stay unique in the history."
 (defun efrit-repl-session-get-api-messages (session)
   "Get API messages from SESSION for sending to Claude.
 Returns the most recent messages, limited by `efrit-repl-max-history'
-turns and by `efrit-repl-context-budget' tokens (see
+turns (`efrit-repl-session--sent-messages') and by
+`efrit-repl-context-budget' tokens (see
 `efrit-repl-session-fit-context').  Thinking blocks the API would
 refuse are dropped first (`efrit-repl-session-repair-thinking-blocks'),
 then dangling tool_use blocks are answered
@@ -541,13 +552,21 @@ then dangling tool_use blocks are answered
     (efrit-repl-session-repair-thinking-blocks session)
     (efrit-repl-session-repair-tool-results session)
     (efrit-repl-session-fit-context session)
-    (let ((all-messages (efrit-repl-session-api-messages session))
-          (max-messages (* 2 efrit-repl-max-history)))
-      (if (<= (length all-messages) max-messages)
-          all-messages
-        (seq-drop all-messages
-                  (efrit-repl-session--turn-start all-messages
-                                                  (- (length all-messages) max-messages)))))))
+    (efrit-repl-session--sent-messages session)))
+
+(defun efrit-repl-session--sent-messages (session)
+  "The messages of SESSION that a request carries.
+Those are the newest messages, from a turn boundary on: two messages
+for each of `efrit-repl-max-history' turns at most.  The result
+shares its cells with the stored history, so a change to a cell
+changes the history."
+  (let ((all-messages (efrit-repl-session-api-messages session))
+        (max-messages (* 2 efrit-repl-max-history)))
+    (if (<= (length all-messages) max-messages)
+        all-messages
+      (nthcdr (efrit-repl-session--turn-start all-messages
+                                              (- (length all-messages) max-messages))
+              all-messages))))
 
 (defun efrit-repl-session--turn-start (messages at)
   "Index of the turn boundary in MESSAGES at or before index AT.
@@ -658,18 +677,60 @@ blocks counts as the sum of those blocks."
     ("tool_use" (length (format "%S" (efrit-content-block-get block "input"))))
     (_ (length (format "%S" block)))))
 
+(defun efrit-repl-session--window-budget (window)
+  "Tokens of WINDOW that a request may fill: WINDOW less `efrit-repl-context-headroom'."
+  (floor (* window (- 1 efrit-repl-context-headroom))))
+
 (defun efrit-repl-session-context-budget ()
   "Tokens one request may carry.
 `efrit-repl-context-budget', or the model's window less the headroom."
   (or efrit-repl-context-budget
-      (floor (* (efrit-usage-window) (- 1 efrit-repl-context-headroom)))))
+      (efrit-repl-session--window-budget (efrit-usage-window))))
 
-(defun efrit-repl-session--estimate-tokens (messages)
-  "Estimated tokens of MESSAGES."
-  (let ((chars 0))
-    (dolist (msg messages)
-      (cl-incf chars (efrit-repl-session--message-chars msg)))
-    (ceiling (/ chars efrit-budget--chars-per-token))))
+(defun efrit-repl-session--chars (messages)
+  "Characters of MESSAGES, as the context guard counts them."
+  (cl-loop for msg in messages sum (efrit-repl-session--message-chars msg)))
+
+(defun efrit-repl-session--estimate-tokens (chars)
+  "Estimated tokens of message text that is CHARS characters long."
+  (ceiling (/ chars efrit-budget--chars-per-token)))
+
+(defun efrit-repl-session--tokens (session chars)
+  "Tokens of a request of SESSION whose messages hold CHARS characters.
+The estimate from CHARS, plus the session's `context-offset': the input
+count that the API reported for a request, less the estimate of that
+request.  The offset holds the system prompt, the tools, and the
+tokens that the estimate missed in the messages.  The estimate alone
+is low for text with many tokens per character, such as tool results.
+A negative offset counts as 0, so the result is never below the
+estimate: a gateway that reports only a part of the input must not
+switch the guard off."
+  (+ (efrit-repl-session--estimate-tokens chars)
+     (max 0 (or (efrit-repl-session-context-offset session) 0))))
+
+(defun efrit-repl-session-forget-context-count (session)
+  "Drop what the API counted for SESSION's requests.
+For a caller that replaces the history: the count belongs to the
+history that it measured."
+  (setf (efrit-repl-session-request-estimate session) nil
+        (efrit-repl-session-context-offset session) nil))
+
+(defun efrit-repl-session--on-api-response (event)
+  "Subscriber: keep what the API counted for the request that EVENT answers.
+The difference between that count and the guard's estimate of the same
+request becomes the session's `context-offset'.  An event relayed from
+another Emacs (`:remote') belongs to a session of that Emacs."
+  (when-let* ((session (and (not (alist-get :remote event))
+                            (efrit-repl-session-get (alist-get :session-id event))))
+              (estimate (efrit-repl-session-request-estimate session))
+              (reported (efrit-usage-input-total (alist-get :usage event))))
+    ;; a response with no usage reports 0, which is not a count
+    (when (> reported 0)
+      (setf (efrit-repl-session-context-offset session) (- reported estimate))
+      (efrit-log 'debug "REPL session %s: the API counted %d input tokens for a request estimated at %d"
+                 (efrit-repl-session-id session) reported estimate))))
+
+(efrit-subscribe 'api-response #'efrit-repl-session--on-api-response)
 
 (defun efrit-repl-session--elided-p (text)
   "Non-nil when TEXT is already an elision marker."
@@ -748,19 +809,21 @@ Returns (NEW-MSG . CHARS-SAVED); NEW-MSG is MSG itself when nothing changed."
           (cons copy saved))
       (cons msg 0))))
 
-(defun efrit-repl-session-fit-context (session)
-  "Elide old message bodies in SESSION until the history fits the budget.
-Oldest tool results go first, then the oldest user messages; assistant
-messages and the last user message (the current input) are never
-touched.  The elision is permanent in the stored history, so it costs
-nothing on the next request.  Publishes a `note' event and returns the
-number of messages changed, 0 when nothing was needed."
-  (let* ((messages (efrit-repl-session-api-messages session))
-         (budget (efrit-repl-session-context-budget))
-         (tokens (efrit-repl-session--estimate-tokens messages))
-         (before tokens)
+(defun efrit-repl-session--elide-to-budget (session budget)
+  "Elide old message bodies of SESSION until its request is BUDGET tokens or less.
+Only the messages that a request carries are counted and changed
+\(`efrit-repl-session--sent-messages').  Oldest tool results go first,
+then the oldest user messages; assistant messages and the last message
+\(the current input) are never touched.  The elision is permanent in
+the stored history, so it costs nothing on the next request.  Returns
+\(CHANGED BEFORE AFTER): the number of messages changed, and the tokens
+of the request before and after."
+  (let* ((messages (efrit-repl-session--sent-messages session))
+         (chars (efrit-repl-session--chars messages))
+         (before (efrit-repl-session--tokens session chars))
+         (tokens before)
          (changed 0))
-    (when (and (> tokens budget) (> (length messages) 1))
+    (when (and (> tokens budget) (cdr messages))
       (let ((protected (car (last messages))))
         (catch 'fits
           (dolist (kind '(tool-result user-text))
@@ -773,19 +836,60 @@ number of messages changed, 0 when nothing was needed."
                       (when (> saved 0)
                         (setcar cell new)
                         (cl-incf changed)
-                        (cl-decf tokens (ceiling (/ saved efrit-budget--chars-per-token)))
+                        (cl-decf chars saved)
+                        (setq tokens (efrit-repl-session--tokens session chars))
                         (when (<= tokens budget) (throw 'fits nil))))))
-                (setq cell (cdr cell)))))))
-      (when (> changed 0)
-        (efrit-log 'info "REPL session %s: elided %d old message bodies, ~%d -> ~%d tokens (budget %d)"
-                   (efrit-repl-session-id session) changed before tokens budget)
-        (efrit-publish 'note
-                       `((:session-id . ,(efrit-repl-session-id session))
-                         (:kind . limits) (:face . warning)
-                         (:text . ,(format "⏱ elided %d old message bodies to fit the context window (~%s -> ~%s tokens); ask again for anything you still need"
-                                           changed
-                                           (efrit-usage-compact-number before)
-                                           (efrit-usage-compact-number tokens)))))))
+                (setq cell (cdr cell))))))))
+    ;; The estimate of the request that goes out next.  The input count
+    ;; of its response is compared with it.
+    (setf (efrit-repl-session-request-estimate session)
+          (efrit-repl-session--estimate-tokens chars))
+    (list changed before tokens)))
+
+(defun efrit-repl-session-fit-context (session)
+  "Elide old message bodies in SESSION until its next request fits the budget.
+`efrit-repl-session--elide-to-budget' says what is elided.  Publishes a
+`note' event and returns the number of messages changed, 0 when
+nothing was needed."
+  (pcase-let* ((budget (efrit-repl-session-context-budget))
+               (`(,changed ,before ,after)
+                (efrit-repl-session--elide-to-budget session budget)))
+    (when (> changed 0)
+      (efrit-log 'info "REPL session %s: elided %d old message bodies, ~%d -> ~%d tokens (budget %d)"
+                 (efrit-repl-session-id session) changed before after budget)
+      (efrit-publish 'note
+                     `((:session-id . ,(efrit-repl-session-id session))
+                       (:kind . limits) (:face . warning)
+                       (:text . ,(format "⏱ elided %d old message bodies to fit the context window (~%s -> ~%s tokens); ask again for anything you still need"
+                                         changed
+                                         (efrit-usage-compact-number before)
+                                         (efrit-usage-compact-number after))))))
+    changed))
+
+(defun efrit-repl-session-shrink-after-overflow (session tokens maximum)
+  "Elide old message bodies in SESSION after the API refused its request as too long.
+TOKENS is the size of the request as the API counted it, and MAXIMUM
+is the most that the API accepts.  TOKENS replaces the guard's own
+count, and the history is elided down to MAXIMUM less
+`efrit-repl-context-headroom'.  Returns the number of messages
+changed.  0 means that nothing is left to elide."
+  (setf (efrit-repl-session-context-offset session)
+        (- tokens (efrit-repl-session--estimate-tokens
+                   (efrit-repl-session--chars (efrit-repl-session--sent-messages session)))))
+  (let ((window (efrit-usage-window)))
+    (unless (= maximum window)
+      (efrit-publish 'note
+                     `((:session-id . ,(efrit-repl-session-id session))
+                       (:kind . limits) (:face . warning)
+                       (:text . ,(format "⏱ the API accepts %s tokens for this model and efrit counts on %s; set `efrit-usage-context-windows'"
+                                         (efrit-usage-compact-number maximum)
+                                         (efrit-usage-compact-number window)))))))
+  (pcase-let* ((budget (min (efrit-repl-session-context-budget)
+                            (efrit-repl-session--window-budget maximum)))
+               (`(,changed ,before ,after)
+                (efrit-repl-session--elide-to-budget session budget)))
+    (efrit-log 'info "REPL session %s: the API counted %d tokens (maximum %d); elided %d old message bodies, %d -> ~%d tokens (budget %d)"
+               (efrit-repl-session-id session) tokens maximum changed before after budget)
     changed))
 
 ;;; Queue and steering
@@ -904,6 +1008,7 @@ Use this to start a fresh conversation in the same buffer."
     (setf (efrit-repl-session-steering session) nil)
     (setf (efrit-repl-session-interrupt-requested session) nil)
     (setf (efrit-repl-session-budget session) (efrit-budget-create))
+    (efrit-repl-session-forget-context-count session)
     (when (fboundp 'efrit-session-diff-forget)
       (efrit-session-diff-forget (efrit-repl-session-id session)))
     (when (fboundp 'efrit-tool-defs-forget)

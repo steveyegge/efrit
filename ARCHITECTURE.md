@@ -320,13 +320,25 @@ else `notifications-notify`, else `message`.  `efrit-presets` are
 named plists applied with `efrit-preset-apply` (only the keys present).
 
 The REPL history is also bounded by size: before every request
-`efrit-repl-session-fit-context` estimates the history against the
-model's window (`efrit-usage-window`, per-model via
+`efrit-repl-session-fit-context` counts the messages that the request
+carries against the model's window (`efrit-usage-window`, per-model via
 `efrit-usage-context-windows`, less `efrit-repl-context-headroom`) and
 elides the oldest tool results, then the oldest user messages, in
 place; a `note` event says what it dropped.  Without this a long
 tool-heavy turn grew past the window and every request after it failed
 with "prompt is too long".
+
+The count is the input tokens that the API reported for a request,
+corrected by an estimate from characters for the messages that changed
+after it.  The session keeps the difference between the reported count
+and its own estimate of the same request (`context-offset`), so the
+system prompt, the tools and the tokens that the estimate misses are
+in every later count.  The estimate alone is used until the first
+response of a session arrives.  When the API still refuses a request
+as too long, `efrit-loop` passes the count and the maximum of the
+error to the adapter's `shrink-history-fn`
+(`efrit-repl-session-shrink-after-overflow`) and sends the request
+again once.
 
 Prompts for such analyses come from `efrit-prompts.el` (lisp/interfaces):
 a library of two-part prompts (one part per batch of items, one over

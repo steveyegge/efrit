@@ -110,11 +110,14 @@ CALLBACK and does the remhash)."
   finish-fn           ; (session reason error-message completion-message) terminal.
   set-pending-question-fn ; (session question options meta) record a question the
                           ; loop itself asks (review escalation), or nil.
-  rewrite-tool-result-fn) ; (session tool-id text &optional error-p) replace one
+  rewrite-tool-result-fn  ; (session tool-id text &optional error-p) replace one
                           ; tool_result's text in the history, or nil.  A deferred
                           ; permission needs it (efrit-deferred): the replayed
                           ; calls' results and the user's denial go in place of
                           ; the results that said the calls waited.
+  shrink-history-fn)      ; (session tokens maximum) -> number of messages made
+                          ; smaller, or nil.  Called when the API refused a request
+                          ; of TOKENS tokens because it accepts MAXIMUM.
 
 ;;; Helpers
 
@@ -138,6 +141,7 @@ the user where the session type supports it."
   ;; must not hand its stop answer to the next turn
   (efrit-loop-limits-forget (funcall (efrit-loop-adapter-id-fn adapter) session))
   (efrit-loop-cut-answers-forget (funcall (efrit-loop-adapter-id-fn adapter) session))
+  (efrit-loop-overflow-forget (funcall (efrit-loop-adapter-id-fn adapter) session))
   (when (fboundp 'efrit-reconnect-reset)
     (efrit-reconnect-reset (funcall (efrit-loop-adapter-id-fn adapter) session)))
   (efrit-publish 'turn-complete
@@ -321,6 +325,56 @@ A cancelled or partial stream is not empty: what arrived is kept."
                               (string-empty-p (string-trim (or (gethash "text" item) "")))))
                        (append content nil))))))
 
+;;; A request that the API refuses as too long
+;;
+;; The context guard of the session keeps a request under the model's
+;; window by an estimate.  When the estimate was low, the API refuses
+;; the request and states its own count.  The same history fails again
+;; on every later request, so the loop has the session elide with that
+;; count and sends the request again.
+
+(defvar efrit-loop--overflow-resent (make-hash-table :test 'equal)
+  "Session id -> t after its request was sent again because the API refused it as too long.")
+
+(defun efrit-loop-overflow-forget (session-id)
+  "Let the next request of SESSION-ID that is too long be made smaller and sent again."
+  (remhash session-id efrit-loop--overflow-resent))
+
+(add-hook 'efrit-session-forget-functions #'efrit-loop-overflow-forget)
+
+(defun efrit-loop--overflow-counts (error)
+  "The (TOKENS . MAXIMUM) that ERROR states, or nil.
+Non-nil when ERROR is the API's refusal of a request as too long:
+TOKENS is its count of the request and MAXIMUM the most it accepts."
+  (and (stringp error)
+       (string-match "prompt is too long: \\([0-9]+\\) tokens > \\([0-9]+\\) maximum" error)
+       (cons (string-to-number (match-string 1 error))
+             (string-to-number (match-string 2 error)))))
+
+(defun efrit-loop--resend-after-overflow (session adapter error)
+  "Make SESSION's history smaller and send its request again, when ERROR asks for it.
+ERROR asks for it when the API refused the request as too long
+\(`efrit-loop--overflow-counts') and ADAPTER can make the history
+smaller.  One request in a row is sent again: a second refusal ends
+the turn with the error.  A turn that ended meanwhile sends nothing.
+Returns non-nil when the request went out again."
+  (when-let* ((shrink (efrit-loop-adapter-shrink-history-fn adapter))
+              (counts (efrit-loop--overflow-counts error))
+              (session-id (funcall (efrit-loop-adapter-id-fn adapter) session)))
+    (unless (or (gethash session-id efrit-loop--overflow-resent)
+                (not (efrit-loop--session-active-p session adapter)))
+      (let ((changed (funcall shrink session (car counts) (cdr counts))))
+        (when (> changed 0)
+          (puthash session-id t efrit-loop--overflow-resent)
+          (efrit-log 'warn "%s %s: the API refused the request as too long (%d tokens, maximum %d); %d old message bodies elided, sending it again"
+                     (efrit-loop-adapter-name adapter) session-id (car counts) (cdr counts) changed)
+          (efrit-publish 'note
+                         `((:session-id . ,session-id) (:kind . limits) (:face . warning)
+                           (:text . ,(format "⏱ the API refused the request as too long (%d tokens, maximum %d); elided %d old message bodies and sent it again; ask again for anything you still need"
+                                             (car counts) (cdr counts) changed))))
+          (efrit-loop--send-request session adapter)
+          t)))))
+
 (defun efrit-loop--call-api (session adapter messages)
   "Call ADAPTER's api-call function for SESSION with MESSAGES.
 A failure in transit is handed to efrit-reconnect, which retries the
@@ -364,17 +418,18 @@ empty response counts as a failure in transit (0.33.0)."
           ((not error) (efrit-loop--forget-empty-responses session-id))))
        (if error
            (let ((session-id (funcall (efrit-loop-adapter-id-fn adapter) session)))
-             (unless (and (require 'efrit-reconnect nil t)
-                          (efrit-reconnect-handle-failure
-                           session-id error
-                           ;; retry: the same messages, under the session's bindings
-                           (lambda ()
-                             (when (efrit-loop--session-active-p session adapter)
-                               (efrit-loop--run-as-session
-                                session adapter
-                                (lambda () (efrit-loop--send-request session adapter)))))
-                           ;; ask: pause the turn on the connectivity question
-                           (lambda () (efrit-loop--ask-about-connection session adapter error))))
+             (unless (or (efrit-loop--resend-after-overflow session adapter error)
+                         (and (require 'efrit-reconnect nil t)
+                              (efrit-reconnect-handle-failure
+                               session-id error
+                               ;; retry: the same messages, under the session's bindings
+                               (lambda ()
+                                 (when (efrit-loop--session-active-p session adapter)
+                                   (efrit-loop--run-as-session
+                                    session adapter
+                                    (lambda () (efrit-loop--send-request session adapter)))))
+                               ;; ask: pause the turn on the connectivity question
+                               (lambda () (efrit-loop--ask-about-connection session adapter error)))))
                (efrit-reconnect-reset session-id)
                (funcall (efrit-loop-adapter-on-api-error-fn adapter) session error)))
          ;; An uncaught elisp error here would silently kill the loop
@@ -384,6 +439,7 @@ empty response counts as a failure in transit (0.33.0)."
          ;; (ef-jz6).
          (when (fboundp 'efrit-reconnect-reset)
            (efrit-reconnect-reset (funcall (efrit-loop-adapter-id-fn adapter) session)))
+         (efrit-loop-overflow-forget (funcall (efrit-loop-adapter-id-fn adapter) session))
          (condition-case err
              (efrit-loop-handle-response session adapter response)
            (error
