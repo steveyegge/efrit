@@ -32,6 +32,7 @@
 (require 'efrit-progress)
 (require 'efrit-result-struct)
 (require 'efrit-chat-response)
+(require 'efrit-limits)   ; efrit-limits-hard-cap
 (declare-function efrit-do--command-system-prompt "efrit-do")
 (declare-function efrit-do--execute-tool "efrit-do-dispatch")
 (declare-function efrit-do--get-current-tools-schema "efrit-do-schema")
@@ -367,12 +368,11 @@ Returns the dispatcher's `efrit-tool-result'."
   (let ((tool-name (gethash "name" tool-item))
         (input-data (gethash "input" tool-item)))
 
-    ;; Safety limit check
-    (when (and session
-               (> (length (efrit-session-work-log session))
-                  efrit-executor-max-tool-calls))
-      (error "SESSION SAFETY LIMIT: Over %d tool calls - session terminated"
-             efrit-executor-max-tool-calls))
+    ;; Safety limit check.  The limit follows a raise of the tool-call
+    ;; limit (`efrit-limits-hard-cap').
+    (let ((cap (efrit-limits-hard-cap efrit-executor-max-tool-calls)))
+      (when (and session (> (length (efrit-session-work-log session)) cap))
+        (error "SESSION SAFETY LIMIT: Over %d tool calls - session terminated" cap)))
 
     ;; Show progress
     (efrit-progress-show-tool-start tool-name input-data)

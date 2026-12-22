@@ -164,6 +164,17 @@ DEFAULT is the customization value the caller would otherwise use."
         (alist-get name (efrit-limits-project-overrides root))
         default)))
 
+(defun efrit-limits-hard-cap (cap &optional root)
+  "CAP, or the raised `max-tool-calls' limit for ROOT when that limit is higher.
+CAP is a count of tool calls at which a turn stops with no question.
+The limit prompt raises `max-tool-calls' only, so a raise past CAP
+moves CAP with it: a raise that the user gave must not end at a cap
+that the prompt does not show.  A raise below CAP leaves CAP.  A CAP of
+0 means no cap and stays 0."
+  (if (> cap 0)
+      (max cap (or (efrit-limits-effective 'max-tool-calls nil root) 0))
+    cap))
+
 (defun efrit-limits-set (name value scope &optional root)
   "Set limit NAME to VALUE at SCOPE (`once', `session', `project') for ROOT.
 A VALUE of nil at `session' or `project' scope removes that override."

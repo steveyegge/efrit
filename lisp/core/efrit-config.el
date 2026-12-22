@@ -145,7 +145,10 @@ When non-nil, errors are sent back to Claude for correction."
 
 (defcustom efrit-max-tool-calls-per-session 100
   "Maximum tool calls allowed per session (safety limit).
-Prevents runaway sessions from executing indefinitely."
+Prevents runaway sessions from executing indefinitely.  A turn stops
+at this count with no question.  When the tool-call limit of the limit
+prompt is raised past this value, this limit is the raised value
+\(`efrit-limits-hard-cap')."
   :type 'integer
   :group 'efrit)
 
@@ -167,7 +170,9 @@ minutes\").  0 disables."
 
 (defcustom efrit-max-eval-per-session 100
   "Maximum eval_sexp calls allowed per session.
-Set to 0 to disable this specific limit."
+Set to 0 to disable this specific limit.  When the tool-call limit of
+the limit prompt is raised past this value, this limit is the raised
+value (`efrit-limits-hard-cap')."
   :type 'integer
   :group 'efrit)
 

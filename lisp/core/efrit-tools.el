@@ -138,6 +138,7 @@ immediately, telling the model to use the request_user_input tool."
   "Count of all tool calls in current session.")
 
 (require 'efrit-events)
+(require 'efrit-limits)   ; efrit-limits-hard-cap
 ;; per turn of one session, not shared across sessions
 (efrit-session-local 'efrit-tools--eval-count 'efrit-tools--total-call-count)
 
@@ -150,17 +151,18 @@ without that the counters span the whole Emacs process."
 
 (defun efrit-tools--check-rate-limit (tool-name)
   "Check if TOOL-NAME can be called without exceeding rate limits.
-Signals an error if rate limit would be exceeded."
-  (when (> efrit-tools-max-total-calls-per-session 0)
-    (when (>= efrit-tools--total-call-count efrit-tools-max-total-calls-per-session)
+Signals an error if rate limit would be exceeded.  Each cap follows a
+raise of the tool-call limit (`efrit-limits-hard-cap')."
+  (let ((total-cap (efrit-limits-hard-cap efrit-tools-max-total-calls-per-session))
+        (eval-cap (efrit-limits-hard-cap efrit-tools-max-eval-per-session)))
+    (when (and (> total-cap 0) (>= efrit-tools--total-call-count total-cap))
       (error "Tool call limit for this turn reached (%d; efrit-max-tool-calls-per-session). Tell the user; do not retry."
-             efrit-tools-max-total-calls-per-session)))
-
-  (when (and (string= tool-name "eval_sexp")
-             (> efrit-tools-max-eval-per-session 0))
-    (when (>= efrit-tools--eval-count efrit-tools-max-eval-per-session)
+             total-cap))
+    (when (and (string= tool-name "eval_sexp")
+               (> eval-cap 0)
+               (>= efrit-tools--eval-count eval-cap))
       (error "eval_sexp limit for this turn reached (%d; efrit-max-eval-per-session). Tell the user; do not retry."
-             efrit-tools-max-eval-per-session))))
+             eval-cap))))
 
 (defun efrit-tools--increment-rate-limit (tool-name)
   "Increment rate limit counters for TOOL-NAME."

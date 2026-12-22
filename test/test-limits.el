@@ -490,6 +490,65 @@ said 15/30 for a session whose cap was 100 (2026-12-16)."
       (efrit-limits-yank-details)
       (should (string-match-p "Settings: " (car kill-ring))))))
 
+(ert-deftest test-limits-hard-cap-follows-a-raise-of-the-tool-call-limit ()
+  "A hard cap is never below a raise of `max-tool-calls' that is in force.
+A raise below the cap does not lower it, and a cap of 0 stays no cap."
+  (test-limits--in-project
+    (should (= 100 (efrit-limits-hard-cap 100)))
+    (efrit-limits-set 'max-tool-calls 150 'session)
+    (should (= 150 (efrit-limits-hard-cap 100)))
+    (efrit-limits-set 'max-tool-calls 60 'session)
+    (should (= 100 (efrit-limits-hard-cap 100)))
+    (efrit-limits-set 'max-tool-calls 150 'session)
+    (should (= 0 (efrit-limits-hard-cap 0)))))
+
+(ert-deftest test-limits-eval-rate-limit-follows-a-raised-tool-call-limit ()
+  "The eval counters of efrit-tools stop a turn at 100 with no question.
+After the user raises the tool-call limit past 100, they stop it at
+the raised limit: the raise that the limit prompt offers must not end
+at a second cap that the prompt does not know."
+  (require 'efrit-tools)
+  (test-limits--in-project
+    (let ((efrit-max-tool-calls-per-session 100)
+          (efrit-max-eval-per-session 100)
+          (efrit-tools--eval-count 100)
+          (efrit-tools--total-call-count 100))
+      (should-error (efrit-tools--check-rate-limit "eval_sexp"))
+      (should-error (efrit-tools--check-rate-limit "get_context"))
+      (efrit-limits-set 'max-tool-calls 150 'once)
+      (efrit-tools--check-rate-limit "eval_sexp")
+      (efrit-tools--check-rate-limit "get_context")
+      (setq efrit-tools--eval-count 150 efrit-tools--total-call-count 150)
+      (let ((err (should-error (efrit-tools--check-rate-limit "eval_sexp"))))
+        (message "at the raised limit: %s" (error-message-string err))
+        (should (string-match-p "150" (error-message-string err))))
+      ;; 0 switches a cap off, raised limit or not
+      (let ((efrit-max-tool-calls-per-session 0)
+            (efrit-max-eval-per-session 0))
+        (efrit-tools--check-rate-limit "eval_sexp")))))
+
+(ert-deftest test-limits-executor-safety-limit-follows-a-raised-tool-call-limit ()
+  "The executor ends a session whose work log holds more than 100 entries.
+A raised tool-call limit moves that stop too."
+  (require 'efrit-executor)
+  (test-limits--in-project
+    (let ((efrit-max-tool-calls-per-session 100)
+          (session (make-efrit-session :id "lim-exec" :work-log (make-list 101 '("r" "c"))))
+          (item (make-hash-table :test 'equal))
+          (ran 0))
+      (puthash "name" "read_file" item)
+      (puthash "input" (make-hash-table :test 'equal) item)
+      (cl-letf (((symbol-function 'efrit-do--execute-tool)
+                 (lambda (_item) (cl-incf ran) (efrit-tool-result-create :status 'ok :text "ok")))
+                ((symbol-function 'efrit-progress-show-tool-start) #'ignore)
+                ((symbol-function 'efrit-progress-show-tool-result) #'ignore)
+                ((symbol-function 'efrit-session-track-tool) #'ignore))
+        (should-error (efrit-executor--execute-tool item session))
+        (should (= 0 ran))
+        (efrit-limits-set 'max-tool-calls 150 'session)
+        (efrit-executor--execute-tool item session)
+        (should (= 1 ran))))))
+
 (provide 'test-limits)
 ;;; test-limits.el ends here
 
