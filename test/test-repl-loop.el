@@ -379,6 +379,61 @@ The error text must not read as transient to efrit-reconnect."
         (should-not (efrit-reconnect-transient-p final))
         (should-not (equal "never sent" (efrit-repl-session-last-answer session)))))))
 
+(ert-deftest test-repl-loop-empty-max-tokens-answer-is-not-sent-again ()
+  "An answer that stops at the output-token limit with no text and no
+tool call ends the turn at once.  The same request spends the whole
+limit again: on 2026-12-16 five such answers were each sent again
+\(163,840 output tokens, 28.6 minutes).  The error names the limit and
+does not read as transient to efrit-reconnect."
+  (require 'efrit-reconnect)
+  (dolist (content (list (vector) (vector (test-repl-loop--make-text "  "))))
+    (let ((session (efrit-repl-session-create)) (reason nil) (retries nil) (final nil))
+      (cl-letf (((symbol-function 'efrit-reconnect-handle-failure)
+                 (lambda (_id error retry _ask)
+                   (if (efrit-reconnect-transient-p error)
+                       (progn (push error retries) (funcall retry) t)
+                     (setq final error)
+                     nil))))
+        (test-repl-loop--with-mocks
+            (list (test-repl-loop--make-response content "max_tokens")
+                  (test-repl-loop--make-response (vector (test-repl-loop--make-text "never sent")) "end_turn"))
+            "ok"
+          (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+          (message "content %S: reason %S, retries %S, final %S" content reason retries final)
+          (should (equal reason "api-error"))
+          (should (null retries))
+          (should (stringp final))
+          (should (string-match-p "output-token limit" final))
+          (should (string-match-p "efrit-default-max-tokens" final))
+          (should-not (efrit-reconnect-transient-p final))
+          (should-not (equal "never sent" (efrit-repl-session-last-answer session))))))))
+
+(ert-deftest test-repl-loop-thinking-only-max-tokens-answer-ends-the-turn ()
+  "An answer cut at the output-token limit that holds only a signed
+thinking block is not empty.  It ends the turn with the note about the
+limit, and the request is not sent again."
+  (require 'efrit-reconnect)
+  (let ((session (efrit-repl-session-create)) (reason nil) (retries 0) (notes nil)
+        (thinking (make-hash-table :test 'equal)))
+    (puthash "type" "thinking" thinking)
+    (puthash "thinking" "a long plan" thinking)
+    (puthash "signature" "sig" thinking)
+    (cl-letf (((symbol-function 'efrit-reconnect-handle-failure)
+               (lambda (_id _error retry _ask) (cl-incf retries) (funcall retry) t)))
+      (test-repl-loop--with-mocks
+          (list (test-repl-loop--make-response (vector thinking) "max_tokens")
+                (test-repl-loop--make-response (vector (test-repl-loop--make-text "never sent")) "end_turn"))
+          "ok"
+        (let ((fn (lambda (event) (push (alist-get :text event) notes))))
+          (efrit-subscribe 'note fn)
+          (unwind-protect
+              (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+            (efrit-unsubscribe 'note fn)))
+        (message "reason %S, retries %d, notes %S" reason retries notes)
+        (should (equal reason "end_turn"))
+        (should (= 0 retries))
+        (should (cl-some (lambda (n) (string-match-p "cut at [0-9]+ output tokens" n)) notes))))))
+
 (ert-deftest test-repl-loop-refusal-ends-the-turn-at-once ()
   "A response with stop_reason refusal and no content is the route's
 content filter, not transit: no retry, the turn ends as an API error

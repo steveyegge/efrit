@@ -290,6 +290,14 @@ once with the system prompt inlined for routes that refuse any
 request carrying one (`efrit-api-inline-system-on-refusal'); this is
 the refusal that remains after that.")
 
+(defconst efrit-loop-empty-cut-answer-error
+  "the answer reached the output-token limit (%s, efrit-default-max-tokens) before any text or tool call. The same request would spend the whole limit again, so it was not sent again. Ask for a smaller step, or raise the limit"
+  "The error text for an answer that the output-token limit cut before any content.
+A format string for the limit.  Worded to miss
+`efrit-reconnect-transient-p': the model spent the whole limit and
+produced nothing to keep, so a second try costs the same and brings
+the same.")
+
 (defconst efrit-loop-empty-response-limit 3
   "Consecutive empty responses to one session's request before the turn ends.
 The first two are retried as failures in transit (a gateway that drops
@@ -380,7 +388,9 @@ Returns non-nil when the request went out again."
 A failure in transit is handed to efrit-reconnect, which retries the
 same request after a pause and asks the user when its budget is spent;
 the turn's work stays in the session.  Other errors end the turn.  An
-empty response counts as a failure in transit (0.33.0)."
+empty response counts as a failure in transit (0.33.0), except one
+that stopped at the output-token limit: that answer ends the turn
+\(`efrit-loop-empty-cut-answer-error')."
   (funcall (efrit-loop-adapter-api-call-fn adapter)
      session
      messages
@@ -399,6 +409,16 @@ empty response counts as a failure in transit (0.33.0)."
                       (efrit-loop-adapter-name adapter) session-id)
            (efrit-loop--forget-empty-responses session-id)
            (setq error efrit-loop-refusal-error response nil))
+          ;; Before the empty test: an answer with nothing in it that
+          ;; stopped at the output-token limit did arrive.  The model
+          ;; used the whole limit, and the same request does so again.
+          ((and (not error) (efrit-loop--empty-response-p response)
+                (equal (efrit-response-stop-reason response) "max_tokens"))
+           (efrit-log 'warn "%s %s: answer cut at max_tokens (%s) with no text and no tool call; not sent again, the turn ends"
+                      (efrit-loop-adapter-name adapter) session-id efrit-default-max-tokens)
+           (efrit-loop--forget-empty-responses session-id)
+           (setq error (format efrit-loop-empty-cut-answer-error efrit-default-max-tokens)
+                 response nil))
           ((and (not error) (efrit-loop--empty-response-p response))
            (if (efrit-loop--note-empty-response session-id)
                ;; the same request answered empty again: ending the turn
