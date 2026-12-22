@@ -494,6 +494,7 @@ mean to answer use `efrit-live-answer', never this."
 
 (defvar efrit-deferred-options)
 (defvar efrit-limits-ask)
+(defvar efrit-limits-reviewer-raise-levels)
 (defvar efrit-guard-min-calls)
 (defvar efrit-guard-errors)
 (declare-function efrit-limits-set "efrit-limits" (name value scope &optional root))
@@ -678,7 +679,10 @@ live, step 1.2d), and nothing defers."
 (efrit-live-defstep "1.5a" solo "look-back: at the cap the model looks back with no tools and the turn ends with that answer"
   (require 'efrit-limits)
   (efrit-live-set-level 'verify)
-  (let ((efrit-limits-ask nil))
+  (let ((efrit-limits-ask nil)
+        ;; the step is about a look-back that ends the turn; at level
+        ;; verify the reviewer would judge it and could let the turn go on
+        (efrit-limits-reviewer-raise-levels nil))
     (efrit-limits-set 'max-iterations 3 'session (efrit-live-project))
     (unwind-protect
         (let ((ev (efrit-live-turn "List the files under /usr/share, one directory per tool call, at least five calls, and only then summarize.")))

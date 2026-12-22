@@ -65,6 +65,21 @@ nil restores the old behaviour: the turn ends at the cap."
   :type 'integer
   :group 'efrit-limits)
 
+(defcustom efrit-limits-reviewer-raise-levels '(verify auto YOLO)
+  "Approval levels at which the reviewer decides a raise of the API-call limit.
+When a session at one of these levels reaches the limit of API calls
+for one turn, no question opens.  The model writes a look-back that
+says what is done, what is left and how many more calls it asks for
+\(efrit-lookback).  The reviewer's model reads the task, the facts
+that efrit counted and the look-back, and lets the turn go on or ends
+it there.  It can let one turn go on `efrit-lookback-max-continues'
+times.  After that the limit asks the user.
+
+The default leaves the question to level manual.  Remove a level to
+get the question back there.  nil asks at every level."
+  :type '(set (const manual) (const verify) (const auto) (const YOLO))
+  :group 'efrit-limits)
+
 (defcustom efrit-limits-time-auto-raise-levels '(verify auto YOLO)
   "Approval levels at which the working-seconds limit is raised without asking.
 When a session at one of these levels reaches `efrit-session-timeout',
@@ -538,6 +553,16 @@ session has no level of its own and is asked."
        (efrit-limits-asks-p)
        (efrit-approval--session)
        (memq (efrit-approval-level) efrit-limits-time-auto-raise-levels)
+       t))
+
+(defun efrit-limits-reviewer-raise-p (name)
+  "Non-nil when limit NAME, reached now, goes to the reviewer and opens no question.
+True for the limit of API calls when the session whose code runs is at
+a level in `efrit-limits-reviewer-raise-levels'.  Code that runs
+outside any session has no level and is asked."
+  (and (eq name 'max-iterations)
+       (efrit-approval--session)
+       (memq (efrit-approval-level) efrit-limits-reviewer-raise-levels)
        t))
 
 (defun efrit-limits--apply-answer (answer &optional unasked)

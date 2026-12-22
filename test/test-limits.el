@@ -107,7 +107,10 @@
 
 (defmacro test-limits--with-loop (responses &rest body)
   (declare (indent 1))
-  `(let ((test-responses ,responses) (efrit-review-enabled nil))
+  `(let ((test-responses ,responses) (efrit-review-enabled nil)
+         ;; these tests are about the limit question; with the reviewer
+         ;; deciding, a look-back and an unstubbed judge request follow
+         (efrit-limits-reviewer-raise-levels nil))
      (cl-letf (((symbol-function 'efrit-repl-loop--api-call)
                 (lambda (_s _m cb)
                   (let ((r (pop test-responses)))

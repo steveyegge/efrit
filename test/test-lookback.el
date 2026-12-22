@@ -34,7 +34,9 @@ it offered tools are kept in `prompts' and `tooled'."
   `(let ((test-responses ,responses) (efrit-review-enabled nil) (efrit-limits-ask nil)
          ;; the tests set the plain option of the loop, not the limit of a level
          (efrit-limits-max-iterations-by-level nil)
-         (prompts nil) (tooled nil) (judged 0))
+         ;; the reviewer decides a raise only where a test says so
+         (efrit-limits-reviewer-raise-levels nil)
+         (prompts nil) (tooled nil) (judged 0) (judge-models nil) (judge-prompts nil))
      (cl-letf (((symbol-function 'efrit-repl-loop--api-call)
                 (lambda (session _messages callback)
                   (let ((id (efrit-repl-session-id session)))
@@ -43,8 +45,10 @@ it offered tools are kept in `prompts' and `tooled'."
                   (let ((r (pop test-responses)))
                     (if r (funcall callback r nil) (funcall callback nil "queue empty")))))
                ((symbol-function 'efrit-ask-once)
-                (lambda (_prompt callback &rest _)
+                (lambda (prompt callback &rest keys)
                   (cl-incf judged)
+                  (push prompt judge-prompts)
+                  (push (plist-get keys :model) judge-models)
                   (let ((text (funcall ,judge)))
                     (if text (funcall callback text nil) (funcall callback nil "boom")))
                   nil))
@@ -204,6 +208,92 @@ judge decides at most `efrit-lookback-max-continues' times."
         (should (= 1 frames)))
       ;; a framed message is not the user's request, for the reviewer
       (should (equal "go" (efrit-review-user-intent (efrit-repl-session-api-messages session)))))))
+
+(ert-deftest test-lookback-reviewer-decides-a-raise-at-a-listed-level ()
+  "At a level in `efrit-limits-reviewer-raise-levels' the look-back at
+the limit is the proposal, and the reviewer's model judges it with a
+person there too.  No limit question opens.  CONTINUE lets the turn go
+on for the calls that the look-back asks for."
+  (let ((efrit-repl-loop-max-iterations 1)
+        (session (efrit-repl-session-create)) (reason nil) (asked 0))
+    (efrit-approval-set 'verify session)
+    (efrit-session-set-review-model "reviewer-model" session)
+    (test-lookback--with-loop
+        (list (test-lookback--response (vector (test-lookback--use 1)) "tool_use")
+              (test-lookback--response
+               (vector (test-lookback--text "Status: continue\nMore calls: 2\nNext: b.el.")) "end_turn")
+              (test-lookback--response (vector (test-lookback--use 2)) "tool_use")
+              (test-lookback--response (vector (test-lookback--text "done")) "end_turn"))
+        (lambda () "CONTINUE\nthe plan is sound")
+      (let ((efrit-limits-reviewer-raise-levels '(verify))
+            (efrit-limits-ask t) (noninteractive nil))
+        (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
+                  ((symbol-function 'efrit-limits--ask-in-echo-area)
+                   (lambda () (cl-incf asked) nil)))
+          (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))))
+      (message "reason %S, limit questions %d, judged %d by %S, requests %d"
+               reason asked judged judge-models (length prompts))
+      (should (equal reason "end_turn"))
+      (should (= 0 asked))
+      (should (= 1 judged))
+      (should (equal '("reviewer-model") judge-models))
+      (should (= 4 (length prompts)))
+      ;; the look-back request tells the model how to ask
+      (should (string-match-p "More calls: N" (nth 1 (reverse prompts))))
+      ;; the judge reads how many calls its CONTINUE gives
+      (should (string-match-p "CONTINUE gives the agent 2 more API calls" (car judge-prompts)))
+      (should (equal "done" (efrit-repl-session-last-answer session))))))
+
+(ert-deftest test-lookback-granted-calls-follow-the-look-back-under-a-cap ()
+  "The line \"More calls: N\" of a look-back names the raise.  The raise
+is at least 1 and at most the default limit of the session.  A
+look-back with no number gets `efrit-limits-continue-step'.  The
+request says \"More calls\" only when the reviewer decides."
+  (let ((id "lookback-granted-test") (efrit-limits-continue-step 50))
+    (unwind-protect
+        (progn
+          (should (= 12 (efrit-lookback-requested-calls "Done: a.\nMore calls: 12\nNext: b.")))
+          (should (= 7 (efrit-lookback-requested-calls "**More calls:** 7")))
+          (should-not (efrit-lookback-requested-calls "many more calls are needed"))
+          (pcase-dolist (`(,text ,default ,granted)
+                         '(("More calls: 12" 1000 12) ("More calls: 9000" 1000 1000)
+                           ("More calls: 0" 1000 1) ("no number" 1000 50)
+                           ("More calls: 80" 10 50)))
+            (efrit-lookback-reset id)
+            (efrit-lookback-note-answer id (concat "Status: continue\n" text))
+            (ert-info ((format "%S with default limit %d" text default))
+              (should (= granted (efrit-lookback-granted-calls id default)))))
+          (efrit-lookback-reset id)
+          (efrit-lookback-begin id "the task")
+          (let ((efrit-limits-reviewer-raise-levels nil))
+            (should-not (string-match-p "More calls" (efrit-lookback-prompt-section id)))))
+      (efrit-lookback-reset id))))
+
+(ert-deftest test-lookback-reviewer-raises-are-counted-then-the-limit-asks ()
+  "The reviewer lets one turn go on `efrit-lookback-max-continues' times.
+At the next limit the question opens, as at level manual."
+  (let ((efrit-repl-loop-max-iterations 1) (efrit-lookback-max-continues 1)
+        (session (efrit-repl-session-create)) (reason nil) (asked 0))
+    (efrit-approval-set 'verify session)
+    (test-lookback--with-loop
+        (list (test-lookback--response (vector (test-lookback--use 1)) "tool_use")
+              (test-lookback--response (vector (test-lookback--text "Status: continue\nMore calls: 1")) "end_turn")
+              (test-lookback--response (vector (test-lookback--use 2)) "tool_use")
+              (test-lookback--response (vector (test-lookback--text "Status: continue\nMore calls: 1")) "end_turn")
+              (test-lookback--response (vector (test-lookback--text "unreached")) "end_turn"))
+        (lambda () "CONTINUE\nfine")
+      (let ((efrit-limits-reviewer-raise-levels '(verify))
+            (efrit-limits-ask t) (noninteractive nil))
+        (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
+                  ((symbol-function 'efrit-limits--ask-in-echo-area)
+                   (lambda () (cl-incf asked) nil)))
+          (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))))
+      (message "reason %S, limit questions %d, judged %d, requests %d"
+               reason asked judged (length prompts))
+      (should (= 1 judged))
+      (should (= 1 asked))
+      (should (= 4 (length prompts)))
+      (should (equal reason "end_turn")))))
 
 (ert-deftest test-lookback-judge-failure-ends-the-turn ()
   "A failed judge request ends the turn with the look-back as the

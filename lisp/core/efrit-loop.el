@@ -579,6 +579,10 @@ prompt: the limit is still reached when the iteration runs again."
      ((eq (gethash session-id efrit-loop--limits-stopped) name)
       (remhash session-id efrit-loop--limits-stopped)
       nil)
+     ;; the reviewer decides: no question, the look-back that follows
+     ;; is the proposal (`efrit-loop--handle-look-back')
+     ((and (eq name 'max-iterations) (efrit-lookback-reviewer-decides-p session-id))
+      nil)
      ((and (efrit-limits-asks-p)
            (efrit-prompt-held-by-other-p)
            ;; a raise made without asking needs no menu and no pause
@@ -1026,7 +1030,10 @@ by one step."
                         (used (or (nth 2 (gethash session-id (efrit-loop-adapter-state-hash adapter))) 0)))
                     ;; one step more, this turn only; the next cap asks
                     ;; (or judges) again
-                    (efrit-limits-set 'max-iterations (+ used efrit-limits-continue-step) 'once
+                    (efrit-limits-set 'max-iterations
+                                      (+ used (efrit-lookback-granted-calls
+                                               session-id (car (efrit-limits-default 'max-iterations))))
+                                      'once
                                       (efrit-limits-project-root))
                     (funcall (efrit-loop-adapter-add-tool-results-fn adapter) session
                              (list `((type . "text") (text . ,note))))
