@@ -378,6 +378,12 @@
     ;; item resolves to nothing when no question has that option.
     (dolist (n (number-sequence 1 9))
       (define-key map (kbd (number-to-string n)) (efrit-agent-input--option-item n)))
+    ;; With a question pending, a typed key in the transcript starts a
+    ;; typed answer in the input.  The filter gives nothing elsewhere,
+    ;; so `self-insert-command' is itself in the input region.
+    (define-key map [remap self-insert-command]
+                '(menu-item "" efrit-agent-input-type-answer
+                            :filter efrit-agent-input--type-answer-filter))
 
     map)
   "Keymap for `efrit-agent-mode'.")
@@ -1473,6 +1479,7 @@ Uses incremental update - does not trigger full re-render."
       (with-current-buffer buffer
         ;; Store for keyboard shortcut handling
         (setq efrit-agent--pending-question-multi (and multi t))
+        (setq efrit-agent--typed-answer-started nil)
         (setq efrit-agent--pending-question
               (list question options (format-time-string "%Y-%m-%dT%H:%M:%S%z")))
         (setq efrit-agent--status 'waiting)

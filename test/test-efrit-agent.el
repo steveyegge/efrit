@@ -468,6 +468,51 @@ is part of a typed answer: \"do 2 first\" answered with option 2 at the
         (test-efrit-agent--press "2")
         (should (equal '("b") sent))))))
 
+(defun test-efrit-agent--type-key (key)
+  "Type KEY as the command loop does: its command runs with KEY as the last event."
+  (let ((last-command-event (aref (kbd key) 0)))
+    (call-interactively (key-binding (kbd key)))
+    (efrit-agent--maybe-enable-input-mode)))
+
+(ert-deftest test-efrit-agent-first-other-key-starts-a-typed-answer ()
+  "A key that is not an option digit starts a typed answer, from the
+transcript too.  From then on a digit is text, an erased input
+included, until the next question.  On 2026-12-20 tzz pressed t and
+then typed \"2 but ...\": option 2 was sent at the digit."
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'efrit-agent--repl-send)
+                 (lambda (input &optional _api) (push input sent) t)))
+        (test-efrit-agent--ask "Which?" '("a" "b" "c"))
+        (goto-char (point-min))
+        (efrit-agent--maybe-enable-input-mode)
+        (should-not efrit-agent-input-mode)
+        (test-efrit-agent--type-key "t")
+        (message "after t: point in input %S, input %S, key 2 runs %S"
+                 (efrit-agent--in-input-region-p) (efrit-agent--get-input) (key-binding (kbd "2")))
+        (should (efrit-agent--in-input-region-p))
+        (should (equal "t" (efrit-agent--get-input)))
+        (efrit-agent--clear-input)
+        (should (eq 'self-insert-command (key-binding (kbd "2"))))
+        (dolist (key '("2" "SPC" "b" "u" "t"))
+          (test-efrit-agent--type-key key))
+        (should-not sent)
+        (should (equal "2 but" (efrit-agent--get-input)))
+        ;; from the transcript a digit is text now, and is not lost
+        (goto-char (point-min))
+        (efrit-agent--maybe-enable-input-mode)
+        (test-efrit-agent--type-key "3")
+        (should-not sent)
+        (should (equal "2 but3" (efrit-agent--get-input)))
+        (test-efrit-agent--press "RET")
+        (should (equal '("2 but3") sent))
+        ;; the next question starts with the digits as option keys
+        (test-efrit-agent--ask "And now?" '("x" "y"))
+        (test-efrit-agent--press "2")
+        (should (equal "y" (car sent)))))))
+
 (defvar transient--prefix)
 
 (ert-deftest test-efrit-agent-return-is-free-for-an-open-transient-menu ()

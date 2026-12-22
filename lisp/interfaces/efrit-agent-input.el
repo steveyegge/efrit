@@ -374,12 +374,41 @@ Returns nil if no options or N is out of range."
 
 (defun efrit-agent-input--option-available-p (n)
   "Non-nil when the digit N is the key of option N of a pending question.
-That holds while the input is empty.  With text in the input the
+That holds while the input is empty and no typed answer was started
+\(`efrit-agent--typed-answer-started').  With text in the input the
 digit is part of a typed answer: \"do 2 first\" must not answer with
 option 2 at the \"2\"."
   (and (eq efrit-agent--status 'waiting)
        (> (length (cadr efrit-agent--pending-question)) (1- n))
+       (not efrit-agent--typed-answer-started)
        (efrit-agent--input-empty-p)))
+
+(defun efrit-agent--note-typed-answer ()
+  "Record that the input holds text while a question is pending.
+Called after each command.  The record stays when the input is erased."
+  (when (and efrit-agent--pending-question
+             (eq efrit-agent--status 'waiting)
+             (not efrit-agent--typed-answer-started)
+             (not (efrit-agent--input-empty-p)))
+    (setq efrit-agent--typed-answer-started t)))
+
+(defun efrit-agent-input--type-answer-filter (cmd)
+  "CMD while a question is pending and point is outside the input, else nil.
+Nil leaves the key to `self-insert-command'."
+  (and efrit-agent--pending-question
+       (eq efrit-agent--status 'waiting)
+       (not (efrit-agent--in-input-region-p))
+       cmd))
+
+(defun efrit-agent-input-type-answer ()
+  "Start a typed answer to the pending question from the transcript.
+Point goes to the end of the input and the typed key is inserted
+there.  The transcript is read-only: without this the key was lost
+with \"Text is read-only\", and the digit after it took an option."
+  (interactive)
+  (goto-char (point-max))
+  (setq this-command 'self-insert-command)
+  (call-interactively #'self-insert-command))
 
 (defun efrit-agent-input-select-option (n)
   "Answer the pending question with its option N.
@@ -1720,7 +1749,10 @@ Called after sending input to exit history navigation mode."
 
 (defun efrit-agent--maybe-enable-input-mode ()
   "Enable or disable input mode based on point position.
-Called from `post-command-hook'."
+Called from `post-command-hook'.  Also records a typed answer to a
+pending question (`efrit-agent--note-typed-answer'): the hook is in
+every live agent buffer, so the record works after a reload too."
+  (efrit-agent--note-typed-answer)
   (if (efrit-agent--in-input-region-p)
       (unless efrit-agent-input-mode
         (efrit-agent-input-mode 1))

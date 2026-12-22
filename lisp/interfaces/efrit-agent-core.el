@@ -239,6 +239,11 @@ Shown in the status line and header-line when status is `failed'.")
 Format: (question options timestamp) or nil.")
 (defvar-local efrit-agent--pending-question-multi nil
   "Non-nil when the pending question takes several answers (toggles + RET).")
+(defvar-local efrit-agent--typed-answer-started nil
+  "Non-nil once the user typed text as the answer to the pending question.
+From then on a digit is text and not the key of an option, also after
+the input is erased: \"t\", erase, \"2 but ...\" answered with option 2
+at the digit.  `efrit-agent-show-question' clears it for each question.")
 
 (defvar-local efrit-agent--input-text ""
   "Current text in the input area.")
