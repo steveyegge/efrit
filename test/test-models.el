@@ -138,21 +138,21 @@ vendor word, and the menu goes to submenus above the flat maximum
         (should (member "refresh" keys))
         ;; recents first, most recent on top, under their own keys;
         ;; then the aliases under their label; then the models
-        (should (equal '("recent:gpt-2" "recent:claude-2" "sep-recent"
-                         "aliases-label" "fast" "smart" "sep-aliases")
+        (should (equal '("model:recent:gpt-2" "model:recent:claude-2" "sep-recent"
+                         "aliases-label" "model:fast" "model:smart" "sep-aliases")
                        (seq-take keys 7)))
         ;; the label does nothing and is greyed out
         (should (eq 'ignore (lookup-key flat [aliases-label])))
         (should (eq nil (plist-get (nthcdr 3 (cdr (assq 'aliases-label (cdr flat)))) :enable)))
         ;; the rest in name order, without the recents and the aliases
-        (should (equal '("azure/x" "claude-1" "gpt-1")
-                       (cl-remove-if (lambda (k) (or (string-prefix-p "recent:" k) (string-prefix-p "sep-" k)
-                                                     (member k '("default" "other" "refresh" "aliases-label" "fast" "smart"))))
+        (should (equal '("model:azure/x" "model:claude-1" "model:gpt-1")
+                       (cl-remove-if (lambda (k) (or (string-prefix-p "model:recent:" k) (string-prefix-p "sep-" k)
+                                                     (member k '("default" "other" "refresh" "aliases-label" "model:fast" "model:smart"))))
                                      keys))))
       (let* ((grouped (let ((efrit-models-menu-flat-max 2)) (efrit-agent-settings--model-menu)))
              (keys (funcall names grouped)))
-        (should (equal '("recent:gpt-2" "recent:claude-2" "sep-recent"
-                         "aliases-label" "fast" "smart" "sep-aliases")
+        (should (equal '("model:recent:gpt-2" "model:recent:claude-2" "sep-recent"
+                         "aliases-label" "model:fast" "model:smart" "sep-aliases")
                        (seq-take keys 7)))
         ;; aliases never form a family
         (should-not (member "group-smart" keys))
@@ -160,13 +160,13 @@ vendor word, and the menu goes to submenus above the flat maximum
         ;; "x", alone, so the model itself, in the same list); a recent
         ;; model stays in its family, so choosing one never moves a family
         (should-not (member "group-x" keys))
-        (should (equal '("group-claude" "group-gpt" "azure/x" "sep-tail")
+        (should (equal '("group-claude" "group-gpt" "model:azure/x" "sep-tail")
                        (seq-take (seq-drop keys 7) 4)))
-        (should-not (member "gpt-2" keys))
+        (should-not (member "model:gpt-2" keys))
         ;; the submenu holds the models
         ;; `lookup-key' resolves a menu-item binding to its submenu keymap
         (let ((sub (lookup-key grouped [group-gpt])))
           (should (keymapp sub))
-          (should (lookup-key sub [gpt-1]))
-          (should (lookup-key sub [gpt-2]))
-          (should (lookup-key grouped [group-claude claude-2])))))))
+          (should (lookup-key sub [model:gpt-1]))
+          (should (lookup-key sub [model:gpt-2]))
+          (should (lookup-key grouped [group-claude model:claude-2])))))))
