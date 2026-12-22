@@ -492,8 +492,9 @@ Key bindings:
   "RET: CMD (send) in the input region; nil elsewhere, so the major
 mode's RET (`efrit-agent-toggle-expand') is what runs.  Sending
 while a turn runs queues or steers (`efrit-agent-busy-submit-default-function');
-M-RET does the other one.  S-RET and C-j insert a newline."
-  (and (efrit-agent--in-input-region-p) cmd))
+M-RET does the other one.  S-RET and C-j insert a newline.  Nil also
+while a transient menu is up (`efrit-agent--input-takes-return-p')."
+  (and (efrit-agent--input-takes-return-p) cmd))
 
 (define-obsolete-function-alias 'efrit-agent-input-send-or-newline
   #'efrit-agent-input-send "0.12.12"

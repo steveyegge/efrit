@@ -866,9 +866,10 @@ user-input request takes the text as its answer."
          (message "efrit-t3: interrupting"))))))
 
 (defun efrit-t3--ret-filter (cmd)
-  "RET in a thread buffer: CMD in the input region, else nil (the row toggle)."
-  (and (fboundp 'efrit-agent--in-input-region-p)
-       (funcall 'efrit-agent--in-input-region-p)
+  "RET in a thread buffer: CMD in the input region, else nil (the row toggle).
+Nil also while a transient menu is up (`efrit-agent--input-takes-return-p')."
+  (and (fboundp 'efrit-agent--input-takes-return-p)
+       (funcall 'efrit-agent--input-takes-return-p)
        cmd))
 
 (defvar efrit-t3-thread-mode-map

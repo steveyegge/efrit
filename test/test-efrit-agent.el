@@ -468,6 +468,33 @@ is part of a typed answer: \"do 2 first\" answered with option 2 at the
         (test-efrit-agent--press "2")
         (should (equal '("b") sent))))))
 
+(defvar transient--prefix)
+
+(ert-deftest test-efrit-agent-return-is-free-for-an-open-transient-menu ()
+  "While a transient menu is up, the input keymap binds neither <return>
+nor RET.  Emacs translates an unbound <return> to RET, and the RET
+suffix of the menu runs.  With <return> bound to the send command the
+menu refused the key: \"Unbound suffix: `<return>'
+[efrit-agent-input-send]\" (2026-12-18)."
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (goto-char (point-max))
+    (efrit-agent--maybe-enable-input-mode)
+    (should efrit-agent-input-mode)
+    (should (eq 'efrit-agent-input-send (key-binding [return])))
+    (should (eq 'efrit-agent-input-send (key-binding (kbd "RET"))))
+    (unwind-protect
+        (let ((transient--prefix 'a-menu))
+          (message "with a menu up: <return> %S, RET %S"
+                   (key-binding [return]) (key-binding (kbd "RET")))
+          (should-not (key-binding [return]))
+          (should-not (eq 'efrit-agent-input-send (key-binding (kbd "RET")))))
+      ;; the agent buffer is shared by the tests of this file: leave it
+      ;; as the conversation, where the major mode's keys apply
+      (goto-char (point-min))
+      (efrit-agent--maybe-enable-input-mode))))
+
 (ert-deftest test-efrit-agent-fold-history-folds-earlier-turns ()
   "A buffer with several finished turns and no folds (a transcript from
 before the fold, or across a reload) gets one fold per earlier turn

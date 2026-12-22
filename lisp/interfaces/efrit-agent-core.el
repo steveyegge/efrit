@@ -490,6 +490,15 @@ Deletes from input-start marker to end of buffer."
        (marker-position efrit-agent--input-start)
        (>= (point) efrit-agent--input-start)))
 
+(defun efrit-agent--input-takes-return-p ()
+  "Non-nil when RET and <return> in this buffer send the input.
+Point is in the input region and no transient menu is up.  A keymap
+that binds <return> while a menu is up hides the RET suffix of the
+menu: Emacs translates <return> to RET only when <return> has no
+binding, and the menu refuses the key as an unbound suffix."
+  (and (efrit-agent--in-input-region-p)
+       (not (bound-and-true-p transient--prefix))))
+
 ;;; Turns
 
 (defun efrit-agent-turn-starts (&optional end)
