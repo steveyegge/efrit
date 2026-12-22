@@ -66,12 +66,72 @@ last-answer gives only the sign-off.  Before the mark nothing counts."
       (should (equal "the analysis\n\nClock closed." (efrit-repl-session-turn-text session mark)))
       (should (equal "a1\n\nthe analysis\n\nClock closed." (efrit-repl-session-turn-text session 0))))))
 
+(ert-deftest test-repl-session-full-context-is-compressed-to-half ()
+  "A request over the budget is elided to `efrit-repl-context-compress-to'
+of its size, not only until it fits.  The oldest tool results go, the
+newest stay.  A request under the budget is left alone.  With an
+elision only down to the budget, a long session elided a little before
+every request."
+  (let ((session (efrit-repl-session-create))
+        (efrit-repl-context-compress-to 0.5)
+        (efrit-repl-context-budget 1000))
+    (dotimes (n 10)
+      (test-repl-session--tool-round session (format "t%d" n) (make-string 350 ?r)))
+    (efrit-repl-session-add-user-message session "the current question")
+    (cl-letf (((symbol-function 'efrit-publish) #'ignore))
+      (let* ((size (lambda ()
+                     (efrit-repl-session--tokens
+                      session (efrit-repl-session--chars
+                               (efrit-repl-session--sent-messages session)))))
+             (before (funcall size))
+             (changed (efrit-repl-session-fit-context session))
+             (after (funcall size))
+             (results (cl-loop for m in (efrit-repl-session-api-messages session)
+                               when (efrit-repl-session-tool-result-message-p m)
+                               collect (alist-get 'content (aref (alist-get 'content m) 0)))))
+        (message "before %d tokens, after %d, %d bodies elided" before after changed)
+        (should (> before 1000))
+        (should (<= after (* 0.5 before)))
+        (should (string-prefix-p "[elided: " (car results)))
+        (should (equal (make-string 350 ?r) (car (last results))))
+        ;; under the budget: nothing more is elided
+        (should (= 0 (efrit-repl-session-fit-context session)))))))
+
+(ert-deftest test-repl-session-compression-halves-the-message-text ()
+  "The fraction applies to the text of the messages, not to the counted size.
+The count holds a part that no elision removes: the system prompt, the
+tools, and the tokens that the estimate missed.  A fraction of the
+count asked for more than the messages hold, and every old body went."
+  (let ((session (efrit-repl-session-create))
+        (efrit-repl-context-compress-to 0.5)
+        (efrit-repl-context-budget 1900))
+    (dotimes (n 10)
+      (test-repl-session--tool-round session (format "t%d" n) (make-string 350 ?r)))
+    (efrit-repl-session-add-user-message session "the current question")
+    ;; the API counted 900 tokens more than the estimate of 1063
+    (setf (efrit-repl-session-context-offset session) 900)
+    (cl-letf (((symbol-function 'efrit-publish) #'ignore))
+      (let* ((chars (lambda ()
+                      (efrit-repl-session--chars (efrit-repl-session--sent-messages session))))
+             (before (funcall chars))
+             (changed (efrit-repl-session-fit-context session))
+             (after (funcall chars))
+             (results (cl-loop for m in (efrit-repl-session-api-messages session)
+                               when (efrit-repl-session-tool-result-message-p m)
+                               collect (alist-get 'content (aref (alist-get 'content m) 0)))))
+        (message "before %d characters, after %d, %d of 10 bodies elided" before after changed)
+        (should (<= after (* 0.5 before)))
+        (should (< changed 10))
+        (should (equal (make-string 350 ?r) (car (last results))))))))
+
 (ert-deftest test-repl-session-fit-context-elides-oldest-tool-results-first ()
   "Over the budget, the oldest tool results are elided first, then the
 oldest user messages; assistant messages and the last user message are
 kept; a note is published; the elision persists in the history."
   (let ((session (efrit-repl-session-create))
         (efrit-repl-context-budget 200)   ; tokens: 700 chars at 3.5/token
+        ;; this test counts the elisions that make the request fit
+        (efrit-repl-context-compress-to nil)
         (notes nil))
     (efrit-repl-session-add-user-message session (make-string 300 ?u))
     (test-repl-session--tool-round session "t1" (make-string 300 ?r))
@@ -147,6 +207,7 @@ characters alone was 584,516 tokens for a request that the API counted
 at 1,004,049 (2026-12-18): the history was token-dense tool results,
 and the system prompt and the tools were not in the estimate."
   (let ((session (efrit-repl-session-create))
+        (efrit-repl-context-compress-to nil)
         (efrit-repl-context-budget 1000))
     (efrit-repl-session-add-user-message session "q")
     (dotimes (i 3)
@@ -177,7 +238,8 @@ and the system prompt and the tools were not in the estimate."
   "A response that reports fewer input tokens than the guard's estimate
 does not lower the count.  A gateway that reports only the uncached
 part of the input would otherwise switch the guard off."
-  (let ((session (efrit-repl-session-create)))
+  (let ((session (efrit-repl-session-create))
+        (efrit-repl-context-compress-to nil))
     (efrit-repl-session-add-user-message session "q")
     (dotimes (i 3)
       (test-repl-session--tool-round session (format "t%d" i) (make-string 700 ?r)))
@@ -202,6 +264,7 @@ Counted, they made the guard elide when the request fitted, and the
 first elisions went to messages that no request carried (2026-12-18:
 65 of 296 stored messages)."
   (let ((session (efrit-repl-session-create))
+        (efrit-repl-context-compress-to nil)
         (efrit-repl-max-history 2))
     (cl-letf (((symbol-function 'efrit-publish) #'ignore))
       (efrit-repl-session-add-user-message session "q1")
@@ -236,7 +299,8 @@ less the headroom, whatever its own estimate and window setting say."
         (efrit-repl-context-budget nil)
         (efrit-repl-context-headroom 0.15)
         (efrit-usage-context-window 1000000)
-        (efrit-usage-context-windows nil))
+        (efrit-usage-context-windows nil)
+        (efrit-repl-context-compress-to nil))
     (cl-letf (((symbol-function 'efrit-publish) #'ignore))
       (efrit-repl-session-add-user-message session "q")
       (dotimes (i 3)

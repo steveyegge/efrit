@@ -55,7 +55,8 @@ Older turns are compressed/summarized when this limit is exceeded."
 The size of a request is the input count that a response reported,
 corrected by an estimate from characters for what changed after it.
 When the size is over this budget the oldest tool results are
-elided, then the oldest user messages, until it fits.  Assistant
+elided, then the oldest user messages, down to
+`efrit-repl-context-compress-to' of that size.  Assistant
 messages stay.  nil means `efrit-usage-window' less
 `efrit-repl-context-headroom'."
   :type '(choice (const :tag "From efrit-usage-context-window" nil) integer)
@@ -66,6 +67,23 @@ messages stay.  nil means `efrit-usage-window' less
 The answer needs room, and the messages added after the last measured
 request are counted by an estimate that can be low."
   :type 'number
+  :group 'efrit-repl)
+
+(defcustom efrit-repl-context-compress-to 0.5
+  "Fraction of its message text that a request over the context budget keeps.
+A request that is over the budget (`efrit-repl-session-context-budget')
+loses old tool results, then old user messages, until the text of its
+messages is this fraction of its size.  The system prompt and the
+tools are in every request and are not part of the fraction, so the
+whole request shrinks by less.  Assistant messages and the last
+message stay, so the result can be larger.
+
+The default of 0.5 gives a long session room for many requests before
+the next elision.  Each elision changes the start of the history, and
+the prompt cache of the API holds only an unchanged start, so an
+elision before every request also loses the cache every time.  nil
+elides only until the request fits the budget."
+  :type '(choice (const :tag "Only until the request fits" nil) number)
   :group 'efrit-repl)
 
 (defcustom efrit-repl-steering-frame
@@ -809,8 +827,27 @@ Returns (NEW-MSG . CHARS-SAVED); NEW-MSG is MSG itself when nothing changed."
           (cons copy saved))
       (cons msg 0))))
 
+(defun efrit-repl-session--compress-target (session chars budget)
+  "The size in tokens that a request of SESSION is elided down to.
+CHARS is the length of the messages of the request.  BUDGET when the
+request fits it.  For a request over BUDGET, the fraction
+`efrit-repl-context-compress-to' applies to the text of the messages.
+The rest of the count stays whole: the system prompt, the tools and
+the tokens that the estimate missed are in every request, and no
+elision removes them.  A fraction of the whole count asked for more
+than the messages hold, and every old body was elided.  The result is
+never more than BUDGET."
+  (let* ((estimate (efrit-repl-session--estimate-tokens chars))
+         (tokens (efrit-repl-session--tokens session chars)))
+    (if (and efrit-repl-context-compress-to (> tokens budget))
+        (min budget
+             (+ (- tokens estimate)
+                (floor (* estimate efrit-repl-context-compress-to))))
+      budget)))
+
 (defun efrit-repl-session--elide-to-budget (session budget)
-  "Elide old message bodies of SESSION until its request is BUDGET tokens or less.
+  "Elide old message bodies of SESSION when its request is over BUDGET tokens.
+The request is elided down to `efrit-repl-session--compress-target'.
 Only the messages that a request carries are counted and changed
 \(`efrit-repl-session--sent-messages').  Oldest tool results go first,
 then the oldest user messages; assistant messages and the last message
@@ -821,6 +858,7 @@ of the request before and after."
   (let* ((messages (efrit-repl-session--sent-messages session))
          (chars (efrit-repl-session--chars messages))
          (before (efrit-repl-session--tokens session chars))
+         (target (efrit-repl-session--compress-target session chars budget))
          (tokens before)
          (changed 0))
     (when (and (> tokens budget) (cdr messages))
@@ -838,7 +876,7 @@ of the request before and after."
                         (cl-incf changed)
                         (cl-decf chars saved)
                         (setq tokens (efrit-repl-session--tokens session chars))
-                        (when (<= tokens budget) (throw 'fits nil))))))
+                        (when (<= tokens target) (throw 'fits nil))))))
                 (setq cell (cdr cell))))))))
     ;; The estimate of the request that goes out next.  The input count
     ;; of its response is compared with it.

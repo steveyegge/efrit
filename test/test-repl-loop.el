@@ -535,6 +535,8 @@ same way, because it sent the same history (2026-12-18)."
         (efrit-repl-context-headroom 0.15)
         (efrit-usage-context-window 1000000)
         (efrit-usage-context-windows nil)
+        ;; this test counts the elisions that make the request fit
+        (efrit-repl-context-compress-to nil)
         (session (test-repl-loop--tool-heavy-session))
         (reason nil) (notes nil))
     (test-repl-loop--with-mocks
