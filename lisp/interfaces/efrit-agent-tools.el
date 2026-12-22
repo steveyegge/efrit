@@ -771,6 +771,8 @@ Diffs are syntax-highlighted if `efrit-agent-show-diff' is non-nil."
                  (propertize (cond
                               ((efrit-agent--deferred-result-p result)
                                "Waiting for you: nobody was here to allow it; the turn paused on this call.")
+                              ((string-search efrit-sandbox-explain-first result)
+                               "Not decided: you asked for the reason first; the model was told to explain and to ask again.")
                               ((string-search efrit-sandbox-refused-by-rule result)
                                "Refused by efrit's rules, without asking you; the model was told to continue without it.")
                               (t "You declined; the model was told to continue without it."))

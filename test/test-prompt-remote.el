@@ -164,11 +164,31 @@ who decided."
                   ((symbol-function 'run-at-time) (lambda (&rest _) nil))
                   ((symbol-function 'recursive-edit) (test-pr--peer-answers "session" "laptop")))
           (should (eq (efrit-sandbox-ui-prompt req) 'session)))
-        (should (equal offered '("once" "session" "project" "no" "deny-all" "abort")))
+        (should (equal offered '("once" "session" "project" "no" "explain" "deny-all" "abort")))
         (should (cl-some (lambda (n) (string-match-p "granted for this session.*— by laptop" n)) notes))
         ;; the menu's hook is gone and nothing is pending
         (should-not efrit-sandbox-ui--request)
         (should-not (memq #'efrit-sandbox-ui--exit-recursive-edit transient-post-exit-hook))))))
+
+(ert-deftest test-prompt-remote-sandbox-menu-explain-first ()
+  "The answer `explain' leaves the request undecided: the prompt returns
+nil, the request carries the explain-first mark, no standing answer is
+set for the turn, and the note says that the model explains first."
+  (skip-unless (require 'transient nil t))
+  (test-pr--isolated
+    (test-pr--in-project
+      (let ((req (efrit-sandbox-request-create :cap 'write :target root :tool "edit_file"))
+            (notes nil))
+        (cl-letf (((symbol-function 'efrit-sandbox-ui--note)
+                   (lambda (text &rest _) (push (substring-no-properties text) notes)))
+                  ((symbol-function 'efrit-sandbox-ui-use-menu-p) (lambda () t))
+                  ((symbol-function 'run-at-time) (lambda (&rest _) nil))
+                  ((symbol-function 'recursive-edit) (test-pr--peer-answers "explain" "laptop")))
+          (should-not (efrit-sandbox-ui-prompt req)))
+        (message "notes: %S" notes)
+        (should (efrit-sandbox-request-explain-first-p req))
+        (should-not (efrit-sandbox-turn-answer))
+        (should (cl-some (lambda (n) (string-match-p "explains first" n)) notes))))))
 
 (ert-deftest test-prompt-remote-sandbox-check-records-the-device-in-the-grant-history ()
   "Through `efrit-sandbox-check': a peer's session grant is recorded in
@@ -226,7 +246,7 @@ the grant history with the device label; the reviewer's words name it."
         (cl-letf (((symbol-function 'efrit-sandbox-request-once-only-p) (lambda (_) t))
                   ((symbol-function 'efrit-sandbox-request-exact-line-p) (lambda (_) t)))
           (let ((options (efrit-sandbox-ui--remote-options req)))
-            (should (equal (mapcar #'car options) '(once no deny-all abort)))
+            (should (equal (mapcar #'car options) '(once no explain deny-all abort)))
             (should (string-match-p "rm -rf build" (cdr (assq 'once options))))))))))
 
 ;;;; The limits menu

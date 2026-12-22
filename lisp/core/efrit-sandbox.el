@@ -457,7 +457,9 @@ came from an external agent.")
   ;; before allowing it; the tool runs the edited text instead
   edited
   ;; set by the prompt when the user refused with a reason: the words
-  ;; go to the model in the denial, so it learns what was wrong
+  ;; go to the model in the denial, so it learns what was wrong.  The
+  ;; symbol `explain-first' when the user wanted the model's reason
+  ;; before an answer (`efrit-sandbox-request-explain-first-p')
   feedback
   ;; non-nil when the user saw a prompt (or a standing N answered it):
   ;; a refusal without it is efrit's rule, and the denial says so
@@ -475,6 +477,21 @@ came from an external agent.")
   ;; eval, the full command line), for the prompt's edit and details
   ;; views; nil when the detail is the whole input
   input)
+
+;; "Explain first" is a value of the feedback slot, not a slot of its
+;; own.  A new slot changes the layout of the record.  A compiled file
+;; that inlined the constructor before the change makes short records,
+;; and the accessor of the new slot signals on them.
+
+(defun efrit-sandbox-request-explain-first-p (req)
+  "Non-nil when the user answered REQ with \"explain first\".
+The request is then undecided: the model gives its reason, makes the
+same request again, and the user is asked again."
+  (eq (efrit-sandbox-request-feedback req) 'explain-first))
+
+(defun efrit-sandbox-request-set-explain-first (req)
+  "Record on REQ that the user wants the model's reason before an answer."
+  (setf (efrit-sandbox-request-feedback req) 'explain-first))
 
 ;;; Per-turn state, per session
 ;;
@@ -1925,10 +1942,12 @@ The history is keyed on the canonical target, not the wider one the
 prompt offered.  `a' in the menu widens REQ's target to t and is
 recorded as t: a blanket answer must not count as an answer about the
 narrow pattern (the history keeps no key for t).  Nothing is recorded
-after a `q'.  The paired device that answered, when it was not this
-keyboard, goes with it (efrit-sync)."
+after a `q', or for a request the user left undecided (explain first).
+The paired device that answered, when it was not this keyboard, goes
+with it (efrit-sync)."
   (when (and (fboundp 'efrit-grant-history-record)
-             (not (eq (efrit-sandbox-turn-answer) 'abort)))
+             (not (eq (efrit-sandbox-turn-answer) 'abort))
+             (not (efrit-sandbox-request-explain-first-p req)))
     (ignore-errors
       (efrit-grant-history-record (efrit-sandbox-access-cap access)
                                   (if (eq (efrit-sandbox-request-target req) t)
@@ -1983,14 +2002,19 @@ the user's no; the denial says so."
   "Deny REQ, the request the user said no to or nobody could be asked about.  Does not return.
 Only a named target is remembered as refused for the turn: every
 eval_sexp asks with target t, and a no to one form is not a no to
-the next.  The signal carries REQ itself, with its asked flag, the
-suggested target and the user's words."
-  (pcase-let (((cl-struct efrit-sandbox-access cap canonical-target tool) access))
-    (efrit-log 'info "sandbox: denied %s %s (%s)" cap canonical-target tool)
-    (when (and (efrit-sandbox-request-asked req) (not (eq canonical-target t)))
+the next.  A request the user left undecided (explain first) is not
+remembered: the same request must reach the prompt again.  The signal
+carries REQ itself, with its asked flag, the suggested target and the
+user's words."
+  (pcase-let* (((cl-struct efrit-sandbox-access cap canonical-target tool) access)
+               (undecided (efrit-sandbox-request-explain-first-p req)))
+    (efrit-log 'info "sandbox: %s %s %s (%s)" (if undecided "left undecided, explain first:" "denied")
+               cap canonical-target tool)
+    (when (and (efrit-sandbox-request-asked req) (not undecided) (not (eq canonical-target t)))
       (efrit-sandbox--turn-set :refused (cons (cons cap canonical-target) (efrit-sandbox--turn-get :refused))))
     (when (fboundp 'efrit-publish)
-      (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,canonical-target) (:tool . ,tool))))
+      (efrit-publish 'sandbox-denied `((:cap . ,cap) (:target . ,canonical-target) (:tool . ,tool)
+                                       ,@(and undecided '((:explain-first . t))))))
     (signal 'efrit-sandbox-denied (list req))))
 
 (defun efrit-sandbox--ask-user (access)
@@ -2274,13 +2298,21 @@ render the row as a denial rather than a tool failure.")
 The agent buffer looks for it to say \"refused by a rule\" instead of
 \"You declined\": until 0.22.2 every refusal claimed the user's no.")
 
+(defconst efrit-sandbox-explain-first "The user wants the reason first and did not decide"
+  "What a tool result says when the user answered the prompt with \"explain first\".
+The agent buffer looks for it to show the call as undecided, not as
+declined.")
+
 (defun efrit-sandbox-denied-tool-result (req)
   "The tool_result text (after `efrit-sandbox-denied-prefix') for a denied REQ.
 Says what was refused and who refused it: the user at a prompt, or
 efrit's rules without one.  The turn continues: the model is told to
 go on without that access, not to retry it or route around it.  When
 the user refused with words (the prompt's `w'), those words are the
-instruction: the model follows them instead of giving up."
+instruction: the model follows them instead of giving up.  When the
+user wanted the reason first (the prompt's `x'), nothing is refused:
+the model is told to give its reason and to make the same request
+again."
   (let ((feedback (efrit-sandbox-request-feedback req)))
     (if (efrit-sandbox-request-deferred req)
         ;; the question was kept for the user: the call waits, the
@@ -2296,11 +2328,16 @@ instruction: the model follows them instead of giving up."
             (if (efrit-sandbox-request-detail req)
                 (format " (%s)" (efrit-sandbox-request-detail req))
               "")
-            (if (efrit-sandbox-request-asked req) "The user declined" efrit-sandbox-refused-by-rule)
-            (if (and (stringp feedback) (not (string-empty-p feedback)))
-                (format " and said: \"%s\". Follow that: do what they say instead, with the tools and Emacs facilities you have; do not retry this request as it was."
-                        feedback)
-              ". Do not retry this or work around it (no other tool, no other path). Continue the task without it if you can; otherwise say what access you need and why, and stop.")))))
+            (cond ((efrit-sandbox-request-explain-first-p req) efrit-sandbox-explain-first)
+                  ((efrit-sandbox-request-asked req) "The user declined")
+                  (t efrit-sandbox-refused-by-rule))
+            (cond
+             ((efrit-sandbox-request-explain-first-p req)
+              ". Say in your reply, in plain text, why you need this and what it does. Then make the same request again: the user is asked again and decides then. Use no other tool or path for it.")
+             ((and (stringp feedback) (not (string-empty-p feedback)))
+              (format " and said: \"%s\". Follow that: do what they say instead, with the tools and Emacs facilities you have; do not retry this request as it was."
+                      feedback))
+             (t ". Do not retry this or work around it (no other tool, no other path). Continue the task without it if you can; otherwise say what access you need and why, and stop."))))))
 
 (provide 'efrit-sandbox)
 

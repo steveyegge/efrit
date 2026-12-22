@@ -2183,6 +2183,63 @@ model and the transcript \"The user declined\" / \"You declined\"."
       (should (string-match-p "Follow that" text))
       (should-not (string-match-p "Do not retry this or work around it" text)))))
 
+(ert-deftest test-sb-explain-first-is-not-a-refusal-and-asks-again ()
+  "The answer \"explain first\" at the prompt is not a no.  The result
+tells the model to give the reason and to make the same request again.
+The request is not remembered as refused, so the repeat opens the
+prompt again, and the reviewer's grant history gets no refusal.  A
+plain no told the model \"do not retry\" and stood for the turn, so a
+user who typed \"explain why you need this\" was not asked a second
+time (2026-12-18)."
+  (test-sb--in-project
+    (let* ((answers (list 'explain 'once))
+           (asked 0) (recorded nil)
+           (efrit-sandbox-request-function
+            (lambda (req)
+              (cl-incf asked)
+              (pcase (pop answers)
+                ('explain (efrit-sandbox-request-set-explain-first req) nil)
+                (answer answer))))
+           (out (make-temp-file "efrit-sb-explain-" t))
+           (file (expand-file-name "a" out)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'efrit-grant-history-record)
+                     (lambda (_cap _target answer &rest _) (push answer recorded))))
+            (efrit-sandbox-begin-turn "go")
+            (let* ((err (should-error (efrit-sandbox-check 'write file "edit_file")
+                                      :type 'efrit-sandbox-denied))
+                   (text (efrit-sandbox-denied-tool-result (cadr err))))
+              (message "explain-first result: %s" text)
+              (should (string-search efrit-sandbox-explain-first text))
+              (should (string-match-p "same request again" text))
+              (should-not (string-match-p "Do not retry" text))
+              (should-not (string-match-p "The user declined" text)))
+            (should (null recorded))
+            (should-not (efrit-sandbox--turn-get :refused))
+            (should (efrit-sandbox-check 'write file "edit_file"))
+            (should (= 2 asked))
+            (should (equal '(once) recorded)))
+        (delete-directory out t)))))
+
+(defvar efrit-agent-verbosity)
+(declare-function efrit-agent--format-tool-expansion "efrit-agent-tools")
+
+(ert-deftest test-sb-explain-first-row-says-not-decided ()
+  "The agent buffer shows a call that the user answered with \"explain
+first\" as not decided.  \"You declined\" would be false: the user gave
+no answer yet."
+  (require 'efrit-agent-tools)
+  (let* ((efrit-agent-verbosity 'normal)
+         (req (efrit-sandbox-request-create :cap 'shell :target '(shell "make") :tool "run_program"))
+         (row (progn
+                (efrit-sandbox-request-set-explain-first req)
+                (efrit-agent--format-tool-expansion
+                 nil (concat efrit-sandbox-denied-prefix (efrit-sandbox-denied-tool-result req))
+                 nil))))
+    (message "row: %s" (substring-no-properties row))
+    (should (string-match-p "Not decided: you asked for the reason first" row))
+    (should-not (string-match-p "You declined" row))))
+
 (ert-deftest test-sb-dated-folders-grant-and-remember-the-parent ()
   "A file under ~/work/2026-10-16/ asks for ~/work/; the grant covers
 tomorrow's folder; the history key is the parent too.  A date at the

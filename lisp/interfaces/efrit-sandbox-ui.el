@@ -22,6 +22,7 @@
 ;;       p  project   saved in <project>/.efrit/sandbox.json
 ;;       a  any       (shell only) any command, this session
 ;;       n  no        deny this one; the model continues
+;;       x  explain   not decided: the model says why, then asks again
 ;;       N  no to all deny this and every request for the rest of the turn
 ;;       q  abort     stop the turn (as C-g in a tool); the chat stays
 ;;
@@ -412,6 +413,20 @@ what it's doing wrong\").  An empty line is a plain no."
       (efrit-log 'info "sandbox: refused with words: %s" (string-trim words)))
     nil))
 
+(defun efrit-sandbox-ui--explain-label ()
+  "The words of the \"explain first\" answer, for the menu and for a paired Emacs."
+  "not yet: the model explains why, then asks again")
+
+(defun efrit-sandbox-ui-explain-first ()
+  "Leave the open request undecided and have the model give its reason.
+The model reads that nothing was refused, says why it needs the
+access, and makes the same request again.  That request opens this
+prompt again.  A plain no tells the model not to retry and stands for
+the rest of the turn."
+  (interactive)
+  (efrit-sandbox-request-set-explain-first efrit-sandbox-ui--request)
+  (efrit-sandbox-ui--choose nil))
+
 (defun efrit-sandbox-ui--exit-recursive-edit ()
   "Leave the recursive edit that waits on the menu, if we are in it.
 Only once an answer was chosen.  The menu can close for reasons that
@@ -501,6 +516,7 @@ to close it, and `q' in the menu aborts the turn."
             ("n" "no, the model continues without it"
              (lambda () (interactive) (efrit-sandbox-ui--choose nil)))
             ("w" "no, and tell the model what to do instead" efrit-sandbox-ui-refuse-with-words)
+            ("x" efrit-sandbox-ui-explain-first :description efrit-sandbox-ui--explain-label)
             ("N" "no to this and every request for the rest of the turn"
              (lambda () (interactive) (efrit-sandbox-deny-rest-of-turn) (efrit-sandbox-ui--choose nil)))
             ("q" "abort the turn (like C-g; the conversation stays)"
@@ -554,6 +570,7 @@ would."
        (list (cons 'session "for this Emacs session")
              (cons 'project (efrit-sandbox-ui--project-label))))
      (list (cons 'no "no, the model continues without it")
+           (cons 'explain (efrit-sandbox-ui--explain-label))
            (cons 'deny-all "no to this and every request for the rest of the turn")
            (cons 'abort "abort the turn")))))
 
@@ -562,6 +579,7 @@ would."
 Then close the menu; its post-exit hook leaves the wait."
   (pcase answer
     ('no (efrit-sandbox-ui--choose nil))
+    ('explain (efrit-sandbox-ui-explain-first))
     ('deny-all (efrit-sandbox-deny-rest-of-turn) (efrit-sandbox-ui--choose nil))
     ('abort (efrit-sandbox-abort-turn) (efrit-sandbox-ui--choose nil))
     (_ (efrit-sandbox-ui--choose answer)))
@@ -625,14 +643,14 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
                          (efrit-sandbox-ui--origin-line req)))
          (legend (if once-only
                      (if exact-line
-                         "[o]nce (this line is always asked)  [n]o  [N]o to all this turn  [q]abort turn  [?]details "
-                       "[o]nce (this host allows one at a time)  [n]o  [N]o to all this turn  [q]abort turn  [?]details ")
-                   (format "[o]nce  [s]ession  [p]roject %s  [n]o  [w]no, with words  [N]o to all this turn  [q]abort turn  [?]details "
+                         "[o]nce (this line is always asked)  [n]o  [x]explain first  [N]o to all this turn  [q]abort turn  [?]details "
+                       "[o]nce (this host allows one at a time)  [n]o  [x]explain first  [N]o to all this turn  [q]abort turn  [?]details ")
+                   (format "[o]nce  [s]ession  [p]roject %s  [n]o  [w]no, with words  [x]explain first  [N]o to all this turn  [q]abort turn  [?]details "
                            (efrit-sandbox-abbreviate (efrit-sandbox-project-root)))))
          (editable (and (efrit-sandbox-request-editable-p req)
                         (not (efrit-sandbox-ui--detail-cut-p req))))
          (legend (if editable (concat legend "[e]dit then run once ") legend))
-         (keys (append (if once-only '(?o ?n ?w ?N ?q ??) '(?o ?s ?p ?n ?w ?N ?q ??))
+         (keys (append (if once-only '(?o ?n ?w ?x ?N ?q ??) '(?o ?s ?p ?n ?w ?x ?N ?q ??))
                        (and editable '(?e)))))
     (unwind-protect
         (catch 'decided
@@ -653,6 +671,7 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
                     (unless (string-empty-p (string-trim words))
                       (setf (efrit-sandbox-request-feedback req) (string-trim words)))
                     (throw 'decided nil)))
+              (?x (efrit-sandbox-request-set-explain-first req) (throw 'decided nil))
               (?N (efrit-sandbox-deny-rest-of-turn) (throw 'decided nil))
               (?q (efrit-sandbox-abort-turn) (throw 'decided nil))
               (?? (efrit-sandbox-ui--show-details req)))))
@@ -692,12 +711,17 @@ A paired Emacs may answer instead (`efrit-sandbox-ui--answer-remotely')."
           (_ (pcase (efrit-sandbox-turn-answer)
                ('abort (format "%s: denied, turn aborted (%s)" tool what))
                ('deny-all (format "%s: denied, and everything else this turn (%s)" tool what))
-               (_ (if (efrit-sandbox-request-feedback req)
-                      (format "%s: denied (%s); told the model: %s" tool what
-                              (efrit-sandbox-request-feedback req))
-                    (format "%s: denied (%s)" tool what))))))
+               (_ (cond
+                   ((efrit-sandbox-request-explain-first-p req)
+                    (format "%s: not decided (%s); the model explains first, then asks again" tool what))
+                   ((efrit-sandbox-request-feedback req)
+                    (format "%s: denied (%s); told the model: %s" tool what
+                            (efrit-sandbox-request-feedback req)))
+                   (t (format "%s: denied (%s)" tool what)))))))
         by)
-       (if answer 'efrit-sandbox-grant-face 'efrit-sandbox-deny-face)
+       (cond (answer 'efrit-sandbox-grant-face)
+             ((efrit-sandbox-request-explain-first-p req) 'efrit-sandbox-prompt-face)
+             (t 'efrit-sandbox-deny-face))
        req)
       answer)))
 
