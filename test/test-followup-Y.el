@@ -87,6 +87,8 @@ in `waited' instead of waiting."
   (declare (indent 3))
   `(let* ((test-responses ,responses) (efrit-review-enabled nil) (efrit-limits-ask nil)
           (efrit-lookback-enabled nil)
+          ;; the tests set the plain option of the loop, not the limit of a level
+          (efrit-limits-max-iterations-by-level nil)
           (efrit-data-directory (file-name-as-directory (make-temp-file "efrit-followup-y-" t)))
           (root (file-name-as-directory (make-temp-file "efrit-followup-y-root-" t)))
           (efrit-session-persist-dir (expand-file-name "sessions" efrit-data-directory))

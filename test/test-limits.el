@@ -121,6 +121,8 @@
 With it on (the default) the cap asks for a look-back first: test-lookback."
   (test-limits--in-project
     (let ((efrit-repl-loop-max-iterations 2) (efrit-limits-ask nil)
+          ;; the plain option is under test, not the limit of a level
+          (efrit-limits-max-iterations-by-level nil)
           (efrit-lookback-enabled nil)
           (session (efrit-repl-session-create)) (reason nil))
       (test-limits--with-loop
@@ -133,6 +135,7 @@ With it on (the default) the cap asks for a look-back first: test-lookback."
 (ert-deftest test-limits-loop-raise-once-continues ()
   (test-limits--in-project
     (let ((efrit-repl-loop-max-iterations 2) (efrit-limits-ask t) (noninteractive nil)
+          (efrit-limits-max-iterations-by-level nil)
           (efrit-limits-continue-step 5)
           (session (efrit-repl-session-create)) (reason nil) (asked 0))
       (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
@@ -361,6 +364,7 @@ such an option, which is a second name for the same cell."
   (let* ((options (append (mapcar #'efrit-limits--variable efrit-limits-known)
                           '(efrit-do-async-max-iterations
                             efrit-do-max-tool-calls-by-level
+                            efrit-limits-max-iterations-by-level
                             efrit-do-circuit-breaker-enabled)))
          (aliases nil)
          (passed nil))
@@ -548,6 +552,55 @@ A raised tool-call limit moves that stop too."
         (efrit-limits-set 'max-tool-calls 150 'session)
         (efrit-executor--execute-tool item session)
         (should (= 1 ran))))))
+
+(ert-deftest test-limits-defaults-follow-the-approval-level ()
+  "The default limits of tool calls and of API calls for one turn depend
+on the approval level: verify 1000, auto 1000, YOLO 5000.  Level manual
+and code outside any session keep the plain options.  The hard caps of
+100 follow the level, or a turn at level verify stops at 100 tool calls
+with no question."
+  (require 'efrit-do-circuit-breaker)
+  (test-limits--in-project
+    (pcase-dolist (`(,level ,tool-calls ,api-calls)
+                   '((manual 30 100) (verify 1000 1000) (auto 1000 1000) (YOLO 5000 5000)))
+      (let ((session (efrit-repl-session-create)))
+        (efrit-approval-set level session)
+        (efrit-with-session (efrit-repl-session-id session)
+          (message "level %s: tool calls %S, API calls %S, hard cap %S" level
+                   (efrit-limits-default 'max-tool-calls) (efrit-limits-default 'max-iterations)
+                   (efrit-limits-hard-cap 100))
+          (should (= tool-calls (efrit-do--tool-call-cap)))
+          (should (= api-calls (car (efrit-limits-default 'max-iterations))))
+          (should (= (max 100 tool-calls) (efrit-limits-hard-cap 100))))))
+    (let ((efrit-current-session-id nil))
+      (should (= 30 (efrit-do--tool-call-cap)))
+      (should (= 100 (car (efrit-limits-default 'max-iterations))))
+      (should (= 100 (efrit-limits-hard-cap 100))))
+    ;; a level with no cap on tool calls has no hard cap
+    (let ((efrit-do-max-tool-calls-by-level '((auto . 0)))
+          (session (efrit-repl-session-create)))
+      (efrit-approval-set 'auto session)
+      (efrit-with-session (efrit-repl-session-id session)
+        (should (= 0 (efrit-limits-hard-cap 100)))))))
+
+(ert-deftest test-limits-loop-uses-the-cap-of-the-level ()
+  "A turn of a session at a level in `efrit-limits-max-iterations-by-level'
+runs to the cap of that level, past the plain option of the loop."
+  (test-limits--in-project
+    (let ((efrit-repl-loop-max-iterations 1) (efrit-limits-ask nil)
+          (efrit-lookback-enabled nil)
+          (efrit-limits-max-iterations-by-level '((verify . 4))))
+      (pcase-dolist (`(,tool-rounds ,expected) '((3 "end_turn") (4 "iteration-limit")))
+        (let ((session (efrit-repl-session-create)) (reason nil))
+          (efrit-approval-set 'verify session)
+          (test-limits--with-loop
+              (append (cl-loop for n from 1 to tool-rounds
+                               collect (test-limits--response
+                                        (vector (test-limits--tool-use (format "t%d" n))) "tool_use"))
+                      (list (test-limits--response (vector (test-limits--text "done")) "end_turn")))
+            (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))
+            (message "%d tool rounds: %s" tool-rounds reason)
+            (should (equal reason expected))))))))
 
 (provide 'test-limits)
 ;;; test-limits.el ends here

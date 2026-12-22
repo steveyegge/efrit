@@ -94,18 +94,17 @@ terminated.  This prevents infinite loops from burning through API tokens."
   :type 'integer
   :group 'efrit-do-circuit-breaker)
 
-(defcustom efrit-do-max-tool-calls-by-level '((auto . 100) (YOLO . 100))
+(defcustom efrit-do-max-tool-calls-by-level '((verify . 1000) (auto . 1000) (YOLO . 5000))
   "Tool calls per turn for a session at an approval level: (LEVEL . CALLS).
 A session at a LEVEL listed here has CALLS as its cap in place of
 `efrit-do-max-tool-calls-per-session'.  A session at another level,
 and code that runs outside any session, keep that option.
 
-The default gives levels auto and YOLO a higher cap.  At those levels
-the tools of the project run without a prompt, so a long task reaches
-the plain cap in normal work, and then the limit question interrupts
-it.  Levels manual and verify are not listed: a person answers
-prompts there already.  Add a level, or raise CALLS, when turns at
-that level stop at the cap in normal work.
+The default gives levels verify, auto and YOLO a higher cap.  A long
+task reaches the plain cap in normal work there, and then the limit
+question interrupts it.  Level manual is not listed: every step is
+watched there.  Add a level, or raise CALLS, when turns at that level
+stop at the cap in normal work.
 
 A limit raised for the session or saved for the project replaces
 CALLS, a lower one too (`efrit-limits-effective').  CALLS of 0 means

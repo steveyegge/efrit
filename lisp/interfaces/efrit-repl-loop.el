@@ -59,7 +59,9 @@
 
 (defcustom efrit-repl-loop-max-iterations 100
   "Maximum iterations (API calls) per turn before stopping.
-Prevents runaway loops. Set to 0 for unlimited."
+Prevents runaway loops. Set to 0 for unlimited.  A session at an
+approval level in `efrit-limits-max-iterations-by-level' has the limit
+of that level in place of this one."
   :type 'integer
   :group 'efrit-repl-loop)
 

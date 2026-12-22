@@ -156,8 +156,18 @@ the user where the session type supports it."
 
 (defun efrit-loop-continue-iteration (session adapter)
   "Run one iteration of the agentic loop for SESSION using ADAPTER.
-Checks interrupt, wall-clock timeout, and iteration cap, then sends
-the next API request."
+The iteration runs as SESSION's code (`efrit-loop--run-as-session').
+The limits in force depend on the approval level and the project of
+the session.  A caller outside the session (the first iteration of a
+turn, a timer) would read the limits of a bystander, and a raise made
+there would be kept under another owner than the one that reads it."
+  (efrit-loop--run-as-session
+   session adapter
+   (lambda () (efrit-loop--continue-iteration-1 session adapter))))
+
+(defun efrit-loop--continue-iteration-1 (session adapter)
+  "Check SESSION's interrupt, wall-clock timeout and iteration cap, then send the next API request.
+The body of `efrit-loop-continue-iteration', which see."
   (let* ((name (efrit-loop-adapter-name adapter))
          (session-id (funcall (efrit-loop-adapter-id-fn adapter) session)))
     (if (funcall (efrit-loop-adapter-interrupt-p-fn adapter) session)
@@ -174,7 +184,8 @@ the next API request."
              (elapsed (funcall (efrit-loop-adapter-elapsed-fn adapter) session))
              (max-iterations (efrit-limits-effective
                               'max-iterations
-                              (funcall (efrit-loop-adapter-max-iterations-fn adapter))))
+                              (or (car (efrit-limits-level-default 'max-iterations))
+                                  (funcall (efrit-loop-adapter-max-iterations-fn adapter)))))
              ;; the limit question could not open (another session's
              ;; prompt is up) and the turn paused on it instead: the
              ;; answer re-enters here (`efrit-loop-answer-limits')

@@ -165,15 +165,20 @@ DEFAULT is the customization value the caller would otherwise use."
         default)))
 
 (defun efrit-limits-hard-cap (cap &optional root)
-  "CAP, or the raised `max-tool-calls' limit for ROOT when that limit is higher.
+  "CAP, or the `max-tool-calls' limit in force for ROOT when that limit is higher.
 CAP is a count of tool calls at which a turn stops with no question.
-The limit prompt raises `max-tool-calls' only, so a raise past CAP
-moves CAP with it: a raise that the user gave must not end at a cap
-that the prompt does not show.  A raise below CAP leaves CAP.  A CAP of
-0 means no cap and stays 0."
-  (if (> cap 0)
-      (max cap (or (efrit-limits-effective 'max-tool-calls nil root) 0))
-    cap))
+The limit in force is a raise (once, session, project), else the
+default of the session's approval level (`efrit-limits-level-default').
+The limit prompt shows that limit only, so CAP moves with it: a turn
+must not end at a cap that the prompt does not show.  A limit below
+CAP leaves CAP.  No limit at the level (0) means no cap.  A CAP of 0
+means no cap and stays 0."
+  (let ((limit (efrit-limits-effective
+                'max-tool-calls (car (efrit-limits-level-default 'max-tool-calls)) root)))
+    (cond ((<= cap 0) cap)
+          ((null limit) cap)
+          ((<= limit 0) 0)
+          (t (max cap limit)))))
 
 (defun efrit-limits-set (name value scope &optional root)
   "Set limit NAME to VALUE at SCOPE (`once', `session', `project') for ROOT.
@@ -273,23 +278,52 @@ Same rule as the sandbox prompt: nothing but the user decides."
 
 (defvar efrit-do-max-tool-calls-by-level)
 
+(defcustom efrit-limits-max-iterations-by-level '((verify . 1000) (auto . 1000) (YOLO . 5000))
+  "API calls per turn for a session at an approval level: (LEVEL . CALLS).
+A session at a LEVEL listed here has CALLS as its limit in place of
+the plain option of its loop (`efrit-repl-loop-max-iterations').  A
+session at another level, and code that runs outside any session, keep
+the plain option.
+
+The default leaves level manual at the plain option: every step is
+watched there.  At the other levels a long task reaches the plain
+limit in normal work, and then the limit question interrupts it.
+Lower CALLS for a level when turns there loop for a long time before
+they stop.
+
+A limit raised for the session or saved for the project replaces
+CALLS, a lower one too (`efrit-limits-effective').  CALLS of 0 means
+no limit at that level."
+  :type '(alist :key-type (choice (const manual) (const verify) (const auto) (const YOLO))
+                :value-type integer)
+  :group 'efrit-limits)
+
+(defun efrit-limits-level-default (name)
+  "The default of limit NAME at the approval level of the session that runs now.
+Returns (VALUE . VARIABLE), or nil when the level has no value of its
+own for NAME.  VARIABLE is the user option that lists the levels:
+`efrit-do-max-tool-calls-by-level' for `max-tool-calls',
+`efrit-limits-max-iterations-by-level' for `max-iterations'.  Code
+that runs outside any session has no level and gets nil, as in
+`efrit-limits-auto-raise-p'."
+  (let* ((variable (pcase name
+                     ('max-tool-calls 'efrit-do-max-tool-calls-by-level)
+                     ('max-iterations 'efrit-limits-max-iterations-by-level)))
+         (value (and variable (boundp variable)
+                     (efrit-approval--session)
+                     (alist-get (efrit-approval-level) (symbol-value variable)))))
+    (and value (cons value variable))))
+
 (defun efrit-limits-default (name)
   "The default of limit NAME for the code that runs now: (VALUE . VARIABLE).
 VARIABLE is the user option that VALUE comes from.  VALUE is nil when
 the library of that option is not loaded.
 
-The default of `max-tool-calls' depends on the approval level: a
-session at a level in `efrit-do-max-tool-calls-by-level' has the cap
-of that level.  Code that runs outside any session has no level and
-gets the plain option, as in `efrit-limits-auto-raise-p'."
-  (let ((variable (efrit-limits--variable name))
-        (level-cap (and (eq name 'max-tool-calls)
-                        (boundp 'efrit-do-max-tool-calls-by-level)
-                        (efrit-approval--session)
-                        (alist-get (efrit-approval-level) efrit-do-max-tool-calls-by-level))))
-    (if level-cap
-        (cons level-cap 'efrit-do-max-tool-calls-by-level)
-      (cons (and variable (boundp variable) (symbol-value variable)) variable))))
+The defaults of `max-tool-calls' and `max-iterations' depend on the
+approval level of the session (`efrit-limits-level-default')."
+  (or (efrit-limits-level-default name)
+      (let ((variable (efrit-limits--variable name)))
+        (cons (and variable (boundp variable) (symbol-value variable)) variable))))
 
 (defun efrit-limits--why (name)
   "One sentence on what limit NAME protects against."

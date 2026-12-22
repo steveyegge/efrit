@@ -32,6 +32,8 @@ to fail the judge's request.  Each request's system prompt and whether
 it offered tools are kept in `prompts' and `tooled'."
   (declare (indent 2))
   `(let ((test-responses ,responses) (efrit-review-enabled nil) (efrit-limits-ask nil)
+         ;; the tests set the plain option of the loop, not the limit of a level
+         (efrit-limits-max-iterations-by-level nil)
          (prompts nil) (tooled nil) (judged 0))
      (cl-letf (((symbol-function 'efrit-repl-loop--api-call)
                 (lambda (session _messages callback)
