@@ -250,6 +250,37 @@ SESSION defaults as in `efrit-approval-set'.  Publishes `model-changed'."
                (efrit-session-model s) (if model "" " (the default)"))
     (efrit-session-model s)))
 
+;;;; The reviewer's model
+;;
+;; A session's own choice, kept beside its model.  `efrit-review-model'
+;; is the option for a session that did not choose.
+
+(defvar efrit-review-model)
+
+(defun efrit-session-review-model (&optional session)
+  "The model that reviews SESSION's tool calls.
+SESSION's own choice, else `efrit-review-model', else
+`efrit-default-model'.  SESSION defaults as in `efrit-approval--session'."
+  (or (efrit-approval--meta :review-model session)
+      (bound-and-true-p efrit-review-model)
+      (and (boundp 'efrit-default-model) efrit-default-model)))
+
+(defun efrit-session-set-review-model (model &optional session)
+  "Make MODEL (a string) the reviewer's model for SESSION; nil clears the choice.
+SESSION defaults as in `efrit-approval-set'.  Publishes
+`approval-changed' with the model in force as `:review-model'."
+  (let ((s (efrit-approval--target-session session)))
+    (unless s (user-error "efrit: no agent session here to set the reviewer's model of"))
+    (when (and model (not (and (stringp model) (not (string-empty-p model)))))
+      (user-error "efrit: a model is a non-empty string, not %S" model))
+    (efrit-repl-session-meta-put s :review-model model)
+    (efrit-publish 'approval-changed `((:session-id . ,(efrit-repl-session-id s))
+                                       (:level . ,(efrit-approval-level s))
+                                       (:review-model . ,(efrit-session-review-model s))))
+    (efrit-log 'info "review model: session %s now %s%s" (efrit-repl-session-id s)
+               (efrit-session-review-model s) (if model "" " (not its own choice)"))
+    (efrit-session-review-model s)))
+
 ;;;; The advisor checkbox
 
 (declare-function efrit-decisions-available-p "efrit-decisions")

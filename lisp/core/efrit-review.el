@@ -74,7 +74,10 @@ Set to nil for throwaway work where speed matters more."
 (defcustom efrit-review-model nil
   "Model the reviewer uses, or nil for `efrit-default-model'.
 A different model than the proposer gives a more independent second
-opinion; the same model still catches slips and misread intent."
+opinion; the same model still catches slips and misread intent.  An
+agent can have its own reviewer model, chosen in the approval menu of
+its buffer (`efrit-session-review-model'); this option is for an agent
+that did not choose."
   :type '(choice (const :tag "Same as proposer" nil) string)
   :group 'efrit-review)
 
@@ -874,9 +877,22 @@ SESSION-DIFF the change the session made so far (efrit-session-diff)."
    "\n\nAGENT SAID THIS TURN:\n" (or proposer-text "(nothing)")
    "\n\nPROPOSED TOOL CALLS:\n" batch))
 
-(defun efrit-review--request-data (intent proposer-text batch &optional recap conversation session-diff)
-  "The API request for one review.  No tools: the reviewer only answers."
-  `(("model" . ,(or efrit-review-model efrit-default-model))
+(declare-function efrit-repl-session-get "efrit-repl-session" (id))
+
+(defun efrit-review--model (session-id)
+  "The model that reviews the tool calls of SESSION-ID.
+The choice of that REPL session (`efrit-session-review-model').  A
+session of another kind has no choice of its own and gets
+`efrit-review-model', else `efrit-default-model'."
+  (let ((session (and session-id (fboundp 'efrit-repl-session-get)
+                      (efrit-repl-session-get session-id))))
+    (if session
+        (efrit-session-review-model session)
+      (or efrit-review-model efrit-default-model))))
+
+(defun efrit-review--request-data (model intent proposer-text batch &optional recap conversation session-diff)
+  "The API request for one review by MODEL.  No tools: the reviewer only answers."
+  `(("model" . ,model)
     ;; 1024 was hit twice on 2026-10-20 with no text at all (the model
     ;; thinks before it answers); an empty reply was a "malformed
     ;; verdict" rejection that counted toward the escalation
@@ -1066,7 +1082,8 @@ the calls in the reviewer's view and never decide anything."
          (call-count (length (efrit-review-reviewable-uses content)))
          (classes (efrit-review--batch-classes content))
          (session-diff (efrit-review--session-diff session-id))
-         (request (efrit-review--request-data intent proposer batch recap conversation session-diff))
+         (model (efrit-review--model session-id))
+         (request (efrit-review--request-data model intent proposer batch recap conversation session-diff))
          (done nil)
          (prompt (efrit-review--user-message intent proposer batch recap conversation session-diff))
          (finish (lambda (verdict)
@@ -1085,7 +1102,7 @@ the calls in the reviewer's view and never decide anything."
                      (funcall callback verdict)))))
     (efrit-publish 'review-start `((:session-id . ,session-id)
                                    (:calls . ,call-count)
-                                   (:model . ,(or efrit-review-model efrit-default-model))
+                                   (:model . ,model)
                                    (:prompt . ,prompt)))
     (condition-case err
         (let ((efrit-api-request-purpose
@@ -1136,9 +1153,12 @@ the calls in the reviewer's view and never decide anything."
 
 
 (defun efrit-review--probe-send (message)
-  "Send MESSAGE as the reviewer's user message; return `refused', `ok' or an error string."
+  "Send MESSAGE as the reviewer's user message; return `refused', `ok' or an error string.
+The request goes to the model of the last refused request.  A session
+can have a reviewer model of its own, and the probe must ask the model
+that refused."
   (condition-case err
-      (let* ((req `(("model" . ,(or efrit-review-model efrit-default-model))
+      (let* ((req `(("model" . ,(alist-get "model" efrit-review--last-refused-request nil nil #'equal))
                     ("max_tokens" . 16)
                     ("messages" . [(("role" . "user") ("content" . ,message))])))
              (efrit-api-request-purpose "review refusal probe")

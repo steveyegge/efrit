@@ -43,7 +43,9 @@
 (declare-function efrit-repl-session-id "efrit-repl-session" (session))
 (defvar efrit-agent--repl-session)
 
-(declare-function efrit-models-candidates "efrit-models" (&optional refresh))
+(declare-function efrit-models-candidates "efrit-models" (&optional refresh cached-only))
+(declare-function efrit-select-session-review-model "efrit-models" (&optional model))
+(defvar efrit-review-model)
 (declare-function efrit-models-grouped "efrit-models" (ids))
 (declare-function efrit-models-name< "efrit-models" (a b))
 (declare-function efrit-models-alias-p "efrit-models" (id))
@@ -145,8 +147,14 @@ For a remote session, the name the host sent (its last component)."
       ('model (format "model: %s%s\nmouse-1: choose this agent's model"
                       (efrit-session-model)
                       (if (efrit-approval--meta :model) "" " (the default)")))
-      ('approval (format "%s\nmouse-1: choose the approval level"
-                         (efrit-approval-describe (efrit-approval-buffer-level))))
+      ;; the reviewer's model is the host's own setting: a buffer that
+      ;; shows a remote session does not know it
+      ('approval (if (efrit-agent-settings-remote-p)
+                     (format "%s\nmouse-1: choose the approval level"
+                             (efrit-approval-describe (efrit-approval-buffer-level)))
+                   (format "%s\nreviewer model: %s\nmouse-1: choose the approval level and the reviewer's model"
+                           (efrit-approval-describe (efrit-approval-buffer-level))
+                           (efrit-session-review-model))))
       ('directory (format "the agent's directory: %s\ntools, shell and grants run here; not the file you edit\nmouse-1: change it"
                           (efrit-agent-settings-directory)))
       ('target (format "the buffer you work in: %s\n\"this file\", \"here\" and the region mean it%s\nmouse-1: go to it, change it, dismiss its context"
@@ -189,19 +197,26 @@ a local one is set here through the same functions the keys use."
       ("approval" (require 'efrit-presets) (efrit-preset-apply (intern value)))
       ("directory" (require 'efrit-agent-instances) (efrit-agent-set-directory value)))))
 
-(defun efrit-agent-settings--model-item (menu name current &optional key-prefix)
+(defun efrit-agent-settings--model-item (menu name current choose &optional key-prefix)
   "Add NAME to MENU as a model choice, marked when it is CURRENT.
-KEY-PREFIX makes the binding distinct from NAME's own: `define-key'
+The entry calls CHOOSE with NAME.  KEY-PREFIX makes the binding
+distinct from NAME's own: `define-key'
 replaces an existing key in place, so a model listed twice (recent
 and in the full list) needs two keys.  Every model key starts with
 `model:' for the same reason: a gateway alias named `default',
 `other' or `refresh' replaced the fixed entry of that name."
   (define-key menu (vector (intern (concat "model:" key-prefix name)))
               `(menu-item ,(if (equal name current) (format "● %s" name) (format "   %s" name))
-                          (lambda () (interactive) (efrit-agent-settings--set "model" ,name)))))
+                          ,(lambda () (interactive) (funcall choose name)))))
 
-(defun efrit-agent-settings--model-menu (&optional refresh)
-  "The popup menu of models for this agent.
+(cl-defun efrit-agent-settings--models-menu (&key title current default-label choose other reopen
+                                                  refresh cached-only)
+  "A popup menu of models titled TITLE, with the model CURRENT marked.
+CHOOSE is called with the chosen model, or with nil for the entry
+DEFAULT-LABEL.  OTHER, when non-nil, is the command of the entry
+\"other…\".  REOPEN is a function of one argument that builds this menu
+again; \"refresh the list\" calls it with t.  With CACHED-ONLY the
+endpoint is not asked (`efrit-models-candidates').
 Opens at once: the endpoint's list is cached (`efrit-models-list-cached').
 The recently chosen models first (most recent on top); then the
 gateway's aliases (`efrit-models-alias-p': `smart', `fast'), labelled
@@ -215,11 +230,8 @@ family too, so choosing one never moves a family (tzz 2026-11-21).
 Then the default, other… and refresh the list.  REFRESH asks the
 endpoint again before building."
   (require 'efrit-models)
-  (let* ((remote (efrit-agent-settings--remote-meta))
-         (current (or (alist-get 'model remote) (efrit-session-model)))
-         (own (if remote t (and (efrit-approval--meta :model) t)))
-         (menu (make-sparse-keymap (if remote "Model for the host's agent" "Model for this agent")))
-         (all (sort (copy-sequence (efrit-models-candidates refresh)) #'efrit-models-name<))
+  (let* ((menu (make-sparse-keymap title))
+         (all (sort (copy-sequence (efrit-models-candidates refresh cached-only)) #'efrit-models-name<))
          (aliases (cl-remove-if-not #'efrit-models-alias-p all))
          (names (cl-remove-if #'efrit-models-alias-p all))
          (grouped (> (length names) efrit-models-menu-flat-max))
@@ -227,32 +239,27 @@ endpoint again before building."
     ;; define-key prepends, so add the last entries first
     (define-key menu [refresh]
                 `(menu-item ,(format "   refresh the list (%d model%s)" (length all) (if (= 1 (length all)) "" "s"))
-                            (lambda () (interactive)
-                              (efrit-models-forget)
-                              (popup-menu (efrit-agent-settings--model-menu t)))))
-    ;; "other…" probes a typed name against this Emacs's endpoint:
-    ;; for a remote session the host's list is the only truth
-    (unless remote
-      (define-key menu [other]
-                  '(menu-item "   other…" (lambda () (interactive) (efrit-select-session-model)))))
+                            ,(lambda () (interactive)
+                               (efrit-models-forget)
+                               (popup-menu (funcall reopen t)))))
+    (when other
+      (define-key menu [other] `(menu-item "   other…" ,other)))
     (define-key menu [default]
-                `(menu-item ,(if remote "   the host's default"
-                               (format "%sthe default (%s)" (if own "   " "● ") efrit-default-model))
-                            (lambda () (interactive) (efrit-agent-settings--set "model" nil))))
+                `(menu-item ,default-label ,(lambda () (interactive) (funcall choose nil))))
     (define-key menu [sep-tail] '(menu-item "--"))
     (if (not grouped)
         (dolist (name (reverse (cl-set-difference names recent :test #'equal)))
-          (efrit-agent-settings--model-item menu name current))
+          (efrit-agent-settings--model-item menu name current choose))
       ;; one list in family order: a family of two or more is a submenu
       ;; (marked when it holds the current model), a model alone in its
       ;; family is a plain entry in the same list (tzz 2026-11-21: no
       ;; submenu for one entry, and no separate block for them)
       (dolist (group (reverse (efrit-models-grouped names)))
         (if (null (cddr group))
-            (efrit-agent-settings--model-item menu (cadr group) current)
+            (efrit-agent-settings--model-item menu (cadr group) current choose)
           (let ((sub (make-sparse-keymap (car group))))
             (dolist (name (reverse (cdr group)))
-              (efrit-agent-settings--model-item sub name current))
+              (efrit-agent-settings--model-item sub name current choose))
             (define-key menu (vector (intern (concat "group-" (car group))))
                         `(menu-item ,(format "%s%s (%d)" (if (member current (cdr group)) "● " "   ")
                                              (car group) (length (cdr group)))
@@ -262,14 +269,51 @@ endpoint again before building."
     (when aliases
       (define-key menu [sep-aliases] '(menu-item "--"))
       (dolist (name (reverse aliases))
-        (efrit-agent-settings--model-item menu name current))
+        (efrit-agent-settings--model-item menu name current choose))
       (define-key menu [aliases-label]
                   `(menu-item ,(format "   aliases (the gateway picks the model)") ignore :enable nil)))
     (when recent
       (define-key menu [sep-recent] '(menu-item "--"))
       (dolist (name (reverse recent))
-        (efrit-agent-settings--model-item menu name current "recent:")))
+        (efrit-agent-settings--model-item menu name current choose "recent:")))
     menu))
+
+(defun efrit-agent-settings--model-menu (&optional refresh)
+  "The popup menu of models for this agent (`efrit-agent-settings--models-menu').
+REFRESH asks the endpoint again before building."
+  (let* ((remote (efrit-agent-settings--remote-meta))
+         (own (if remote t (and (efrit-approval--meta :model) t))))
+    (efrit-agent-settings--models-menu
+     :title (if remote "Model for the host's agent" "Model for this agent")
+     :current (or (alist-get 'model remote) (efrit-session-model))
+     :default-label (if remote "   the host's default"
+                      (format "%sthe default (%s)" (if own "   " "● ") efrit-default-model))
+     :choose (lambda (model) (efrit-agent-settings--set "model" model))
+     ;; "other…" probes a typed name against this Emacs's endpoint:
+     ;; for a remote session the host's list is the only truth
+     :other (and (not remote) #'efrit-select-session-model)
+     :reopen #'efrit-agent-settings--model-menu
+     :refresh refresh)))
+
+(defun efrit-agent-settings--review-model-menu (&optional refresh cached-only)
+  "The menu of models for the reviewer of this agent's tool calls.
+The same list as the agent's own model menu.  The default entry
+clears the agent's choice: the reviewer then follows
+`efrit-review-model', else `efrit-default-model'.  REFRESH and
+CACHED-ONLY as in `efrit-agent-settings--models-menu'."
+  (let ((own (efrit-approval--meta :review-model))
+        (fallback (or (bound-and-true-p efrit-review-model) efrit-default-model)))
+    (efrit-agent-settings--models-menu
+     :title "Reviewer model for this agent"
+     :current (efrit-session-review-model)
+     :default-label (format "%sthe default (%s)" (if own "   " "● ") fallback)
+     :choose (lambda (model)
+               (if model
+                   (efrit-select-session-review-model model)
+                 (efrit-session-set-review-model nil)))
+     :other #'efrit-select-session-review-model
+     :reopen #'efrit-agent-settings--review-model-menu
+     :refresh refresh :cached-only cached-only)))
 
 (defun efrit-agent-settings-model-click (&optional event)
   "mouse-1 on the model button: the model menu at EVENT."
@@ -285,7 +329,9 @@ endpoint again before building."
   "The popup menu of approval levels, the same shape as the model menu:
 one line per level with its summary, the current one marked; the
 decision-model advisor as a toggle (disabled with no decision
-backend); and \"Explain the levels…\", the dialog, as a reference."
+backend); the reviewer's model as a submenu
+\(`efrit-agent-settings--review-model-menu'); and \"Explain the
+levels…\", the dialog, as a reference."
   (require 'efrit-presets)
   (let* ((remote (efrit-agent-settings--remote-meta))
          (current (if remote (intern (or (alist-get 'approval remote) "verify")) (efrit-approval-buffer-level)))
@@ -296,8 +342,13 @@ backend); and \"Explain the levels…\", the dialog, as a reference."
                                        (efrit-approval-level-property level :summary))
                               (lambda () (interactive) (efrit-agent-settings--set "approval" ,(symbol-name level))))))
     (define-key menu [sep] '(menu-item "--"))
-    ;; the advisor toggle is the host's own setting, not sent over
+    ;; the advisor toggle and the reviewer's model are the host's own
+    ;; settings, not sent over.  The submenu is built with the model
+    ;; list at hand, so this menu never waits for the endpoint.
     (unless remote
+      (define-key menu [review-model]
+                  `(menu-item ,(format "reviewer model: %s" (efrit-session-review-model))
+                              ,(efrit-agent-settings--review-model-menu nil t)))
       (define-key menu [advisor]
                   `(menu-item ,(if (efrit-approval-advisor-possible-p)
                                    "ask the decision model as the reviewer's advisor"

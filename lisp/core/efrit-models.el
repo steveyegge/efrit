@@ -171,11 +171,16 @@ lowercase one; the menu looked unsorted (tzz 2026-11-21)."
     (or (string< da db)
         (and (string= da db) (string< a b)))))
 
-(defun efrit-models-candidates (&optional refresh)
+(defun efrit-models-candidates (&optional refresh cached-only)
   "Model ids to offer: the endpoint's list if it has one, else the fallback.
 The current `efrit-default-model' is always included, first.  The
-list is cached (`efrit-models-cache-seconds'); REFRESH asks again."
-  (let ((remote (efrit-models-list-cached refresh)))
+list is cached (`efrit-models-cache-seconds'); REFRESH asks again.
+With CACHED-ONLY the endpoint is not asked: the list is the one
+fetched last, whatever its age.  A menu that opens inside another menu
+uses it, so the outer menu never waits for the network."
+  (let ((remote (if cached-only
+                    (cdr efrit-models--cache)
+                  (efrit-models-list-cached refresh))))
     (delete-dups
      (cons efrit-default-model
            (or (and remote (sort (copy-sequence remote) #'efrit-models-name<))
@@ -318,12 +323,36 @@ optionally saved with `customize-save-variable'."
 (defconst efrit-models-default-choice "the default"
   "The completion entry that clears a session's own model.")
 
-(defun efrit-models-session-candidates ()
-  "Choices for one agent: the endpoint's models (the session's first) and
-`efrit-models-default-choice', which names `efrit-default-model'."
-  (let ((current (efrit-session-model)))
-    (append (delete-dups (cons current (efrit-models-candidates)))
-            (list (format "%s (%s)" efrit-models-default-choice efrit-default-model)))))
+(defun efrit-models-session-candidates (current fallback)
+  "Choices for one agent: the endpoint's models, CURRENT first, and
+`efrit-models-default-choice', which names FALLBACK."
+  (append (delete-dups (cons current (efrit-models-candidates)))
+          (list (format "%s (%s)" efrit-models-default-choice fallback))))
+
+(defun efrit-models--choose-for-session (model what prompt current fallback set-function)
+  "Set one of this agent's models through SET-FUNCTION; return the model in force.
+MODEL, when given, is set without a question.  Else the user chooses
+with completion under PROMPT: the endpoint's list with CURRENT first,
+and \"the default\", which names FALLBACK and clears the session's own
+choice.  A typed name that is not in the list is probed first.
+SET-FUNCTION takes the model, or nil for the default, and returns the
+model in force.  WHAT completes the message \"efrit: WHAT MODEL\"."
+  (require 'efrit-approval)
+  (unless (efrit-approval-ensure-session)
+    (user-error "efrit: no agent session here; M-x efrit-select-model sets the default"))
+  (let* ((choice (or model
+                     (completing-read (format "%s (now %s): " prompt current)
+                                      (efrit-models-session-candidates current fallback)
+                                      nil nil nil nil current)))
+         (default-p (string-prefix-p efrit-models-default-choice choice)))
+    (unless (or default-p model (member choice (efrit-models-candidates)))
+      (let ((r (efrit-models-probe choice)))
+        (unless (eq r 'ok)
+          (user-error "Model %s did not answer: %s" choice r))))
+    (unless default-p (efrit-models-note-chosen choice))
+    (let ((in-force (funcall set-function (and (not default-p) choice))))
+      (message "efrit: %s %s%s" what in-force (if default-p " (the default)" ""))
+      in-force)))
 
 ;;;###autoload
 (defun efrit-select-session-model (&optional model)
@@ -334,24 +363,28 @@ With completion: the endpoint's list (`efrit-models-candidates') and
 first.  MODEL, when given, is set without asking."
   (interactive)
   (require 'efrit-approval)
-  (unless (efrit-approval-ensure-session)
-    (user-error "efrit: no agent session here; M-x efrit-select-model sets the default"))
-  (let* ((candidates (and (not model) (efrit-models-session-candidates)))
-         (choice (or model
-                     (completing-read (format "Model for this agent (now %s): " (efrit-session-model))
-                                      candidates nil nil nil nil (efrit-session-model))))
-         (default-p (string-prefix-p efrit-models-default-choice choice)))
-    (cond
-     (default-p (efrit-session-set-model nil))
-     (t
-      (unless (or model (member choice (efrit-models-candidates)))
-        (let ((r (efrit-models-probe choice)))
-          (unless (eq r 'ok)
-            (user-error "Model %s did not answer: %s" choice r))))
-      (efrit-models-note-chosen choice)
-      (efrit-session-set-model choice)))
-    (message "efrit: this agent uses %s%s" (efrit-session-model) (if default-p " (the default)" ""))
-    (efrit-session-model)))
+  (efrit-models--choose-for-session
+   model "this agent uses" "Model for this agent"
+   (efrit-session-model) efrit-default-model #'efrit-session-set-model))
+
+(declare-function efrit-session-review-model "efrit-approval" (&optional session))
+(declare-function efrit-session-set-review-model "efrit-approval" (model &optional session))
+(defvar efrit-review-model)
+
+;;;###autoload
+(defun efrit-select-session-review-model (&optional model)
+  "Choose the model that reviews this agent's tool calls; other agents keep theirs.
+With completion, as `efrit-select-session-model'.  \"The default\"
+clears the choice, and the reviewer follows `efrit-review-model' again
+\(`efrit-default-model' when that option is nil).  MODEL, when given,
+is set without a question."
+  (interactive)
+  (require 'efrit-approval)
+  (efrit-models--choose-for-session
+   model "the reviewer of this agent uses" "Reviewer model for this agent"
+   (efrit-session-review-model)
+   (or (bound-and-true-p efrit-review-model) efrit-default-model)
+   #'efrit-session-set-review-model))
 
 (provide 'efrit-models)
 

@@ -313,6 +313,78 @@ completes an earlier addition then reads as one move (2026-10-20)."
             (should (string-match-p "AGENT SAID THIS TURN:\nEditing\\." text))
             (should (string-match-p "1\\. edit_file" text))))))))
 
+(ert-deftest test-review-model-is-the-sessions-choice ()
+  "The reviewer uses the model chosen for the session, else
+`efrit-review-model', else `efrit-default-model'.  The choice is kept
+on the session, the setter announces it, and nil clears it."
+  (require 'efrit-repl-session)
+  (let* ((efrit-review-enabled t)
+         (efrit-review-model nil)
+         (efrit-default-model "proposer-model")
+         (session (efrit-repl-session-create temporary-file-directory))
+         (id (efrit-repl-session-id session))
+         (announced nil)
+         (listener (lambda (event) (push (alist-get :review-model event) announced)))
+         (content (vector (test-review--text "Editing.")
+                          (test-review--tool-use "1" "edit_file" '(("path" . "a"))))))
+    (cl-flet ((reviewed-with ()
+                (test-review--with-reviewer '("{\"verdict\": \"approve\"}")
+                  (efrit-review-turn id (list '((role . "user") (content . "fix a"))) content #'ignore)
+                  (alist-get "model" (car test-review--requests) nil nil #'equal))))
+      (efrit-subscribe 'approval-changed listener)
+      (unwind-protect
+          (progn
+            (should (equal "proposer-model" (reviewed-with)))
+            (let ((efrit-review-model "global-reviewer"))
+              (should (equal "global-reviewer" (reviewed-with))))
+            (efrit-session-set-review-model "session-reviewer" session)
+            (should (equal "session-reviewer" (efrit-session-review-model session)))
+            (should (equal '("session-reviewer") announced))
+            (let ((efrit-review-model "global-reviewer"))
+              (should (equal "session-reviewer" (reviewed-with))))
+            (should-error (efrit-session-set-review-model "" session) :type 'user-error)
+            (efrit-session-set-review-model nil session)
+            (should (equal "proposer-model" (reviewed-with))))
+        (efrit-unsubscribe 'approval-changed listener)))))
+
+(defvar efrit-models--cache)
+(defvar efrit-models--recent)
+(defvar efrit-models-menu-flat-max)
+(defvar efrit-models-fallback)
+(defvar efrit-agent--repl-session)
+(defvar efrit-current-session-id)
+(declare-function efrit-agent-settings--approval-menu "efrit-agent-settings")
+
+(ert-deftest test-review-model-menu-is-under-the-approval-menu ()
+  "The approval dropdown holds a submenu of models for the reviewer.
+A model chosen there is the reviewer's for this agent, the agent's own
+model stays, the entry of the dropdown names the choice, and \"the
+default\" clears it."
+  (require 'efrit-agent-settings)
+  (require 'efrit-repl-session)
+  (require 'efrit-models)
+  (with-temp-buffer
+    (let* ((efrit-models--cache (cons (current-time) nil))
+           (efrit-models--recent nil)
+           (efrit-models-menu-flat-max 12)
+           (efrit-default-model "claude-1")
+           (efrit-review-model nil)
+           (efrit-models-fallback '("claude-2" "gpt-1"))
+           (efrit-current-session-id nil)
+           (efrit-agent--repl-session (efrit-repl-session-create temporary-file-directory))
+           (session efrit-agent--repl-session)
+           (submenu (lookup-key (efrit-agent-settings--approval-menu) [review-model])))
+      (should (keymapp submenu))
+      (funcall (lookup-key submenu [model:gpt-1]))
+      (should (equal "gpt-1" (efrit-session-review-model session)))
+      (should (equal "claude-1" (efrit-session-model session)))
+      (let* ((menu (efrit-agent-settings--approval-menu))
+             (label (nth 1 (cdr (assq 'review-model (cdr menu))))))
+        (message "the entry of the dropdown: %S" label)
+        (should (string-match-p "gpt-1" label))
+        (funcall (lookup-key (lookup-key menu [review-model]) [default])))
+      (should (equal "claude-1" (efrit-session-review-model session))))))
+
 (ert-deftest test-review-request-has-its-own-shorter-timeout ()
   "The review request runs under `efrit-review-timeout', not the turn
 request's `efrit-api-async-timeout' (300 s): a review call that stalled

@@ -419,6 +419,9 @@ Executes all ERT tests and displays results in a buffer."
 ;;;###autoload
 (autoload 'efrit-select-model "efrit-models"
   "Choose efrit-default-model from what the endpoint offers." t)
+;;;###autoload
+(autoload 'efrit-select-session-review-model "efrit-models"
+  "Choose the model that reviews this agent's tool calls." t)
 
 ;; Initialize on load
 (provide 'efrit)

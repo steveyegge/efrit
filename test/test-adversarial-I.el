@@ -656,8 +656,8 @@ when the current buffer is another agent's."
   "A model named like a fixed entry gets its own key, so the fixed entry stays."
   (let ((menu (make-sparse-keymap)))
     (define-key menu [default] '(menu-item "the default" ignore))
-    (efrit-agent-settings--model-item menu "default" "x")
-    (efrit-agent-settings--model-item menu "refresh" "x" "recent:")
+    (efrit-agent-settings--model-item menu "default" "x" #'ignore)
+    (efrit-agent-settings--model-item menu "refresh" "x" #'ignore "recent:")
     (should (eq 'ignore (lookup-key menu [default])))
     (should (functionp (lookup-key menu [model:default])))
     (should (functionp (lookup-key menu [model:recent:refresh])))
