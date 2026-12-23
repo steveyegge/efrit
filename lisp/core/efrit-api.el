@@ -747,6 +747,34 @@ a non-empty vector, or the last message's shape is unrecognized."
           messages))
     messages))
 
+(defun efrit-api-messages-with-trailing-text (messages text)
+  "Return MESSAGES with TEXT in one more text block at the end of the last message.
+For text that changes from one request to the next.  Call it on the
+result of `efrit-api-cacheable-messages': the new block comes after
+the block with the cache breakpoint, so the cached prefix does not
+hold TEXT, and a change of TEXT costs no new cache write of the
+conversation.  Non-destructive: the last message and its content are
+copied.  Returns nil when MESSAGES is empty, when its last message is
+not a user message, or when the shape of that message is not
+recognized.  The caller then sends TEXT another way."
+  (when (and (vectorp messages) (> (length messages) 0) (stringp text))
+    (let* ((idx (1- (length messages)))
+           (msg (aref messages idx))
+           (content (efrit-api--block-get msg "content"))
+           (block `(("type" . "text") ("text" . ,text)))
+           (new-content
+            (cond
+             ((not (equal (efrit-api--block-get msg "role") "user")) nil)
+             ((stringp content)
+              (vector `(("type" . "text") ("text" . ,content)) block))
+             ((and (vectorp content) (> (length content) 0))
+              (vconcat content (vector block)))))
+           (new-msg (and new-content (efrit-api--message-with-content msg new-content))))
+      (when new-msg
+        (let ((copy (copy-sequence messages)))
+          (aset copy idx new-msg)
+          copy)))))
+
 ;;; Tool Result Building
 
 (defun efrit-api-build-tool-result (tool-id result &optional is-error blocks)

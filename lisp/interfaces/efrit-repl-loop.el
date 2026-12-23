@@ -80,8 +80,10 @@ requiring an active efrit-do session (ef-dcn).")
 ;;; Engine Adapter
 
 (defun efrit-repl-loop--system-prompt (session-id)
-  "The command system prompt for SESSION-ID."
-  (efrit-do--command-system-prompt nil nil nil session-id nil))
+  "The command system prompt for SESSION-ID.
+Without the project notes and the TODO list: the adapter sends them
+with the last message of each request (`efrit-do--request-state-block')."
+  (efrit-do--command-system-prompt nil nil nil session-id nil t))
 
 ;; A defconst, not a defvar: the adapter is an instance of the
 ;; `efrit-loop-adapter' struct, and when a reload adds a slot to the
@@ -124,6 +126,7 @@ requiring an active efrit-do session (ef-dcn).")
    ;; The prompt, the schema and the dispatcher are the efrit-do
    ;; interface's; the engine only sees these three functions
    :system-prompt-fn #'efrit-repl-loop--system-prompt
+   :request-state-fn #'efrit-do--request-state-block
    :tools-fn #'efrit-do--get-current-tools-schema
    :dispatch-fn #'efrit-do--execute-tool
    ;; The agent buffer is this loop's surface: show the activity

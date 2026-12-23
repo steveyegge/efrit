@@ -115,9 +115,12 @@ CALLBACK and does the remhash)."
                           ; permission needs it (efrit-deferred): the replayed
                           ; calls' results and the user's denial go in place of
                           ; the results that said the calls waited.
-  shrink-history-fn)      ; (session tokens maximum) -> number of messages made
+  shrink-history-fn       ; (session tokens maximum) -> number of messages made
                           ; smaller, or nil.  Called when the API refused a request
                           ; of TOKENS tokens because it accepts MAXIMUM.
+  request-state-fn)       ; () -> text that changes during a turn (the notes, the
+                          ; TODO list), or nil.  It goes at the end of the last
+                          ; message of each request and is not stored.
 
 ;;; Helpers
 
@@ -669,7 +672,21 @@ engine has no view of which interface owns them."
           (format "the model's next turn (session %s, %d messages)"
                   (truncate-string-to-width (format "%s" session-id) 12 nil nil "…")
                   (length messages)))
-         (system-prompt (funcall (efrit-loop-adapter-system-prompt-fn adapter) session-id))
+         (base-system-prompt (funcall (efrit-loop-adapter-system-prompt-fn adapter) session-id))
+         ;; Text that changes during a turn goes after the cache
+         ;; breakpoint of the conversation.  The system prompt is
+         ;; before every message in the cached prefix, so a change
+         ;; there made the API write the whole conversation again.
+         (state (when-let* ((fn (efrit-loop-adapter-request-state-fn adapter)))
+                  (funcall fn)))
+         (marked-messages (efrit-api-cacheable-messages messages))
+         (messages-with-state (and state (efrit-api-messages-with-trailing-text
+                                          marked-messages state)))
+         ;; no user message at the end to carry the text: the system
+         ;; prompt carries it
+         (system-prompt (if (and state (not messages-with-state))
+                            (concat base-system-prompt "\n\n" state)
+                          base-system-prompt))
          ;; the look-back request must be answered in text (efrit-lookback,
          ;; 0.33.0).  The tools stay in the request and `tool_choice'
          ;; forbids their use: a request that carries tool_use and
@@ -684,7 +701,7 @@ engine has no view of which interface owns them."
           ;; model button, /model), else the default (0.23.0)
           `(("model" . ,(efrit-session-model))
             ("max_tokens" . ,efrit-default-max-tokens)
-            ("messages" . ,(efrit-api-cacheable-messages messages))
+            ("messages" . ,(or messages-with-state marked-messages))
             ("system" . ,(efrit-api-cacheable-system system-prompt))
             ,@(when (and tools (> (length tools) 0))
                 `(("tools" . ,(efrit-api-cacheable-tools tools))

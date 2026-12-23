@@ -588,6 +588,60 @@ with the error.  The next turn sends again once more."
       (should (equal reason "end_turn"))
       (should (equal "second turn" (efrit-repl-session-last-answer session))))))
 
+(ert-deftest test-repl-loop-todos-and-notes-stay-out-of-the-system-prompt ()
+  "The TODO list and the project notes go at the end of the last message
+of a request, after the cache breakpoint.  The system prompt does not
+hold them, so a todo_write leaves the system prompt as it was.  In the
+system prompt, a change of the list made the API write the whole
+conversation to the cache again: after one todo_write a request read
+26,743 cached tokens and wrote 267,397 (`*efrit-log*', 2026-12-16)."
+  (require 'efrit-todo)
+  (let* ((efrit-api-prompt-caching t)
+         (efrit-notes-enabled nil)
+         (session (efrit-repl-session-create))
+         (id (efrit-repl-session-id session))
+         (captured nil)
+         (send (lambda ()
+                 (efrit-loop-api-call id (vconcat (efrit-repl-session-get-api-messages session))
+                                      #'ignore efrit-repl-loop--adapter)
+                 (let ((messages (cdr (assoc "messages" captured))))
+                   (efrit-api--block-get (aref messages (1- (length messages))) "content")))))
+    (efrit-repl-session-add-user-message session "go")
+    (cl-letf (((symbol-function 'efrit-api-stream-request)
+               (lambda (data &rest _) (setq captured data)))
+              ((symbol-function 'efrit-api-request-async)
+               (lambda (data &rest _) (setq captured data))))
+      (efrit-with-session id
+        (efrit-todo-clear)
+        (let ((before (efrit-repl-loop--system-prompt id)))
+          (efrit-todo-add "write the S2 test")
+          ;; `null', `eq' and `integerp' around the tests: a failed `should'
+          ;; prints the arguments of its form, and a system prompt has
+          ;; over 100,000 characters
+          (should (null (string-match-p "write the S2 test" before)))
+          (should (eq t (string= before (efrit-repl-loop--system-prompt id))))
+          (let* ((content (funcall send))
+                 (system (cdr (assoc "system" captured)))
+                 (system-text (cdr (assoc "text" (aref system 0))))
+                 (state (aref content (1- (length content))))
+                 (state-text (efrit-api--block-get state "text")))
+            (message "system prompt: %d characters; blocks of the last message: %d; the last block: %s"
+                     (length system-text) (length content) state-text)
+            (should (null (string-match-p "CURRENT TODOs" system-text)))
+            (should (= 2 (length content)))
+            (should (efrit-api--block-get (aref content 0) "cache_control"))
+            (should-not (efrit-api--block-get state "cache_control"))
+            (should (string-prefix-p "<efrit-state>" state-text))
+            (should (string-match-p "CURRENT TODOs:\n.*write the S2 test" state-text))
+            ;; the system prompt says what the block is
+            (should (integerp (string-match-p "<efrit-state>" system-text))))
+          ;; the stored history does not keep the block
+          (should (equal "go" (alist-get 'content (car (last (efrit-repl-session-api-messages session))))))
+          ;; nothing to say: no block
+          (efrit-todo-clear)
+          (should-not (efrit-do--request-state-block))
+          (should (= 1 (length (funcall send)))))))))
+
 (ert-deftest test-repl-loop-prompt-too-long-error-names-the-handoff ()
   "The error of a request that stays too long names /handoff as the next step.
 A token count can hold the digits 401, and the text must not read as

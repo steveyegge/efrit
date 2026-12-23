@@ -102,7 +102,8 @@ Each entry contains: (session callback iteration-count)")
                                                tool-name))
    :event-fn #'efrit-progress-insert-event
    :system-prompt-fn (lambda (session-id)
-                       (efrit-do--command-system-prompt nil nil nil session-id nil))
+                       (efrit-do--command-system-prompt nil nil nil session-id nil t))
+   :request-state-fn #'efrit-do--request-state-block
    :tools-fn #'efrit-do--get-current-tools-schema
    :dispatch-fn #'efrit-do--execute-tool
    ;; as the session's code (see `efrit-with-session'): the sandbox's

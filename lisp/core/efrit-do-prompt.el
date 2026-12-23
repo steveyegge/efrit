@@ -453,11 +453,39 @@ so the model can target the right host; no task logic."
               remote
               (string-remove-suffix "/" root)))))
 
-(defun efrit-do--command-system-prompt (&optional retry-count error-msg previous-code session-id work-log)
+(defconst efrit-do--request-state-rule
+  (concat
+   "- STATE BLOCK: the last user message of a request can end with an <efrit-state> block. It holds\n"
+   "  the project's notes and your TODO list as they are at that request. efrit adds it to each\n"
+   "  request and does not keep it in the conversation. It is context from efrit, not text the\n"
+   "  user wrote\n")
+  "What the system prompt says about the block of `efrit-do--request-state-block'.")
+
+(defun efrit-do--notes-section ()
+  "The project notes for a prompt, or \"\".  A failure is logged, and gives \"\"."
+  (condition-case err (efrit-notes-prompt-section)
+    (error (efrit-log 'warn "notes: prompt section failed: %s" (error-message-string err)) "")))
+
+(defun efrit-do--request-state-block ()
+  "The text that goes at the end of the last message of a request, or nil.
+The project notes and the TODO list of the session whose code runs,
+inside <efrit-state> tags.  Both change during a turn.  The system
+prompt comes before the messages in the prefix that the API caches,
+so in the system prompt each change made the API write the whole
+conversation to its cache again.  nil when there are no notes and no
+TODOs."
+  (let ((body (string-trim (concat (efrit-do--notes-section) (efrit-todo-format-for-prompt)))))
+    (unless (string-empty-p body)
+      (concat "<efrit-state>\n" body "\n</efrit-state>"))))
+
+(defun efrit-do--command-system-prompt (&optional retry-count error-msg previous-code session-id work-log state-in-message)
   "Generate system prompt for command execution with optional context.
 Uses previous command context if available. If RETRY-COUNT is provided,
 include retry-specific instructions with ERROR-MSG and PREVIOUS-CODE.
-If SESSION-ID is provided, include session continuation protocol with WORK-LOG."
+If SESSION-ID is provided, include session continuation protocol with WORK-LOG.
+With STATE-IN-MESSAGE the prompt leaves out the project notes and the
+TODO list and says where they are: the caller sends
+`efrit-do--request-state-block' with the last message of the request."
   (let ((context-info (when efrit-do--last-result
                         (let ((recent-items (efrit-do--get-context-items 1)))
                           (when recent-items
@@ -502,6 +530,7 @@ If SESSION-ID is provided, include session continuation protocol with WORK-LOG."
                   (efrit-tool--get-project-root)
                   (if efrit-project-root " (explicitly set)" " (auto-detected)"))
           (efrit-do--remote-root-guidance)
+          (if state-in-message efrit-do--request-state-rule "")
           "- EDITOR CONTEXT: each user message begins with an <editor-context> block describing the\n"
           "  buffer the user is working in (file, mode, point, active region, diagnostics, project).\n"
           "  'This buffer', 'here', 'the region', 'this function' refer to THAT buffer, not the efrit\n"
@@ -695,10 +724,7 @@ If SESSION-ID is provided, include session continuation protocol with WORK-LOG."
 
           ;; what earlier sessions concluded about this project
           ;; (efrit-notes, 0.33.0)
-          (or (and (fboundp 'efrit-notes-prompt-section)
-                   (condition-case err (efrit-notes-prompt-section)
-                     (error (efrit-log 'warn "notes: prompt section failed: %s" (error-message-string err)) "")))
-              "")
+          (if state-in-message "" (efrit-do--notes-section))
 
           ;; User/site extension point
           (efrit-do--run-system-prompt-functions session-id)
@@ -717,7 +743,7 @@ If SESSION-ID is provided, include session continuation protocol with WORK-LOG."
           "Remember: Generate safe, valid Elisp and execute immediately."
           (or context-info "")
           (or retry-info "")
-          (efrit-todo-format-for-prompt))))
+          (if state-in-message "" (efrit-todo-format-for-prompt)))))
 
 (provide 'efrit-do-prompt)
 
