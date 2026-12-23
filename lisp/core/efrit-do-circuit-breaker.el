@@ -18,6 +18,7 @@
 (require 'efrit-common)
 (require 'efrit-log)
 (require 'efrit-limits)
+(require 'efrit-lookback)   ; the reviewer decides at the tool-call cap
 (require 'cl-lib)
 (require 'seq)
 
@@ -424,6 +425,20 @@ Uses efrit--safe-execute for error handling."
                                    tool-name (efrit-do--target-count tool-name tool-input)
                                    (truncate-string-to-width (efrit-do--tool-target tool-input) 80 nil nil "…")
                                    efrit-do-max-calls-per-target)))
+
+                ;; At the cap, at a level where the reviewer decides:
+                ;; nobody is asked here.  The call is refused, and the
+                ;; loop asks the model for a look-back before its next
+                ;; request (`efrit-lookback-note-limit').
+                ((let ((cap (efrit-do--tool-call-cap)))
+                   (and (> cap 0)
+                        (>= efrit-do--session-tool-count cap)
+                        efrit-current-session-id
+                        (efrit-lookback-reviewer-decides-p efrit-current-session-id 'max-tool-calls)))
+                 (efrit-lookback-note-limit efrit-current-session-id 'max-tool-calls
+                                            efrit-do--session-tool-count)
+                 (cons nil (format "Tool-call limit for this turn reached (%d). This call did not run, and no tool runs now. Next, efrit asks you to look back over the turn; a reviewer reads the look-back and decides if the turn goes on."
+                                   efrit-do--session-tool-count)))
 
                 ;; Check the per-turn tool-call cap.  At the cap, ask
                 ;; before tripping: a long task is not a loop.  A

@@ -66,9 +66,9 @@ nil restores the old behaviour: the turn ends at the cap."
   :group 'efrit-limits)
 
 (defcustom efrit-limits-reviewer-raise-levels '(verify auto YOLO)
-  "Approval levels at which the reviewer decides a raise of the API-call limit.
+  "Approval levels at which the reviewer decides a raise of a call limit.
 When a session at one of these levels reaches the limit of API calls
-for one turn, no question opens.  The model writes a look-back that
+or of tool calls for one turn, no question opens.  The model writes a look-back that
 says what is done, what is left and how many more calls it asks for
 \(efrit-lookback).  The reviewer's model reads the task, the facts
 that efrit counted and the look-back, and lets the turn go on or ends
@@ -557,10 +557,10 @@ session has no level of its own and is asked."
 
 (defun efrit-limits-reviewer-raise-p (name)
   "Non-nil when limit NAME, reached now, goes to the reviewer and opens no question.
-True for the limit of API calls when the session whose code runs is at
-a level in `efrit-limits-reviewer-raise-levels'.  Code that runs
-outside any session has no level and is asked."
-  (and (eq name 'max-iterations)
+True for the limits of API calls and of tool calls when the session
+whose code runs is at a level in `efrit-limits-reviewer-raise-levels'.
+Code that runs outside any session has no level and is asked."
+  (and (memq name '(max-iterations max-tool-calls))
        (efrit-approval--session)
        (memq (efrit-approval-level) efrit-limits-reviewer-raise-levels)
        t))

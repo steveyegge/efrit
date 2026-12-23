@@ -231,10 +231,13 @@ The body of `efrit-loop-continue-iteration', which see."
          ;; tools, for a look-back (efrit-lookback, 0.33.0); the
          ;; response handler reads its status.  The turn's last request
          ;; of all is not followed by another.
-         ((and (> max-iterations 0) (>= iteration-count max-iterations)
-               (efrit-lookback-wanted-p session-id))
-          (efrit-log 'warn "%s %s hit iteration limit (%d); asking for a look-back"
-                     name session-id max-iterations)
+         ;; The same for a tool call that the circuit breaker refused
+         ;; at the tool-call cap (`efrit-lookback-note-limit').
+         ((and (efrit-lookback-wanted-p session-id)
+               (or (and (> max-iterations 0) (>= iteration-count max-iterations))
+                   (efrit-lookback-pending-limit session-id)))
+          (efrit-log 'warn "%s %s hit the limit of %s; asking for a look-back"
+                     name session-id (efrit-lookback-limit-words session-id))
           (efrit-lookback-begin session-id
                                 (efrit-lookback-task-text (funcall (efrit-loop-adapter-messages-fn adapter) session)))
           (puthash session-id
@@ -1023,17 +1026,20 @@ by one step."
             (when (efrit-loop--session-active-p session adapter)
               (efrit-lookback-note-verdict session-id verdict why)
               (if (eq verdict 'continue)
-                  (let ((note (efrit-lookback-go-on session-id))
-                        ;; the look-back itself used an iteration past
-                        ;; the cap: the step counts from what was used,
-                        ;; or the raised cap is reached at once
-                        (used (or (nth 2 (gethash session-id (efrit-loop-adapter-state-hash adapter))) 0)))
-                    ;; one step more, this turn only; the next cap asks
-                    ;; (or judges) again
-                    (efrit-limits-set 'max-iterations
-                                      (+ used (efrit-lookback-granted-calls
-                                               session-id (car (efrit-limits-default 'max-iterations))))
-                                      'once
+                  (let* ((pending (efrit-lookback-pending-limit session-id))
+                         (limit (efrit-lookback-limit-name session-id))
+                         ;; the raise counts from what was used.  The
+                         ;; look-back itself used an iteration past the
+                         ;; cap, so a raise from the cap is reached at once
+                         (used (if pending
+                                   (cdr pending)
+                                 (or (nth 2 (gethash session-id (efrit-loop-adapter-state-hash adapter))) 0)))
+                         (granted (efrit-lookback-granted-calls
+                                   session-id (car (efrit-limits-default limit))))
+                         ;; clears the pending limit: read it first
+                         (note (efrit-lookback-go-on session-id)))
+                    ;; this turn only; the next cap asks (or judges) again
+                    (efrit-limits-set limit (+ used granted) 'once
                                       (efrit-limits-project-root))
                     (funcall (efrit-loop-adapter-add-tool-results-fn adapter) session
                              (list `((type . "text") (text . ,note))))

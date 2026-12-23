@@ -67,16 +67,19 @@ it, the limit asks the user."
   :group 'efrit-lookback)
 
 (defconst efrit-lookback-limit-note
-  "The limit of API calls in one turn is reached. Call no tool now, even if one would help (none is offered). Begin with one line: \"Status: finished\" when the task is done (what follows is then your answer to the user), \"Status: blocked\" when you need the user, or \"Status: continue\" when there is more to do. Then look back over this turn, with the facts below: what is done, what failed and why, what is left, the plan for the next step, and what the user should check."
-  "What the system prompt says for the look-back request.")
+  "The limit of %s in one turn is reached. Call no tool now, even if one would help (none is offered). Begin with one line: \"Status: finished\" when the task is done (what follows is then your answer to the user), \"Status: blocked\" when you need the user, or \"Status: continue\" when there is more to do. Then look back over this turn, with the facts below: what is done, what failed and why, what is left, the plan for the next step, and what the user should check."
+  "What the system prompt says for the look-back request.
+A format string for the kind of call whose limit is reached
+\(`efrit-lookback-limit-words').")
 
 (defconst efrit-lookback-proposal-note
-  "A reviewer reads this look-back and decides if the turn goes on. With \"Status: continue\", add one line \"More calls: N\": the number of API calls that the rest of the task needs. Ask for what the plan needs, and no more."
+  "A reviewer reads this look-back and decides if the turn goes on. With \"Status: continue\", add one line \"More calls: N\": the number of %s that the rest of the task needs. Ask for what the plan needs, and no more."
   "What the system prompt adds to the look-back request when the reviewer decides.
-See `efrit-lookback-reviewer-decides-p'.")
+A format string, as `efrit-lookback-limit-note'.  See
+`efrit-lookback-reviewer-decides-p'.")
 
 (defconst efrit-lookback-resume-note
-  "You reached the limit of API calls and looked back; a judge read your look-back and the facts and let you go on. Follow your plan, and change the approach where the look-back or the facts show what went wrong."
+  "You reached a limit of calls for one turn and looked back; a judge read your look-back and the facts and let you go on. Follow your plan, and change the approach where the look-back or the facts show what went wrong."
   "What the system prompt says for the first request after the turn goes on.")
 
 (defconst efrit-lookback-resume-frame
@@ -161,9 +164,10 @@ Looking: the limit note and the facts.  Resumed: the resume note, the
 look-back and the judge's verdict."
   (pcase (efrit-lookback--get session-id :phase)
     ('looking
-     (concat "\n\nROUND LIMIT:\n" efrit-lookback-limit-note
-             (if (efrit-lookback-reviewer-decides-p session-id)
-                 (concat " " efrit-lookback-proposal-note)
+     (concat "\n\nROUND LIMIT:\n"
+             (format efrit-lookback-limit-note (efrit-lookback-limit-words session-id))
+             (if (efrit-lookback-reviewer-decides-p session-id (efrit-lookback-limit-name session-id))
+                 (concat " " (format efrit-lookback-proposal-note (efrit-lookback-limit-words session-id)))
                "")
              "\n\nFacts of this turn, counted by efrit:\n" (efrit-guard-digest session-id) "\n"))
     ('resumed
@@ -252,13 +256,33 @@ look-back, `efrit-limits-continue-step'."
         (cap (max (or default-limit 0) efrit-limits-continue-step)))
     (if asked (max 1 (min asked cap)) efrit-limits-continue-step)))
 
-(defun efrit-lookback-reviewer-decides-p (session-id)
-  "Non-nil when the reviewer decides if SESSION-ID's turn goes on at the limit of API calls.
+(defun efrit-lookback-note-limit (session-id name current)
+  "Record that limit NAME of SESSION-ID, reached at CURRENT, waits for a look-back.
+For a limit that is found inside a tool call (`max-tool-calls').  The
+call is refused there, and the loop starts the look-back before its
+next request."
+  (efrit-lookback--set session-id :pending-limit (cons name current)))
+
+(defun efrit-lookback-pending-limit (session-id)
+  "(NAME . CURRENT) of the limit of SESSION-ID that waits for a look-back, or nil."
+  (efrit-lookback--get session-id :pending-limit))
+
+(defun efrit-lookback-limit-name (session-id)
+  "The limit that SESSION-ID's look-back is about: `max-tool-calls' or `max-iterations'."
+  (or (car (efrit-lookback-pending-limit session-id)) 'max-iterations))
+
+(defun efrit-lookback-limit-words (session-id)
+  "The calls that the limit of SESSION-ID's look-back counts, in words for the model."
+  (if (eq (efrit-lookback-limit-name session-id) 'max-tool-calls) "tool calls" "API calls"))
+
+(defun efrit-lookback-reviewer-decides-p (session-id &optional name)
+  "Non-nil when the reviewer decides if SESSION-ID's turn goes on at limit NAME.
+NAME is `max-iterations' (the default) or `max-tool-calls'.
 The look-back is on, the session is at a level in
 `efrit-limits-reviewer-raise-levels', and continues are left.  The
 limit then opens no question: the look-back is the proposal."
   (and efrit-lookback-enabled
-       (efrit-limits-reviewer-raise-p 'max-iterations)
+       (efrit-limits-reviewer-raise-p (or name 'max-iterations))
        (< (or (efrit-lookback--get session-id :continues) 0) efrit-lookback-max-continues)))
 
 (defun efrit-lookback-judge-wanted-p (session-id)
@@ -285,9 +309,10 @@ then a failure read as CONTINUE).  The request is a side request
                         (concat
                          (or (efrit-lookback--get session-id :look-back) "(none)")
                          ;; the number that CONTINUE gives, after the cap
-                         (format "\n\nCONTINUE gives the agent %d more API calls in this turn. Say CONTINUE only when the plan makes sense and the facts show progress."
+                         (format "\n\nCONTINUE gives the agent %d more %s in this turn. Say CONTINUE only when the plan makes sense and the facts show progress."
                                  (efrit-lookback-granted-calls
-                                  session-id (car (efrit-limits-default 'max-iterations))))))))
+                                  session-id (car (efrit-limits-default (efrit-lookback-limit-name session-id))))
+                                 (efrit-lookback-limit-words session-id))))))
     (efrit-ask-once prompt
                     (lambda (text err)
                       (let* ((verdict (if err 'failed (efrit-lookback-parse-verdict text)))
@@ -324,6 +349,7 @@ then a failure read as CONTINUE).  The request is a side request
 Returns the user message text that carries the turn to the next request."
   (efrit-lookback--set session-id :continues (1+ (or (efrit-lookback--get session-id :continues) 0)))
   (efrit-lookback--set session-id :phase 'resumed)
+  (efrit-lookback--set session-id :pending-limit nil)
   (efrit-publish 'look-back-continued `((:session-id . ,session-id)
                                         (:count . ,(efrit-lookback--get session-id :continues))))
   (format "%sGo on with the plan in your look-back (%d of %d). The judge said: %s"

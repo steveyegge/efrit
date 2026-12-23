@@ -295,6 +295,70 @@ At the next limit the question opens, as at level manual."
       (should (= 4 (length prompts)))
       (should (equal reason "end_turn")))))
 
+(ert-deftest test-lookback-tool-call-cap-goes-to-the-reviewer ()
+  "At a level in `efrit-limits-reviewer-raise-levels' the circuit breaker
+asks nobody at the tool-call cap.  It refuses the call, does not trip,
+and records that the cap waits for a look-back."
+  (let* ((session (efrit-repl-session-create))
+         (id (efrit-repl-session-id session))
+         (efrit-limits-reviewer-raise-levels '(verify))
+         (efrit-do-max-tool-calls-by-level '((verify . 3)))
+         (efrit-do-circuit-breaker-enabled t)
+         (efrit-limits-ask t) (noninteractive nil) (asked 0))
+    (efrit-approval-set 'verify session)
+    (cl-letf (((symbol-function 'efrit-limits--define-menu) (lambda () nil))
+              ((symbol-function 'efrit-limits--ask-in-echo-area)
+               (lambda () (cl-incf asked) nil)))
+      (efrit-with-session id
+        (efrit-do--circuit-breaker-reset)
+        (efrit-lookback-reset id)
+        (setq efrit-do--session-tool-count 3)
+        (unwind-protect
+            (let ((r (efrit-do--circuit-breaker-check-limits "read_file" nil)))
+              (message "check %S, asked %d, tripped %S" r asked efrit-do--circuit-breaker-tripped)
+              (should-not (car r))
+              (should (= 0 asked))
+              (should-not efrit-do--circuit-breaker-tripped)
+              (should (string-match-p "look back" (cdr r)))
+              (should (equal '(max-tool-calls . 3) (efrit-lookback-pending-limit id))))
+          (efrit-do--circuit-breaker-reset)
+          (efrit-lookback-reset id))))))
+
+(ert-deftest test-lookback-tool-call-cap-reviewer-lets-the-turn-go-on ()
+  "A call refused at the tool-call cap starts a look-back.  The reviewer's
+CONTINUE raises the cap by the calls that the look-back asks for, and
+the next tool call runs."
+  (let ((session (efrit-repl-session-create)) (reason nil) (ran 0))
+    (efrit-approval-set 'verify session)
+    (test-lookback--with-loop
+        (list (test-lookback--response (vector (test-lookback--use 1)) "tool_use")
+              (test-lookback--response (vector (test-lookback--use 2)) "tool_use")
+              (test-lookback--response (vector (test-lookback--text "Status: continue\nMore calls: 3")) "end_turn")
+              (test-lookback--response (vector (test-lookback--use 3)) "tool_use")
+              (test-lookback--response (vector (test-lookback--text "done")) "end_turn"))
+        (lambda () "CONTINUE\nfine")
+      (let ((efrit-limits-reviewer-raise-levels '(verify))
+            (efrit-do-max-tool-calls-by-level '((verify . 1)))
+            (efrit-do-circuit-breaker-enabled t))
+        ;; the stub of the macro goes around the dispatcher; this one
+        ;; checks and counts as the dispatcher does
+        (cl-letf (((symbol-function 'efrit-do--execute-tool-string)
+                   (lambda (item)
+                     (let* ((name (gethash "name" item)) (input (gethash "input" item))
+                            (check (efrit-do--circuit-breaker-check-limits name input)))
+                       (if (not (car check))
+                           (concat "Error " (cdr check))
+                         (efrit-do--circuit-breaker-record-call name input)
+                         (cl-incf ran)
+                         "1")))))
+          (efrit-repl-continue session "go" (lambda (_s r) (setq reason r)))))
+      (message "reason %S, tools run %d, judged %d, requests %d" reason ran judged (length prompts))
+      (should (equal reason "end_turn"))
+      (should (= 2 ran))
+      (should (= 1 judged))
+      (should (string-match-p "limit of tool calls" (nth 2 (reverse prompts))))
+      (should (equal "done" (efrit-repl-session-last-answer session))))))
+
 (ert-deftest test-lookback-judge-failure-ends-the-turn ()
   "A failed judge request ends the turn with the look-back as the
 answer: nobody said CONTINUE, so the turn does not go on by itself."

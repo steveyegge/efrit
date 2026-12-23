@@ -456,6 +456,8 @@ said 15/30 for a session whose cap was 100 (2026-12-16)."
   (test-limits--in-project
     (let* ((efrit-do-max-tool-calls-per-session 30)
            (efrit-do-max-tool-calls-by-level '((auto . 100)))
+           ;; the question is under test, not the reviewer's decision
+           (efrit-limits-reviewer-raise-levels nil)
            (efrit-do-circuit-breaker-enabled t)
            (efrit-limits-ask t) (noninteractive nil)
            (session (efrit-repl-session-create))
