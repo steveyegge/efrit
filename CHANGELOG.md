@@ -28,6 +28,109 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `efrit-api-url`: Use `efrit-api-base-url` in efrit-common.el instead. The legacy variable still works as an override but is deprecated.
 
 
+## [0.39.4] - 2026-12-23
+
+### Added
+- A `start_session` tool. It makes an agent buffer for a directory and
+  starts its first turn with a message that the model wrote. The user
+  is asked at each call, with the directory and the message in view.
+  No grant covers it, and with nobody at the keyboard it is refused.
+- `vcs_stage`, `vcs_unstage`, `vcs_commit` and `vcs_push` tools. A
+  push asks the user every time.
+- Key `x` ("explain first") at the approval prompt. The request stays
+  undecided: the model gives its reason and makes the same request
+  again.
+- A reviewer model for each agent: the "reviewer model" submenu of the
+  approval dropdown, and `M-x efrit-select-session-review-model`.
+- The reviewer decides a raise of the per-turn limits of API calls and
+  of tool calls at the approval levels in
+  `efrit-limits-reviewer-raise-levels` (verify, auto, YOLO). The
+  look-back at the limit is the proposal, with a line "More calls: N".
+  After `efrit-lookback-max-continues` raises in one turn the user is
+  asked as before.
+- `efrit-repl-context-compress-to` (0.5). A request over the context
+  budget is elided until the text of its messages is that fraction of
+  its size. nil elides only until the request fits.
+- A read tool reads the buffer of a local file that is open, inside
+  the project or not, with no grant: `read_buffer`, `buffer_info`,
+  `buffer_scan`, `editor_state`, and the buffer argument of
+  `symbol_info`, `live_state` and `key_bindings`. A protected file, a
+  remote file and a guarded buffer with no file keep their rules.
+  `read_buffer` takes `refresh`, which reverts a buffer with no
+  unsaved edits when its file changed on disk.
+- The option list of a question ends with a button "type something
+  else". Key `e` on the button of an option puts that option in the
+  input for editing.
+- `make test-unit` prints the output of each failed test and takes
+  `TEST_SELECTOR`, a regexp on test names.
+
+### Changed
+- Per-turn limits by approval level: 1000 tool calls and 1000 API
+  calls at levels verify and auto, 5000 of each at YOLO
+  (`efrit-do-max-tool-calls-by-level`,
+  `efrit-limits-max-iterations-by-level`). Level manual keeps the
+  plain options.
+- The working-seconds limit is raised without a question at levels
+  verify, auto and YOLO.
+- Settings and grants use one key for a project root, and settings go
+  to the checkout that holds the root, as grants do. A settings file
+  below the checkout root is not read: move it to
+  `<checkout>/.efrit/settings.json`.
+- `*Messages*` is not a guarded buffer.
+- A session with no chosen directory is rooted at the checkout of the
+  buffer's directory. An instance made for a directory, and `/cd`,
+  stay as given.
+- A question from the model is answered from one list in the chat. No
+  popup opens.
+- The project notes and the TODO list go in an `<efrit-state>` block
+  at the end of the last user message of a request, after the cache
+  breakpoint. The system prompt does not hold them, so a `todo_write`
+  leaves the system prompt as it was.
+- Two instruction files with the same text reach the prompt once. The
+  more specific file keeps the text.
+- A retry of a request inside the retry budget goes to the efrit log
+  and is not shown in the transcript.
+- `eval_sexp` refuses a form that names an option behind a per-turn
+  limit.
+
+### Fixed
+- An answer that was cut inside a tool call does not end the turn.
+- An answer with no text and no tool call that stopped at `max_tokens`
+  ends the turn with an error that names the limit. The request is not
+  sent again.
+- The context guard counts a request as the API does: it uses the
+  input count that the last response reported. A request that the API
+  refuses as too long is elided and sent again once.
+- `read_image` sends the image to the model. It sent the path, the
+  size and the type only.
+- `vcs_status` counts ahead and behind with `git rev-list`, and
+  reports null, not 0, when the count is unknown.
+- A log read through `efrit-vcs-log` leaves the caller's buffer
+  current.
+- efrit-buffer-watch keeps the modification tick only. A
+  `track-changes` tracker cleared the `before-change-functions` of an
+  agent buffer.
+- A "$" in `TEST_SELECTOR` reaches the test runner.
+- `<return>` reaches an open transient menu with point in the input.
+  The input keymap bound `<return>`, and a menu with a RET suffix
+  refused the key.
+- A typed answer to a question keeps its digits: after any typed text
+  a digit is text, not the key of an option.
+- The hard tool-call caps follow a raise of the tool-call limit.
+- A retry timer that fires more than
+  `efrit-reconnect-late-timer-seconds` (60) late starts the count of
+  retries over. A laptop that slept spent the retry budget in its
+  sleep.
+- During a request the header names the key that cancels the turn. The
+  text header named `k`, which inserts a letter.
+- efrit's global advice is installed once, not for each agent buffer:
+  `efrit-agent-mode` in a new buffer reaches no advice installer when
+  the advice is in place. The eval sandbox refuses an installer inside
+  an eval, and its refusal names the efrit functions that reached the
+  installer.
+- An agent buffer whose setup or first turn fails is killed, and
+  nobody is asked (`efrit-agent-instance-discard`).
+
 ## [0.39.3] - 2026-12-15
 
 ### Added
