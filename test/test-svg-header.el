@@ -130,6 +130,31 @@ turned the header into unparsable XML (blank header on every open)."
                 (insert xml)
                 (car (xml-parse-region (point-min) (point-max))))))))
 
+(ert-deftest test-svg-header-shows-a-working-hint-during-a-request ()
+  "While a request is in flight the graphical header names the key that
+cancels the turn, and the two menus.  The header had a key hint only
+when nothing ran.  The text header named \"k\" for cancel, and that key
+inserts a letter."
+  (test-svg--in-agent-buffer
+    (let* ((m (efrit-agent-svg--model))
+           (hint (alist-get :hint m))
+           (xml (with-temp-buffer (svg-print (efrit-agent-svg--build m)) (buffer-string))))
+      (message "working hint: %S" hint)
+      (should (stringp hint))
+      (should (string-match "\\`\\(.+\\) cancels · C-c \\? buffer menu · C-c C-m efrit menu\\'" hint))
+      ;; the key that the hint names cancels, with point in the input too
+      (let* ((key (kbd (match-string 1 hint)))
+             (in-input (lookup-key efrit-agent-input-mode-map key)))
+        (should (eq 'efrit-agent-cancel (lookup-key efrit-agent-mode-map key)))
+        (should (or (null in-input) (numberp in-input) (eq in-input 'efrit-agent-cancel))))
+      (should (string-match-p "cancels" xml))
+      ;; the text header names the same keys
+      (let ((efrit-agent-header-style 'text))
+        (should (string-match-p (regexp-quote hint) (efrit-agent-svg-header)))))
+    ;; nothing in flight: the input hint, as before
+    (setq efrit-agent--status 'idle efrit-agent--thinking-label nil)
+    (should (string-match-p "sends/steers" (alist-get :hint (efrit-agent-svg--model))))))
+
 (ert-deftest test-svg-header-failed-render-is-not-cached ()
   "A render error shows the text header for that redisplay only; the
 next redisplay tries the SVG again.  Caching the fallback left the

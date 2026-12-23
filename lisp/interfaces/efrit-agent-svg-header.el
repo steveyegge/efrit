@@ -58,6 +58,7 @@
 (declare-function efrit-agent--format-header-line "efrit-agent-render")
 (declare-function efrit-agent--usage-segment "efrit-agent-render")
 (declare-function efrit-agent-input-hint "efrit-agent-render")
+(declare-function efrit-agent-working-hint "efrit-agent-render")
 (declare-function efrit-agent-agents-hint "efrit-agent-render")
 (declare-function efrit-context-describe "efrit-context-sources")
 (declare-function efrit-context-target-outside-root-p "efrit-context-sources" (&optional target root))
@@ -206,9 +207,12 @@ kept coarse so the cache repeats: see `efrit-agent-header-elapsed-step'."
       (:folder . ,efrit-agent-settings-folder-glyph)
       (:usage . ,(and usage (substring-no-properties usage)))
       (:usage-face . ,(and usage (get-text-property 0 'face usage)))
-      ;; Key hint while nothing is running: the chat-client convention
-      ;; is not the Emacs one, so say it where the eye lands
-      (:hint . ,(and (not efrit-agent--thinking-label) (efrit-agent-input-hint)))
+      ;; Key hint where the eye lands.  With no request in flight: how
+      ;; to send, because the chat-client convention is not the Emacs
+      ;; one.  During a request: how to cancel it
+      (:hint . ,(if efrit-agent--thinking-label
+                    (efrit-agent-working-hint)
+                  (efrit-agent-input-hint)))
       ;; several agents: how to move between them (row 2, after the session)
       (:agents . ,(and (fboundp 'efrit-agent-agents-hint) (efrit-agent-agents-hint)))
       (:directory . ,(and root (abbreviate-file-name root)))

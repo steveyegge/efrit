@@ -537,8 +537,7 @@ Shows: status │ elapsed │ mode │ verbosity │ tool count │ hints"
        ((or 'idle 'waiting)
         (concat sep (propertize (efrit-agent-input-hint) 'face 'efrit-agent-timestamp)))
        ('working
-        (concat sep (propertize "k:cancel  C-c ?:menu"
-                                'face 'efrit-agent-timestamp)))
+        (concat sep (propertize (efrit-agent-working-hint) 'face 'efrit-agent-timestamp)))
        (_ ""))
      (when-let* ((agents (efrit-agent-agents-hint)))
        (concat sep (propertize agents 'face 'efrit-agent-timestamp))))))
@@ -582,6 +581,41 @@ who rebinds them sees their own keys; the result is cached per keymap."
             (funcall key 'efrit-agent-input-send-override "M-RET")
             (funcall key 'efrit-agent-input-history-prev "M-p")
             (funcall key 'efrit-agent-input-history-next "M-n"))))
+
+(defvar efrit-agent--working-hint-cache nil
+  "(MAP INPUT-MAP HINT): the working hint last computed and the two keymaps it came from.
+As `efrit-agent--input-hint-cache': the header asks on every redisplay
+of a turn.")
+
+(defun efrit-agent-working-hint ()
+  "The one-line key hint while a turn runs: how to cancel it, and the two menus.
+The cancel key is looked up, so a user who rebinds it sees their own
+key.  The result is cached per pair of keymaps."
+  (let ((map (and (boundp 'efrit-agent-mode-map) efrit-agent-mode-map))
+        (input-map (and (boundp 'efrit-agent-input-mode-map) efrit-agent-input-mode-map)))
+    (if (and efrit-agent--working-hint-cache
+             (eq (nth 0 efrit-agent--working-hint-cache) map)
+             (eq (nth 1 efrit-agent--working-hint-cache) input-map))
+        (nth 2 efrit-agent--working-hint-cache)
+      (nth 2 (setq efrit-agent--working-hint-cache
+                   (list map input-map (efrit-agent--compute-working-hint map input-map)))))))
+
+(defun efrit-agent--compute-working-hint (map input-map)
+  "The working hint text from keymaps MAP and INPUT-MAP (see `efrit-agent-working-hint').
+MAP is the keymap of the agent buffer, and INPUT-MAP the keymap that
+is on top of it with point in the input.  A key of the cancel command
+that INPUT-MAP gives to another command is not named: the user types
+in the input during a turn, and that key does not cancel there."
+  (let* ((keys (and map (where-is-internal 'efrit-agent-cancel map)))
+         (reach-from-input
+          (cl-remove-if (lambda (key)
+                          (let ((binding (and input-map (lookup-key input-map key))))
+                            (and binding (not (numberp binding))
+                                 (not (eq binding 'efrit-agent-cancel)))))
+                        keys))
+         (key (or (car reach-from-input) (car keys))))
+    (format "%s cancels · C-c ? buffer menu · C-c C-m efrit menu"
+            (if key (key-description key) "C-c C-k"))))
 
 (defun efrit-agent-agents-hint ()
   "How to move between agent buffers, or nil when this is the only one.
