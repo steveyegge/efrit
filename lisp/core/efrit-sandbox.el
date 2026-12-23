@@ -2272,6 +2272,36 @@ buffers visiting a file inside the project are allowed without asking."
                               (buffer-name buffer)))
                      (t (format "the buffer %s has no file and is on a remote host" (buffer-name buffer))))))))))))
 
+(defun efrit-sandbox-buffer-readable-p (buffer &optional root)
+  "Non-nil if a read tool may read BUFFER without a `buffer' grant.
+True for a buffer that `efrit-sandbox-buffer-allowed-p' allows under
+ROOT, and for a buffer that visits a local file, inside ROOT or not.
+The user opened that file, and its text is in Emacs already, so a
+read of the buffer shows nothing that the user did not bring in.
+Not true for a file on `efrit-sandbox-always-deny', for efrit's own
+trust store, or for a remote file: those keep the rules of
+`efrit-sandbox-buffer-allowed-p'."
+  (or (efrit-sandbox-buffer-allowed-p buffer root)
+      (let ((file (buffer-local-value 'buffer-file-name buffer)))
+        (and (stringp file)
+             (not (file-remote-p file))
+             (not (efrit-sandbox--always-denied-name-p file))
+             (not (efrit-sandbox--trust-store-p (efrit-sandbox-canonical file)))))))
+
+(defun efrit-sandbox-check-buffer-read (buffer &optional tool detail)
+  "Ensure a read tool may read BUFFER, asking for a `buffer' grant if not.
+As `efrit-sandbox-check-buffer', which see for TOOL and DETAIL, but a
+buffer that `efrit-sandbox-buffer-readable-p' allows passes with no
+question.  Every other case is `efrit-sandbox-check-buffer's, unchanged.
+For a tool that reads a buffer and changes nothing in it.  A tool that
+changes the buffer calls `efrit-sandbox-check-buffer'."
+  (let ((live (get-buffer buffer)))
+    (if (and efrit-sandbox-enabled
+             (buffer-live-p live)
+             (efrit-sandbox-buffer-readable-p live))
+        t
+      (efrit-sandbox-check-buffer buffer tool detail))))
+
 (defun efrit-sandbox-describe-request (req)
   "One-line human description of REQ for prompts and tool results."
   (let ((cap (efrit-sandbox-request-cap req))

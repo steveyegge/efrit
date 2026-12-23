@@ -189,6 +189,22 @@ Returns a string describing the edit operation."
 
 ;;; Buffer Reading Tool
 
+(require 'efrit-file-io)   ; efrit-file-refresh-buffer
+(declare-function efrit-sandbox-check-buffer-read "efrit-sandbox" (buffer &optional tool detail))
+
+(defun efrit-tool-read-buffer-refresh (buffer wanted)
+  "Refresh BUFFER from its file before a read, when WANTED (a JSON boolean) is true.
+Returns the words that the header of the read adds, or nil when no
+refresh was asked for or the file did not change on disk.  The buffer
+check runs first, as for the read itself.  A buffer with unsaved
+edits is left as it is: the words say so, and the read shows the
+buffer."
+  (when (efrit-json-bool wanted)
+    (efrit-sandbox-check-buffer-read buffer "read_buffer")
+    (pcase (efrit-file-refresh-buffer buffer)
+      ('reverted "; refreshed from the file, which changed on disk")
+      ('modified "; NOT refreshed: the file changed on disk and the buffer holds unsaved edits"))))
+
 (defun efrit-tool-read-buffer (args)
   "Read contents of a buffer.
 
@@ -209,7 +225,7 @@ Returns the buffer contents as a string."
         
         (unless buffer
           (error "Buffer %s not found" buffer-arg))
-        (efrit-sandbox-check-buffer buffer "read_buffer")
+        (efrit-sandbox-check-buffer-read buffer "read_buffer")
         ;; From here on, an edit by position is judged against this read
         (efrit-buffer-watch-note-read buffer)
 
@@ -274,7 +290,7 @@ point-max, narrowed, remote, and with commands the keymap listing."
 
         (unless buffer
           (error "Buffer %s not found" buffer-arg))
-        (efrit-sandbox-check-buffer buffer "buffer_info")
+        (efrit-sandbox-check-buffer-read buffer "buffer_info")
 
         (with-current-buffer buffer
           ;; the buffer's own minor modes: global ones (every buffer

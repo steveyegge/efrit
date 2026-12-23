@@ -1375,11 +1375,15 @@ TOOL-INPUT contains buffer, text, position, and optional replace fields."
                      ,@(when to-pos `((to-pos . ,to-pos))))))
         (format "\n[%s]" (efrit-tool-edit-buffer args)))))
 
+(declare-function efrit-tool-read-buffer-refresh "efrit-tool-edit-buffer" (buffer wanted))
+(declare-function efrit-sandbox-check-buffer-read "efrit-sandbox" (buffer &optional tool detail))
+
 (defun efrit-do--handle-read-buffer (tool-input)
   "Handle read_buffer: a buffer's text by name, whole or by line range.
 TOOL-INPUT has buffer (required) and optional start_line and end_line
-\(1-indexed, inclusive).  The read passes the sandbox's buffer check in
-`efrit-tool-read-buffer'.  A hidden chat-mode alias until 0.35.0, with
+\(1-indexed, inclusive), and refresh (revert the buffer from its file
+first, `efrit-tool-read-buffer-refresh').  The read passes the
+sandbox's buffer check in `efrit-tool-read-buffer'.  A hidden chat-mode alias until 0.35.0, with
 character positions; the model needs lines, as read_file gives them."
   (require 'efrit-tool-edit-buffer)
   (or (efrit-do--validate-hash-table tool-input "read_buffer")
@@ -1390,7 +1394,8 @@ character positions; the model needs lines, as read_file gives them."
              (end-line (gethash "end_line" tool-input)))
         (if (not buf)
             (format "\n[Error: no buffer named %s]" name)
-          (let* ((total (with-current-buffer buf (count-lines (point-min) (point-max))))
+          (let* ((refreshed (efrit-tool-read-buffer-refresh buf (gethash "refresh" tool-input)))
+                 (total (with-current-buffer buf (count-lines (point-min) (point-max))))
                  (first (if (integerp start-line) (max 1 start-line) 1))
                  (last (if (integerp end-line) (min total (max first end-line)) total))
                  (bounds (with-current-buffer buf
@@ -1403,7 +1408,7 @@ character positions; the model needs lines, as read_file gives them."
                                  (forward-line (- last first))
                                  (cons from (line-end-position)))))))
                  (text (efrit-tool-read-buffer `((buffer . ,buf) (start . ,(car bounds)) (end . ,(cdr bounds))))))
-            (format "\n[Buffer %s, lines %d-%d of %d]\n%s" (buffer-name buf) first last total text))))))
+            (format "\n[Buffer %s, lines %d-%d of %d%s]\n%s" (buffer-name buf) first last total (or refreshed "") text))))))
 
 (defun efrit-do--handle-buffer-info-alias (tool-input)
   "Alias handler for buffer_info.
@@ -1434,7 +1439,7 @@ used (see `efrit-context-target-buffer')."
     ;; A named buffer may visit a file outside the project; the default
     ;; target buffer is always allowed by the buffer rules.
     (when (and name (not (string-empty-p name)))
-      (efrit-sandbox-check-buffer buf "editor_state"))
+      (efrit-sandbox-check-buffer-read buf "editor_state"))
     (or (efrit-context-snapshot buf)
         "<editor-context>\n(no context sources enabled)\n</editor-context>")))
 

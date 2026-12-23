@@ -575,6 +575,39 @@ buffer when none; the text goes through the sandbox's buffer check."
       (puthash "buffer" "*no such buffer zz*" input)
       (should (string-match-p "no buffer named" (efrit-do--dispatch-tool "read_buffer" input nil))))))
 
+(ert-deftest test-read-buffer-refresh-reverts-a-buffer-with-no-edits ()
+  "With refresh, read_buffer reverts the buffer from its file when the file
+changed on disk and the buffer holds no unsaved edits.  A buffer with
+unsaved edits is left as it is, and the header says so."
+  (require 'efrit-do-dispatch)
+  (let* ((create-lockfiles nil)
+         (file (make-temp-file "efrit-refresh-" nil ".txt" "old text\n"))
+         (buf (find-file-noselect file))
+         (efrit-sandbox-enabled nil)
+         (input (make-hash-table :test 'equal))
+         (change (lambda (text seconds)
+                   (write-region text nil file nil 'silent)
+                   (set-file-times file (time-add (current-time) seconds)))))
+    (unwind-protect
+        (progn
+          (puthash "buffer" (buffer-name buf) input)
+          (puthash "refresh" t input)
+          (funcall change "new text\n" 5)
+          (let ((out (efrit-do--dispatch-tool "read_buffer" input nil)))
+            (message "after a change on disk: %s" out)
+            (should (string-match-p "new text" out))
+            (should (string-match-p "refreshed from the file" out)))
+          (with-current-buffer buf (goto-char (point-max)) (insert "my edit\n"))
+          (funcall change "newer text\n" 10)
+          (let ((out (efrit-do--dispatch-tool "read_buffer" input nil)))
+            (message "with unsaved edits: %s" out)
+            (should (string-match-p "my edit" out))
+            (should-not (string-match-p "newer text" out))
+            (should (string-match-p "unsaved edits" out))))
+      (with-current-buffer buf (set-buffer-modified-p nil))
+      (kill-buffer buf)
+      (delete-file file))))
+
 (provide 'test-do-handlers)
 
 ;;; test-do-handlers.el ends here

@@ -988,10 +988,11 @@ Returns a diff showing formatting changes, or a message if file was already form
 
 (efrit-deftool "read_buffer"
   :class read :handler efrit-do--handle-read-buffer :args :tool-input
-  :description "The text of a live buffer by name, whole or a line range, under the sandbox's buffer check. Read-only, not reviewed. Use it instead of eval_sexp with buffer-string or buffer-substring; for a search inside buffers use buffer_scan; for a file on disk use read_file."
+  :description "The text of a live buffer by name, whole or a line range, under the sandbox's buffer check; the buffer of a local file that is open needs no grant. Read-only, not reviewed. Use it instead of eval_sexp with buffer-string or buffer-substring; for a search inside buffers use buffer_scan; for a file on disk use read_file."
   :params ((buffer string "Buffer name" :required t)
            (start_line integer "First line (1-indexed; default 1)")
-           (end_line integer "Last line, inclusive (default: the end)")))
+           (end_line integer "Last line, inclusive (default: the end)")
+           (refresh boolean "Revert the buffer from its file first, when the file changed on disk and the buffer has no unsaved edits")))
 
 (efrit-deftool "get_context" :hidden t
   :class read :handler efrit-do--handle-get-context-alias :args :tool-input)

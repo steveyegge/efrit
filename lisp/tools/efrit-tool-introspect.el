@@ -135,6 +135,8 @@ tokens of `efrit-auth--tokens' or an ANTHROPIC_API_KEY in
       efrit-tool-introspect-redacted
     (efrit-tool-introspect--print value max)))
 
+(declare-function efrit-sandbox-check-buffer-read "efrit-sandbox" (buffer &optional tool detail))
+
 (defun efrit-tool-introspect--buffer (name tool)
   "The buffer NAME names (checked for TOOL), the target buffer when nil."
   (let ((buf (cond
@@ -145,7 +147,7 @@ tokens of `efrit-auth--tokens' or an ANTHROPIC_API_KEY in
                    (current-buffer)))
               ((get-buffer name))
               (t (signal 'user-error (list (format "No buffer named %s" name)))))))
-    (efrit-sandbox-check-buffer buf tool)
+    (efrit-sandbox-check-buffer-read buf tool)
     buf))
 
 (defun efrit-tool-introspect--file-line (symbol kind)
@@ -722,7 +724,7 @@ and a warning."
       (efrit-tool-introspect-check-regexp regexp)
       (dolist (buf buffers)
         (when (and (> left 0) (not out-of-time))
-          (if (condition-case nil (progn (efrit-sandbox-check-buffer buf "buffer_scan") t)
+          (if (condition-case nil (progn (efrit-sandbox-check-buffer-read buf "buffer_scan") t)
                 (efrit-sandbox-denied nil))
               (let ((matches (efrit-tool-introspect--scan-one buf regexp context left from-end deadline)))
                 (cl-incf scanned)

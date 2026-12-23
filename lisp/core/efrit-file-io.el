@@ -158,6 +158,19 @@ it."
 (defun efrit-file--disk-string (path)
   (with-temp-buffer (insert-file-contents path) (buffer-string)))
 
+(defun efrit-file-refresh-buffer (buf)
+  "Revert BUF from its file when the file changed on disk and BUF holds no unsaved edits.
+Returns `reverted'.  Returns `modified' when the file changed and BUF
+holds unsaved edits: BUF is left as it is.  Returns nil when the disk
+copy did not change, or BUF visits no file."
+  (when (efrit-file--stale-buffer-p buf)
+    (with-current-buffer buf
+      (if (buffer-modified-p)
+          'modified
+        (let ((inhibit-message t))
+          (revert-buffer t t t))
+        'reverted))))
+
 (defun efrit-file-reconcile-buffer (buf old)
   "Bring BUF up to date with its file when the file changed under it.
 efrit decides; the user is never asked y/n/r (tzz, 2026-10-20: a
@@ -178,10 +191,7 @@ Returns `reverted', `kept' or nil (nothing was stale)."
   (when (efrit-file--stale-buffer-p buf)
     (with-current-buffer buf
       (if (not (buffer-modified-p))
-          (progn
-            (let ((inhibit-message t))
-              (revert-buffer t t t))
-            'reverted)
+          (efrit-file-refresh-buffer buf)
         (let* ((disk (efrit-file--disk-string (buffer-file-name)))
                (here (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max))))
                (in-disk (efrit-file--count-occurrences old disk))

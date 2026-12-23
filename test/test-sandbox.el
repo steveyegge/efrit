@@ -1574,6 +1574,41 @@ on a file under it still asked (2026-10-20)."
           (kill-buffer buf)
           (delete-directory outside t))))))
 
+(ert-deftest test-sb-open-file-buffer-is-readable-with-no-grant ()
+  "A read tool reads the buffer of a local file that is open, outside the
+project too, with no grant and no question (tzz, 2026-12-20).  A change
+to that buffer still asks.  A file on `efrit-sandbox-always-deny' and a
+guarded buffer with no file stay refused."
+  (require 'efrit-tool-edit-buffer)
+  (test-sb--in-project
+    (test-sb--with-buffers
+      (let* ((outside (make-temp-file "efrit-sb-out-" t))
+             (path (expand-file-name "notes.txt" outside))
+             (denied-path (expand-file-name "secret-zone/key.txt" outside))
+             (efrit-sandbox-always-deny (cons "/secret-zone/" efrit-sandbox-always-deny))
+             (asked 0)
+             (efrit-sandbox-request-function (lambda (_req) (cl-incf asked) nil))
+             (buf (test-sb--file-buffer path "s"))
+             (denied (progn (make-directory (file-name-directory denied-path) t)
+                            (test-sb--file-buffer denied-path "k")))
+             (shell (generate-new-buffer "*shell*efrit-sb-read")))
+        (unwind-protect
+            (progn
+              (should-not (efrit-sandbox-buffer-allowed-p buf))
+              (should (equal "s" (efrit-tool-read-buffer `((buffer . ,buf)))))
+              (should (efrit-sandbox-check-buffer-read buf "buffer_info"))
+              (message "questions after two reads: %d" asked)
+              (should (= 0 asked))
+              ;; a change to the buffer is another check, and it asks
+              (should-error (efrit-sandbox-check-buffer buf "edit_buffer") :type 'efrit-sandbox-denied)
+              (should (> asked 0))
+              (should-not (efrit-sandbox-buffer-readable-p denied))
+              (should-error (efrit-sandbox-check-buffer-read denied "read_buffer") :type 'efrit-sandbox-denied)
+              (should-not (efrit-sandbox-buffer-readable-p shell))
+              (should-error (efrit-sandbox-check-buffer-read shell "read_buffer") :type 'efrit-sandbox-denied))
+          (kill-buffer buf) (kill-buffer denied) (kill-buffer shell)
+          (delete-directory outside t))))))
+
 (ert-deftest test-sb-buffer-outside-denied-then-grantable ()
   (test-sb--in-project
     (test-sb--with-buffers
