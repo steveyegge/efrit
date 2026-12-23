@@ -80,10 +80,10 @@ MULTI is non-nil for a question that takes several options."
         (all-have-digits (<= (length options) 9)))
     (cond
      (multi
-      (format "   %s toggle%s; RET on an empty input sends the checked options; or type an answer\n"
+      (format "   %s toggle%s; RET on an empty input sends the checked options\n"
               digits (if all-have-digits "" " (TAB to a box and SPC for the others)")))
-     (all-have-digits (format "   Press %s or type an answer\n" digits))
-     (t "   TAB to a choice and RET or type an answer\n"))))
+     (all-have-digits (format "   Press %s to answer with that option\n" digits))
+     (t "   TAB to a choice and RET\n"))))
 
 (defun efrit-agent--add-question (question &optional options)
   "Add a QUESTION from Claude to the conversation region.
@@ -133,6 +133,11 @@ Returns the question ID for tracking responses."
     (define-key map (kbd "RET") #'widget-button-press)
     (define-key map (kbd "SPC") #'widget-button-press)
     (define-key map (kbd "x") #'widget-button-press)
+    ;; on the button of an option: the option goes to the input for
+    ;; editing.  On every other widget the key stays what it was, the
+    ;; first letter of a typed answer
+    (define-key map (kbd "e") '(menu-item "" efrit-agent-input-edit-option
+                                          :filter efrit-agent-input--edit-option-filter))
     (define-key map [mouse-1] #'widget-button-click)
     (define-key map [mouse-2] #'widget-button-click)
     map)
@@ -140,6 +145,25 @@ Returns the question ID for tracking responses."
 `widget-keymap' is not the buffer's local map here, so a widget
 without its own `:keymap' got the agent buffer's RET (fold the row)
 and no mouse at all (2026-10-21).")
+
+(defun efrit-agent--insert-typed-answer-row (multi buffer)
+  "Insert at point the row that shows a typed answer as a choice.
+The row is a button that moves point to the input of BUFFER.  Unless
+MULTI, the row also says how to put an option in the input for editing
+\(`efrit-agent-input-edit-option').  A line of words under the list
+did not read as a choice."
+  (insert "   ")
+  (widget-create 'push-button
+                 :keymap efrit-agent-option-widget-map
+                 :notify (lambda (&rest _)
+                           (with-current-buffer buffer
+                             (efrit-agent-input-start-typed-answer)))
+                 :help-echo "type an answer in place of an option"
+                 "type something else")
+  (unless multi
+    (insert (propertize "   TAB to an option and e: edit it first"
+                        'face 'efrit-agent-timestamp)))
+  (insert "\n"))
 
 (defun efrit-agent--insert-option-widgets (options multi)
   "Insert one widget per option of OPTIONS at point.
@@ -169,11 +193,13 @@ nothing (`efrit-agent--pending-question' is nil by then)."
                                      (if (efrit-agent--select-option n)
                                          (efrit-agent--clear-input)
                                        (message "That question was already answered"))))
+                         :efrit-option n
                          :help-echo (format "press %d, RET or mouse-1: answer with this" idx)
                          :button-face 'efrit-agent-option
                          :format "%[%v%]"
                          (if (<= (length options) 9) (format "%d  %s" idx opt) opt))))
       (insert "\n"))
+    (efrit-agent--insert-typed-answer-row multi buf)
     (when multi
       (setq efrit-agent--option-widgets (nreverse efrit-agent--option-widgets))
       (insert "   ")
@@ -409,6 +435,44 @@ with \"Text is read-only\", and the digit after it took an option."
   (goto-char (point-max))
   (setq this-command 'self-insert-command)
   (call-interactively #'self-insert-command))
+
+(defun efrit-agent-input-start-typed-answer ()
+  "Move point to the input for a typed answer to the pending question.
+From then on a digit is text, and not the key of an option
+\(`efrit-agent--typed-answer-started')."
+  (interactive)
+  (when efrit-agent--pending-question
+    (setq efrit-agent--typed-answer-started t))
+  (goto-char (point-max)))
+
+(defun efrit-agent-input--option-at-point ()
+  "The number of the option whose button point is on, or nil."
+  (when-let* ((widget (widget-at (point))))
+    (widget-get widget :efrit-option)))
+
+(defun efrit-agent-input--edit-option-filter (cmd)
+  "CMD with point on the button of an option, else nil.
+Nil leaves the key to the keymaps below, where it starts a typed answer."
+  (and (efrit-agent-input--option-at-point) cmd))
+
+(defun efrit-agent-input-edit-option (n)
+  "Put the text of option N of the pending question in the input, for editing.
+Interactively N is the prefix argument, or the option whose button
+point is on (key e there).  The option is not sent: RET sends the text
+of the input as a typed answer, and until then a digit is text."
+  (interactive
+   (list (if current-prefix-arg
+             (prefix-numeric-value current-prefix-arg)
+           (efrit-agent-input--option-at-point))))
+  (let ((option (and (eq efrit-agent--status 'waiting)
+                     (integerp n) (> n 0)
+                     (nth (1- n) (cadr efrit-agent--pending-question)))))
+    (unless option
+      (if n
+          (user-error "No pending question with an option %s" n)
+        (user-error "Put point on an option of the pending question, or give its number as a prefix argument")))
+    (efrit-agent--set-input option)
+    (setq efrit-agent--typed-answer-started t)))
 
 (defun efrit-agent-input-select-option (n)
   "Answer the pending question with its option N.

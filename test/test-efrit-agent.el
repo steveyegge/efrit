@@ -319,7 +319,8 @@ set)."
                      (when (and w (eq (widget-type w) 'push-button)) (push w buttons))
                      (not (eobp)))
               (forward-char)))
-          (should (= 3 (length (cl-remove-duplicates buttons))))
+          ;; one for each option, and the row for a typed answer
+          (should (= 4 (length (cl-remove-duplicates buttons))))
           ;; one per line
           (should (string-match-p "1  red\\][^\n]*\n[^\n]*2  blue\\][^\n]*\n[^\n]*3  green\\]"
                                   (buffer-substring-no-properties (point-min) (point-max))))
@@ -512,6 +513,58 @@ then typed \"2 but ...\": option 2 was sent at the digit."
         (test-efrit-agent--ask "And now?" '("x" "y"))
         (test-efrit-agent--press "2")
         (should (equal "y" (car sent)))))))
+
+(ert-deftest test-efrit-agent-typed-answer-is-a-visible-choice ()
+  "The option list ends with a row for a typed answer, and e on the
+button of an option puts that option in the input for editing.  The edited text goes
+out as a typed answer.  The words \"or type an answer\" under the list
+did not read as a choice, and there was no way to change an option
+slightly."
+  (with-efrit-agent-test-buffer
+    (efrit-agent--init-regions)
+    (efrit-agent--setup-regions)
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'efrit-agent--repl-send)
+                 (lambda (input &optional _api) (push input sent) t)))
+        (test-efrit-agent--ask "Which?" '("alpha" "beta" "gamma"))
+        (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+          (message "the question as drawn:\n%s" text)
+          (should (string-match-p "gamma\\(.\\|\n\\)*type something else" text))
+          (should (string-match-p "e: edit it first" text)))
+        (should-error (efrit-agent-input-edit-option 7) :type 'user-error)
+        (should-error (efrit-agent-input-edit-option nil) :type 'user-error)
+        ;; e on the button of option 2: the option goes to the input,
+        ;; and is not sent
+        (goto-char (point-min))
+        (should (search-forward "2  beta" nil t))
+        (backward-char 2)
+        (should (eq 'efrit-agent-input-edit-option (key-binding (kbd "e"))))
+        (call-interactively #'efrit-agent-input-edit-option)
+        (should-not sent)
+        (should (equal "beta" (efrit-agent--get-input)))
+        (should (efrit-agent--in-input-region-p))
+        ;; a digit is text now
+        (efrit-agent--maybe-enable-input-mode)
+        (dolist (key '("SPC" "2"))
+          (test-efrit-agent--type-key key))
+        (should-not sent)
+        (should (equal "beta 2" (efrit-agent--get-input)))
+        (test-efrit-agent--press "RET")
+        (should (equal '("beta 2") sent))
+        ;; the button of the row moves to the input, and digits are text
+        (test-efrit-agent--ask "And now?" '("x" "y"))
+        (should-not efrit-agent--typed-answer-started)
+        (goto-char (point-max))
+        (should (search-backward "type something else" nil t))
+        ;; e edits an option only on the button of an option
+        (should-not (eq 'efrit-agent-input-edit-option (key-binding (kbd "e"))))
+        (let ((widget (widget-at (point))))
+          (should widget)
+          (widget-apply-action widget))
+        (should efrit-agent--typed-answer-started)
+        (should (efrit-agent--in-input-region-p))
+        (efrit-agent--maybe-enable-input-mode)
+        (should (eq 'self-insert-command (key-binding (kbd "2"))))))))
 
 (defvar transient--prefix)
 
