@@ -309,28 +309,57 @@ system prompt."
                        (format "\n<!-- end of %s -->" label))))))))
      text t t)))
 
-(defun efrit-instructions--section (path layer &optional root)
-  "One labelled section for PATH at LAYER, or nil if unreadable.
+(defun efrit-instructions--body (path layer &optional root)
+  "The text of PATH at LAYER with its imports expanded, or nil if unreadable.
+Blank lines at the end are cut.
 ROOT is the project root; imports of a `project' or `local' file stay
 under it, those of an `ancestor' file under that file's directory,
 and a `user' file imports freely."
   (when-let* ((body (efrit-instructions--read-file path)))
-    (let ((expanded (efrit-instructions--expand-imports
-                     body (file-name-directory path)
-                     efrit-instructions-max-import-depth (list path)
-                     (pcase layer
-                       ('user nil)
-                       ('ancestor (file-name-directory path))
-                       (_ (or root (file-name-directory path)))))))
-      (format "### %s (%s)\n\n%s\n"
-              (abbreviate-file-name path)
-              (pcase layer
-                ('user "your user-level instructions")
-                ('ancestor "from a directory above the project")
-                ('project "project instructions")
-                ('local "local, unversioned overrides")
-                (_ (symbol-name layer)))
-              (string-trim-right expanded)))))
+    (string-trim-right
+     (efrit-instructions--expand-imports
+      body (file-name-directory path)
+      efrit-instructions-max-import-depth (list path)
+      (pcase layer
+        ('user nil)
+        ('ancestor (file-name-directory path))
+        (_ (or root (file-name-directory path))))))))
+
+(defun efrit-instructions--heading (path layer)
+  "The heading line of the section for PATH at LAYER."
+  (format "### %s (%s)"
+          (abbreviate-file-name path)
+          (pcase layer
+            ('user "your user-level instructions")
+            ('ancestor "from a directory above the project")
+            ('project "project instructions")
+            ('local "local, unversioned overrides")
+            (_ (symbol-name layer)))))
+
+(defun efrit-instructions--sections (located root)
+  "One labelled section for each readable file of LOCATED, least specific first.
+LOCATED is a list of (PATH . LAYER), and ROOT is the project root, as
+for `efrit-instructions--body'.  A text is sent once: a file whose
+text equals the text of a later file gets its heading and one line
+that names the later file.  The later file keeps the text, because
+the more specific file wins a conflict, and the text must stay at
+that rank."
+  (let ((entries (delq nil (mapcar (lambda (e)
+                                     (when-let* ((body (efrit-instructions--body (car e) (cdr e) root)))
+                                       (list (car e) (cdr e) body (secure-hash 'sha256 body))))
+                                   located)))
+        (last-with-text (make-hash-table :test 'equal)))
+    (pcase-dolist (`(,path ,_layer ,_body ,hash) entries)
+      (puthash hash path last-with-text))
+    (mapcar (pcase-lambda (`(,path ,layer ,body ,hash))
+              (let ((keeper (gethash hash last-with-text)))
+                (format "%s\n\n%s\n"
+                        (efrit-instructions--heading path layer)
+                        (if (or (equal keeper path) (string-empty-p body))
+                            body
+                          (format "[the same text as %s below; sent once]"
+                                  (abbreviate-file-name keeper))))))
+            entries)))
 
 ;;; Assembly
 
@@ -360,8 +389,7 @@ model that later sections take precedence."
     (if (and entry (nth 3 entry))
         (car (nth 3 entry))
       (let* ((located (efrit-instructions-locate root))
-             (sections (delq nil (mapcar (lambda (e) (efrit-instructions--section (car e) (cdr e) root))
-                                         located)))
+             (sections (efrit-instructions--sections located root))
              (text (when sections
                      (concat
                       "PROJECT-SPECIFIC INSTRUCTIONS\n"

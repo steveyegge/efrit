@@ -158,6 +158,32 @@ the cap as well (2026-12-09, with 400 and 700)."
       (should (string-match-p (make-string 4000 ?p) text))
       (should-not (string-match-p (make-string 4000 ?o) text)))))
 
+(ert-deftest test-instr-a-file-with-the-text-of-a-later-file-is-sent-once ()
+  "Two instruction files with the same text reach the prompt once.  The
+more specific file keeps the text, because a later file wins a
+conflict.  The other file keeps its heading, with one line that names
+the file that has the text.  Blank lines at the end of a file do not
+make two texts differ.  On 2026-12-23 ~/.claude/CLAUDE.md and
+~/ai_workspace/CLAUDE.md held the same text, and both were in the
+system prompt."
+  (test-instr--with-tree
+    (let ((same (concat "SHARED-RULE " (make-string 300 ?s) "\n")))
+      (test-instr--write (expand-file-name "user/CLAUDE.md" top) same)
+      (test-instr--write (expand-file-name "AGENTS.md" org) (concat same "\n\n"))
+      (test-instr--write (expand-file-name "CLAUDE.md" proj) "PROJ-RULE")
+      (let* ((text (efrit-instructions-text proj))
+             (count (cl-loop with start = 0
+                             while (string-match "SHARED-RULE" text start)
+                             count t do (setq start (match-end 0)))))
+        (message "%d characters, SHARED-RULE %d time(s)" (length text) count)
+        (should (= 1 count))
+        ;; the user file has the stub, the ancestor file has the text
+        (should (string-match-p
+                 "### .*user/CLAUDE.md (your user-level instructions)\n\n\\[the same text as .*org/AGENTS.md"
+                 text))
+        (should (< (string-match "user/CLAUDE.md" text) (string-match "SHARED-RULE" text)))
+        (should (string-match-p "PROJ-RULE" text))))))
+
 (ert-deftest test-instr-prompt-includes-block ()
   "The command system prompt carries the assembled block."
   (require 'efrit-do)
