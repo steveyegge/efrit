@@ -64,6 +64,44 @@ the path does not make a permanent error transient."
                                          "https://api.example.com/v1/messages" "m" "url-retrieve"
                                          "the model's next turn (session s, 401 messages)")))))
 
+(ert-deftest test-reconnect-late-retry-timer-starts-the-budget-over ()
+  "A retry timer that fires long after it was due does not spend the budget.
+Emacs did not run in that time, so the failures before the timer belong
+to the pause.  On 2026-12-22, under a locked screen, the retry waits of
+45 s and 90 s each took about 16 minutes (`*efrit-log*'), the four
+retries were spent, and the turn stopped on the connection question."
+  (let* ((id "reconnect-late-timer")
+         (efrit-reconnect-max-retries 4)
+         (efrit-reconnect-backoff-seconds '(5 15 45 90))
+         (efrit-reconnect-late-timer-seconds 30)
+         (efrit-reconnect-probe-function (lambda (callback) (funcall callback nil)))
+         (timers nil) (asked 0) (retried 0))
+    (cl-letf (((symbol-function 'run-at-time)
+               (lambda (delay _repeat function &rest args)
+                 (push (cons delay (lambda () (apply function args))) timers)
+                 'not-a-timer)))
+      (unwind-protect
+          (progn
+            (efrit-reconnect-handle-failure id "curl exit 28 (no data for 300s)"
+                                            (lambda () (cl-incf retried))
+                                            (lambda () (cl-incf asked)))
+            ;; three dead probes, each on time: tries 2, 3 and 4
+            (dotimes (_ 3) (funcall (cdr (pop timers))))
+            (should (= 4 (efrit-reconnect-attempts id)))
+            (should (= 0 asked))
+            ;; the timer of the fourth try fires 15 minutes late
+            (efrit-reconnect--set id :due (- (float-time) 900))
+            (efrit-reconnect--set id :waiting-failures 3)
+            (funcall (cdr (pop timers)))
+            (message "after the late timer: asked %d, attempts %d, next wait %S, retried %d"
+                     asked (efrit-reconnect-attempts id) (car (car timers)) retried)
+            (should (= 0 asked))
+            (should (= 1 (efrit-reconnect-attempts id)))
+            (should (= 0 (efrit-reconnect--get id :waiting-failures)))
+            ;; the waits start again from the first one
+            (should (= 5 (car (car timers)))))
+        (efrit-reconnect-reset id)))))
+
 (ert-deftest test-reconnect-dead-probes-spend-the-budget-and-ask ()
   "With the endpoint down from the start, each retry pause ends in a dead
 probe, each dead probe counts as an attempt, and past the budget the

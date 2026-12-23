@@ -94,6 +94,21 @@ that finds the endpoint down starts the count over.  nil: no cap."
   :type 'integer
   :group 'efrit-reconnect)
 
+(defcustom efrit-reconnect-late-timer-seconds 60
+  "Seconds after its due time at which a retry timer counts as late.
+A retry timer that fires this late starts the count of retries over.
+Emacs did not run in that time: the machine slept, or the system
+stopped the process.  The failures before the timer belong to that
+pause, and nobody was there to answer the connection question.  With
+the count kept, a laptop that sleeps under a locked screen spends
+`efrit-reconnect-max-retries' in its sleep.
+
+The default is longer than a tool that blocks Emacs in normal work.
+A timer that is late for that reason gives one more round of retries
+and no other effect."
+  :type 'number
+  :group 'efrit-reconnect)
+
 (defconst efrit-reconnect-probe-failure-text "No response from the endpoint (probe)"
   "What a dead probe reports as the failure of the attempt it stands for.
 It must read as transient to `efrit-reconnect-transient-p', or the
@@ -221,7 +236,8 @@ Tests and the drive replace it.")
 
 (defvar efrit-reconnect--state (make-hash-table :test #'equal)
   "Session id -> plist (:attempts N :timer TIMER :waiting BOOL :retry THUNK :ask THUNK
-:waiting-failures N).  :waiting-failures counts the requests that
+:waiting-failures N :due TIME).  :due is the `float-time' at which the
+timer is to fire.  :waiting-failures counts the requests that
 failed in a row while :waiting after a probe said the endpoint is up.")
 
 (defun efrit-reconnect--get (session-id key)
@@ -314,14 +330,30 @@ reached while waiting."
   (let ((lines (split-string (or error-text "") "\n" t)))
     (truncate-string-to-width (string-trim (or (car (last lines)) "")) 90 nil nil "…")))
 
+(defun efrit-reconnect--forgive-late-timer (session-id)
+  "Start SESSION-ID's counts of failures over when its retry timer fired late.
+Late is `efrit-reconnect-late-timer-seconds' after the time that
+`efrit-reconnect--schedule-probe' recorded.  The count of retries and
+the count of failures while waiting both start over."
+  (let* ((due (efrit-reconnect--get session-id :due))
+         (late (and due (- (float-time) due))))
+    (when (and late (> late efrit-reconnect-late-timer-seconds))
+      (efrit-log 'info "reconnect %s: the retry timer fired %.0fs late, so Emacs did not run in that time; the count of retries starts over"
+                 session-id late)
+      (efrit-reconnect--set session-id :attempts 0)
+      (efrit-reconnect--set session-id :waiting-failures 0))))
+
 (defun efrit-reconnect--schedule-probe (session-id delay slow)
   "After DELAY seconds, probe; when the endpoint answers, retry; else wait again.
 SLOW means the user chose to keep waiting: the poll interval applies
-and no question is asked."
+and no question is asked.  A timer that fires late starts the counts
+of failures over (`efrit-reconnect--forgive-late-timer')."
+  (efrit-reconnect--set session-id :due (+ (float-time) delay))
   (efrit-reconnect--set
    session-id :timer
    (run-at-time delay nil
                 (lambda ()
+                  (efrit-reconnect--forgive-late-timer session-id)
                   (funcall efrit-reconnect-probe-function
                            (lambda (up)
                              (cond
