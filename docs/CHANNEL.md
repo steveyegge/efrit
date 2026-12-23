@@ -133,6 +133,14 @@ the minibuffer synchronously (e.g. the inner model calling
 `read-string` via `eval_sexp`) blocks the whole Emacs including the
 eval channel until it times out (ef-bdg).
 
+The test Emacs is isolated before efrit loads
+(`lisp/dev/efrit-tui-setup.el`): it works in a scratch directory,
+efrit keeps its data, grants and sessions there, and it finds no API
+key.  `EFRIT_TUI_SCRATCH` names the directory; without it a temporary
+directory is made and deleted when that Emacs exits.
+`EFRIT_TUI_API=real` leaves the key reachable.  `EFRIT_TUI_INIT=user`
+loads your full init and isolates nothing.
+
 Use it for what eval cannot reach: minibuffer flows, agent-buffer REPL
 input, `request_user_input` round-trips, point-stealing, and window
 churn.  Its first run found ef-dcn, ef-bdg, and ef-jz6.

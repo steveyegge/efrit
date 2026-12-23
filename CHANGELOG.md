@@ -92,6 +92,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and is not shown in the transcript.
 - `eval_sexp` refuses a form that names an option behind a per-turn
   limit.
+- The test Emacs of `bin/efrit-tui` is isolated before efrit loads: it
+  works in a scratch directory, efrit keeps its data there, and it
+  finds no API key. `EFRIT_TUI_SCRATCH` names the directory,
+  `EFRIT_TUI_API=real` leaves the key reachable, and
+  `EFRIT_TUI_INIT=user` isolates nothing.
 
 ### Fixed
 - An answer that was cut inside a tool call does not end the turn.
