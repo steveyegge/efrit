@@ -125,9 +125,13 @@ from a `handler-bind' around `command-execute'."
   :global t
   :group 'efrit-last-error
   (if efrit-last-error-mode
+      ;; Only when absent: the eval sandbox refuses an advice installer
+      ;; inside an eval, and a call with the mode on must change nothing.
       (progn
-        (advice-add 'command-execute :around #'efrit-last-error--around-command-execute)
-        (advice-add 'command-error-default-function :before #'efrit-last-error--record))
+        (unless (advice-member-p #'efrit-last-error--around-command-execute 'command-execute)
+          (advice-add 'command-execute :around #'efrit-last-error--around-command-execute))
+        (unless (advice-member-p #'efrit-last-error--record 'command-error-default-function)
+          (advice-add 'command-error-default-function :before #'efrit-last-error--record)))
     (advice-remove 'command-execute #'efrit-last-error--around-command-execute)
     (advice-remove 'command-error-default-function #'efrit-last-error--record)
     (setq efrit-last-error--signalled nil)))

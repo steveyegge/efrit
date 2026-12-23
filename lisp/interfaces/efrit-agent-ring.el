@@ -584,7 +584,9 @@ exist across a reload (tzz, 2026-10-14: \"the text is still there\")."
   (add-hook 'post-command-hook #'efrit-agent-ring--view-changed)
   (add-hook 'window-selection-change-functions #'efrit-agent-ring--view-changed)
   (add-hook 'window-buffer-change-functions #'efrit-agent-ring--view-changed)
-  (add-function :after after-focus-change-function #'efrit-agent-ring--view-changed))
+  ;; only when absent, as the advice in `efrit-agent--ensure-global-hooks'
+  (unless (advice-function-member-p #'efrit-agent-ring--view-changed after-focus-change-function)
+    (add-function :after after-focus-change-function #'efrit-agent-ring--view-changed)))
 
 (defun efrit-agent-ring-uninstall ()
   "Undo `efrit-agent-ring-install'."

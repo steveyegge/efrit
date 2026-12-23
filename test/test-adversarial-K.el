@@ -286,6 +286,27 @@ names the autoload-cookie execution path."
     (should-not (advice-member-p #'efrit-package-review--before-unpack 'package-unpack)))
   (should (string-match-p "autoload cookie" efrit-package-review--system-prompt)))
 
+(ert-deftest test-adversarial-K-package-review-mode-that-is-on-reaches-no-advice-installer ()
+  "A call of `efrit-package-review-mode' with the mode on reaches no
+advice installer.  The eval sandbox refuses an installer inside an
+eval, and the advice of a mode that is on is in place."
+  (skip-unless (fboundp 'package-review))
+  (let ((package-review-policy nil)
+        (was-on efrit-package-review-mode)
+        (reached nil))
+    (unwind-protect
+        (progn
+          (efrit-package-review-mode 1)
+          (cl-letf (((symbol-function 'advice-add)
+                     (lambda (symbol &rest _) (push symbol reached) nil)))
+            (efrit-package-review-mode 1))
+          (message "advice-add reached for: %S" reached)
+          (should-not reached)
+          (should (advice-member-p #'efrit-package-review--around 'package-review))
+          (should (advice-member-p #'efrit-package-review--before-unpack 'package-unpack)))
+      (efrit-package-review-mode -1)
+      (when was-on (efrit-package-review-mode 1)))))
+
 (ert-deftest test-adversarial-K-package-review-mode-restores-the-policy-it-set ()
   "Disabling the mode sets `package-review-policy' back to nil only when
 the mode set it; a value the user chose is left alone."

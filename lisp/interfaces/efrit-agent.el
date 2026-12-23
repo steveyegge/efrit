@@ -447,11 +447,17 @@ The font-lock defeat (`efrit-agent--disarm-font-lock'), the row re-cut
 on window changes (`efrit-agent--rechop-on-resize'), image paste over
 `yank' (`efrit-agent-paste--around-yank') and the attention ring
 \(`efrit-agent-ring-install')."
-  (advice-add 'jit-lock-register :around #'efrit-agent--no-jit-lock-functions)
+  ;; An advice installer runs only when its advice is absent.
+  ;; `efrit-agent-mode' calls this function for each new agent buffer,
+  ;; and the eval sandbox refuses an advice installer inside an eval,
+  ;; so an eval could not make an agent buffer.
+  (unless (advice-member-p #'efrit-agent--no-jit-lock-functions 'jit-lock-register)
+    (advice-add 'jit-lock-register :around #'efrit-agent--no-jit-lock-functions))
   (add-hook 'font-lock-mode-hook #'efrit-agent--disarm-font-lock-when-enabled)
   (add-hook 'window-size-change-functions #'efrit-agent--rechop-on-resize)
   (add-hook 'window-buffer-change-functions #'efrit-agent--rechop-on-resize)
-  (advice-add 'yank :around #'efrit-agent-paste--around-yank)
+  (unless (advice-member-p #'efrit-agent-paste--around-yank 'yank)
+    (advice-add 'yank :around #'efrit-agent-paste--around-yank))
   (efrit-agent-ring-install))
 
 (defun efrit-agent--disable-global-hooks ()

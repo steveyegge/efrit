@@ -239,6 +239,90 @@ once, a second buffer adds nothing, and the disable removes them."
         (should (equal test-followup-M--agent-hooks-once (eval test-followup-M--agent-hook-probe t)))
       (kill-buffer buf))))
 
+(ert-deftest test-followup-M-a-second-agent-buffer-reaches-no-advice-installer ()
+  "With the global hooks in place, a new agent buffer reaches no advice
+installer.  `efrit-agent-mode' calls `efrit-agent--ensure-global-hooks'
+for each new buffer, and the eval sandbox refuses an advice installer
+inside an eval.  On 2026-12-16 an eval that made an agent buffer was
+refused for the `advice-add' of that function."
+  (require 'efrit-agent-instances)
+  (with-temp-buffer (efrit-agent-mode))
+  (let* ((root (file-name-as-directory (make-temp-file "efrit-followup-m-second-" t)))
+         (reached nil)
+         (note (lambda (installer)
+                 (lambda (&rest args) (push (list installer (car args)) reached) nil)))
+         (buf nil))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'advice-add) (funcall note 'advice-add))
+                    ((symbol-function 'advice-remove) (funcall note 'advice-remove))
+                    ((symbol-function 'advice--add-function) (funcall note 'add-function))
+                    ((symbol-function 'advice--remove-function) (funcall note 'remove-function)))
+            (setq buf (efrit-agent-instance-create root)))
+          (message "advice installers reached: %S" reached)
+          (should-not reached)
+          (should (equal test-followup-M--agent-hooks-once (eval test-followup-M--agent-hook-probe t))))
+      (when (buffer-live-p buf)
+        (let ((kill-buffer-query-functions nil)) (kill-buffer buf)))
+      (delete-directory root t))))
+
+(ert-deftest test-followup-M-agent-mode-inside-an-eval-is-not-refused ()
+  "With the global hooks in place, `efrit-agent-mode' in a new buffer
+inside an eval is not refused.  The guards of the eval sandbox are
+installed and the eval is marked as running, as `efrit-sandbox-eval-form'
+does.  The mode reached `advice-add' for each new buffer, and the guard
+refused it."
+  (require 'efrit-sandbox-eval)
+  (efrit-sandbox-eval--install-advice)
+  (with-temp-buffer (efrit-agent-mode))
+  (let ((efrit-sandbox-eval--active t)
+        (efrit-sandbox-eval--in-guard nil)
+        (efrit-sandbox-eval--loading nil)
+        (efrit-sandbox-eval--denied nil))
+    (with-temp-buffer
+      (efrit-agent-mode)
+      (should (eq major-mode 'efrit-agent-mode)))
+    (message "denied inside the eval: %S" efrit-sandbox-eval--denied)
+    (should-not efrit-sandbox-eval--denied)
+    ;; the guard is live: an installer that does run is refused
+    (should-error (advice-add 'ignore :before #'ignore) :type 'efrit-sandbox-denied)))
+
+(ert-deftest test-followup-M-a-failed-agent-buffer-setup-leaves-no-buffer ()
+  "When the setup of a new agent buffer signals, `efrit-agent-instance-create'
+kills the buffer that it made, and the error goes to the caller.  On
+2026-12-16 a refused eval left an empty agent buffer."
+  (require 'efrit-agent-instances)
+  (let* ((root (file-name-as-directory (make-temp-file "efrit-followup-m-failed-" t)))
+         (left (lambda ()
+                 (cl-remove-if-not
+                  (lambda (b)
+                    (and (eq (buffer-local-value 'major-mode b) 'efrit-agent-mode)
+                         (equal (buffer-local-value 'default-directory b) root)))
+                  (buffer-list)))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'efrit-agent--create-repl-session)
+                   (lambda (&rest _) (error "The session setup failed"))))
+          (let ((err (should-error (efrit-agent-instance-create root "failed"))))
+            (should (string-match-p "The session setup failed" (error-message-string err))))
+          (message "agent buffers left for the root: %S" (funcall left))
+          (should-not (funcall left)))
+      (dolist (b (funcall left))
+        (let ((kill-buffer-query-functions nil)) (kill-buffer b)))
+      (delete-directory root t))))
+
+(ert-deftest test-followup-M-a-mode-that-is-on-reaches-no-advice-installer ()
+  "A call of `efrit-last-error-mode' with the mode on reaches no advice
+installer.  The eval sandbox refuses an installer inside an eval, and
+the advice of a mode that is on is in place."
+  (should efrit-last-error-mode)
+  (let ((reached nil))
+    (cl-letf (((symbol-function 'advice-add)
+               (lambda (symbol &rest _) (push symbol reached) nil)))
+      (efrit-last-error-mode 1))
+    (message "advice-add reached for: %S" reached)
+    (should-not reached)
+    (should (advice-member-p #'efrit-last-error--record 'command-error-default-function))))
+
 (ert-deftest test-followup-M-last-error-mode-and-the-timer-poll-stay-at-load ()
   "`efrit-last-error-mode' is on after a bare require: it must hold
 errors raised before any agent buffer exists."

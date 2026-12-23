@@ -918,6 +918,28 @@ handler still guards what they read.  Only efrit's frames count: a
              (setq found t done t)))))))
     found))
 
+(defun efrit-sandbox-eval--efrit-callers ()
+  "The efrit functions on the stack between the eval and this guard, innermost first.
+A string of names joined with \" < \", or \"\" when the form called the
+guarded function itself.  For the text of a refusal: the form names a
+command of efrit, and the refusal says which function of efrit reached
+the guarded one.  The sandbox's own frames are left out.  The walk
+stops at the frames that start an eval, the same frames as in
+`efrit-sandbox-eval--switched-by-efrit-p'."
+  (let ((names nil) (done nil))
+    (mapbacktrace
+     (lambda (_evald func _args _flags)
+       (when (and (not done) (symbolp func))
+         (cond
+          ((memq func '(eval efrit-sandbox-eval-form efrit-tools-eval-sexp
+                        efrit-tools--eval-with-context efrit-tools--call-with-input-blocked))
+           (setq done t))
+          ((and (< (length names) 8)
+                (string-prefix-p "efrit-" (symbol-name func))
+                (not (string-prefix-p "efrit-sandbox-eval--" (symbol-name func))))
+           (push (symbol-name func) names))))))
+    (mapconcat #'identity (nreverse names) " < ")))
+
 (defun efrit-sandbox-eval--emacs-file-hooks-p ()
   "Non-nil when a buffer switch happens inside Emacs's own hook machinery.
 `save-buffer' and `find-file-noselect' run the user's hooks
@@ -1227,11 +1249,15 @@ initializes (`efrit-sandbox-eval--loading'); that is Emacs's doing, and
 forbidden symbol `advice-add' does internally."
   (when (and efrit-sandbox-eval--active (not efrit-sandbox-eval--in-guard)
              (not efrit-sandbox-eval--loading))
-    (let ((req (efrit-sandbox-request-create
-                :cap 'elisp :target t :tool (efrit-sandbox-eval--tool-name)
-                :detail (format "the form reached `%s' at run time. %s may not install advice: it can turn off the sandbox's own checks. To stub a function for a test, use `cl-letf' on its `symbol-function', which the sandbox allows for ordinary symbols."
-                                name (efrit-sandbox-eval--tool-name)))))
-      (efrit-log 'warn "sandbox: refused %s inside %s" name (efrit-sandbox-eval--tool-name))
+    (let* ((callers (efrit-sandbox-eval--efrit-callers))
+           (through (if (string-empty-p callers)
+                        ""
+                      (format ", through %s (efrit's functions, innermost first)" callers)))
+           (req (efrit-sandbox-request-create
+                 :cap 'elisp :target t :tool (efrit-sandbox-eval--tool-name)
+                 :detail (format "the form reached `%s' at run time%s. %s may not install advice: it can turn off the sandbox's own checks. To stub a function for a test, use `cl-letf' on its `symbol-function', which the sandbox allows for ordinary symbols."
+                                 name through (efrit-sandbox-eval--tool-name)))))
+      (efrit-log 'warn "sandbox: refused %s inside %s%s" name (efrit-sandbox-eval--tool-name) through)
       (setq efrit-sandbox-eval--denied req)
       (signal 'efrit-sandbox-denied (list req))))
   (apply orig args))

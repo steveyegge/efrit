@@ -102,20 +102,30 @@
 (defun efrit-agent-instance-create (&optional root name)
   "A new agent buffer for ROOT (default the current project) named NAME.
 Without NAME the first instance is unnamed, later ones are numbered.
-Returns the buffer, in `efrit-agent-mode' with a fresh REPL session."
+Returns the buffer, in `efrit-agent-mode' with a fresh REPL session.
+When the setup signals, the new buffer is killed and the error goes
+to the caller."
   (require 'efrit-agent)
   (require 'efrit-repl-session)
   (let* ((root (or root (efrit-agent-project-root)))
          (number (efrit-agent--free-number root))
          (name (or name (and (> number 1) (number-to-string number))))
-         (buf (generate-new-buffer (efrit-agent-instance-buffer-name root name))))
-    (with-current-buffer buf
-      (setq default-directory (or root default-directory))
-      (efrit-agent-mode)
-      (setq efrit-agent--instance (list :project root :name name :number number))
-      (efrit-agent--init-regions)
-      (efrit-agent--setup-regions)
-      (efrit-agent--create-repl-session))
+         (buf (generate-new-buffer (efrit-agent-instance-buffer-name root name)))
+         (ready nil))
+    ;; a setup that signals must not leave an agent buffer with no session
+    (unwind-protect
+        (with-current-buffer buf
+          (setq default-directory (or root default-directory))
+          (efrit-agent-mode)
+          (setq efrit-agent--instance (list :project root :name name :number number))
+          (efrit-agent--init-regions)
+          (efrit-agent--setup-regions)
+          (efrit-agent--create-repl-session)
+          (setq ready t))
+      (unless ready
+        (when (buffer-live-p buf)
+          (let ((kill-buffer-query-functions nil))
+            (kill-buffer buf)))))
     (unless (member root efrit-agent--projects)
       (setq efrit-agent--projects (append efrit-agent--projects (list root))))
     buf))

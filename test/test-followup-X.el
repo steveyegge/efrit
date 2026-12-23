@@ -238,6 +238,48 @@ eval_sexp when no tool is bound."
       (should (string-match-p (concat (cdr case) " may not install advice")
                               (efrit-sandbox-request-detail (cadr err)))))))
 
+;;;; The refusal of an advice installer names who called it
+
+;; The two names start with "efrit-": the refusal names efrit's
+;; functions on the stack, and no other frame.
+(defun efrit-test-followup-x-inner-setup ()
+  "Reach the guard of an advice installer, as setup code of efrit does."
+  (efrit-sandbox-eval--guard-advice 'advice-add #'ignore 'car :around #'ignore))
+
+(defun efrit-test-followup-x-outer-setup ()
+  "Call `efrit-test-followup-x-inner-setup', as a command of efrit calls its setup."
+  (efrit-test-followup-x-inner-setup))
+
+(ert-deftest test-followup-x-advice-refusal-names-the-efrit-callers ()
+  "The refusal of an advice installer names the efrit functions between
+the form and the installer, innermost first, in the request and in the
+log.  On 2026-12-16 an eval of (efrit-agent-new-instance DIR NAME) was
+refused with \"the form reached `advice-add' at run time\".  The form
+held no `advice-add', and the text did not say which function did."
+  (let ((efrit-sandbox-eval--active t)
+        (efrit-sandbox-eval--in-guard nil)
+        (efrit-sandbox-eval--loading nil)
+        (efrit-sandbox-eval--denied nil)
+        (efrit-sandbox-eval--tool nil)
+        (logged nil))
+    (cl-letf (((symbol-function 'efrit-log)
+               (lambda (_level format-string &rest args)
+                 (push (apply #'format format-string args) logged))))
+      (let* ((err (should-error (efrit-test-followup-x-outer-setup) :type 'efrit-sandbox-denied))
+             (detail (efrit-sandbox-request-detail (cadr err))))
+        (message "detail: %s\nlog: %S" detail logged)
+        (should (string-match-p
+                 "through efrit-test-followup-x-inner-setup < efrit-test-followup-x-outer-setup"
+                 detail))
+        (should (string-match-p "eval_sexp may not install advice" detail))
+        (should (cl-some (lambda (line)
+                           (string-match-p "efrit-test-followup-x-inner-setup" line))
+                         logged)))
+      ;; the form called the installer itself: no chain to name
+      (let ((err (should-error (efrit-sandbox-eval--guard-advice 'advice-add #'ignore 'car :around #'ignore)
+                               :type 'efrit-sandbox-denied)))
+        (should-not (string-match-p "through" (efrit-sandbox-request-detail (cadr err))))))))
+
 ;;;; Every elisp request is editable
 
 (ert-deftest test-followup-x-every-elisp-request-is-editable ()

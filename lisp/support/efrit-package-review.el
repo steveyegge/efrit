@@ -903,8 +903,11 @@ nil when the mode is turned off."
     (setq efrit-package-review-mode nil)
     (user-error "package-review needs Emacs 31; use M-x efrit-review-package instead"))
    (efrit-package-review-mode
-    (advice-add 'package-review :around #'efrit-package-review--around)
-    (advice-add 'package-unpack :before #'efrit-package-review--before-unpack)
+    ;; only when absent, as in `efrit-last-error-mode'
+    (unless (advice-member-p #'efrit-package-review--around 'package-review)
+      (advice-add 'package-review :around #'efrit-package-review--around))
+    (unless (advice-member-p #'efrit-package-review--before-unpack 'package-unpack)
+      (advice-add 'package-unpack :before #'efrit-package-review--before-unpack))
     (when (and (boundp 'package-review-policy) (null package-review-policy))
       (setq package-review-policy t
             efrit-package-review--set-policy t)
