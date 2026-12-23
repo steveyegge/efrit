@@ -2217,11 +2217,12 @@ after the line is confirmed)."
   "Non-nil if REQ can only ever be granted once: an always-ask shell
 line, a remote file whose host policy is `once', or a tool definition
 \(each definition is approved on its own; a standing write grant on
-the definitions file would let the next one in unseen)."
+the definitions file would let the next one in unseen), or the start
+of an agent session (start_session asks at each call)."
   (let ((target (efrit-sandbox-request-target req))
         (cap (efrit-sandbox-request-cap req)))
     (or (efrit-sandbox-request-exact-line-p req)
-        (member (efrit-sandbox-request-tool req) '("define_tool" "undefine_tool"))
+        (member (efrit-sandbox-request-tool req) '("define_tool" "undefine_tool" "start_session"))
         (and (memq cap '(read write)) (efrit-sandbox-remote-p target)
              (eq (efrit-sandbox-remote-policy target cap) 'once))
         ;; a shell grant in a remote root whose write policy is once

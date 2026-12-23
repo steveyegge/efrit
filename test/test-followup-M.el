@@ -310,6 +310,35 @@ kills the buffer that it made, and the error goes to the caller.  On
         (let ((kill-buffer-query-functions nil)) (kill-buffer b)))
       (delete-directory root t))))
 
+(ert-deftest test-followup-M-discard-kills-an-agent-buffer-with-a-running-turn-unasked ()
+  "`efrit-agent-instance-discard' kills an agent buffer whose turn runs,
+and asks nobody.  The query hook of an agent buffer is buffer-local, so
+a `let' of `kill-buffer-query-functions' made in another buffer leaves
+the hook on.  On 2026-12-23 a test that killed such a buffer that way
+waited on `yes-or-no-p' until the runner was killed."
+  (require 'efrit-agent-instances)
+  (require 'efrit-repl-loop)
+  (let* ((root (file-name-as-directory (make-temp-file "efrit-followup-m-discard-" t)))
+         (buf (efrit-agent-instance-create root "discard"))
+         (session (buffer-local-value 'efrit-agent--repl-session buf))
+         (id (efrit-repl-session-id session))
+         (asked nil))
+    (unwind-protect
+        ;; a question would read stdin in batch: the stub records it
+        ;; and says no
+        (cl-letf (((symbol-function 'yes-or-no-p)
+                   (lambda (prompt) (push prompt asked) nil)))
+          (efrit-repl-loop-hold session)
+          (efrit-agent-instance-discard buf)
+          (message "questions: %S, buffer live: %S" asked (buffer-live-p buf))
+          (should-not asked)
+          (should-not (buffer-live-p buf)))
+      (remhash id efrit-repl-loop--active)
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (let ((kill-buffer-query-functions nil)) (kill-buffer buf))))
+      (delete-directory root t))))
+
 (ert-deftest test-followup-M-a-mode-that-is-on-reaches-no-advice-installer ()
   "A call of `efrit-last-error-mode' with the mode on reaches no advice
 installer.  The eval sandbox refuses an installer inside an eval, and

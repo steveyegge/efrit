@@ -118,6 +118,9 @@ transcript (the renderer decides), so one request is one line."
        "define this tool (each definition is approved on its own; e edits it first)")
       ((guard (equal (efrit-sandbox-request-tool req) "undefine_tool"))
        "remove this tool definition")
+      ((guard (equal (efrit-sandbox-request-tool req) "start_session"))
+       (format "start an agent session in %s with the first message below (asked at each call)"
+               (efrit-sandbox-abbreviate target)))
       ('read (if (efrit-sandbox-remote-p target)
                  (format "read files ON HOST %s under %s%s"
                          (efrit-sandbox-remote-host target)
@@ -200,6 +203,8 @@ menu; the caller is the one fact that tells the two apart."
     (cond
      ((member (efrit-sandbox-request-tool req) '("define_tool" "undefine_tool"))
       "a new tool the model will be able to call")
+     ((equal (efrit-sandbox-request-tool req) "start_session")
+      "a second agent session, which makes its own tool calls")
      ((and (stringp target) (efrit-sandbox-remote-p target)) "a remote host")
      ((and (stringp target) (efrit-sandbox--always-denied-p target)) "a protected path")
      ((eq cap 'elisp) "arbitrary Emacs Lisp")

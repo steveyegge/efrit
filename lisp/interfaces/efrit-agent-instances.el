@@ -41,6 +41,7 @@
 (defvar efrit-agent--repl-session)
 (declare-function efrit-agent-mode "efrit-agent")
 (declare-function efrit-agent--create-repl-session "efrit-agent-input")
+(declare-function efrit-agent-cancel "efrit-agent")
 
 (defgroup efrit-agent-instances nil
   "Several agent buffers, by project."
@@ -99,6 +100,26 @@
 
 ;;;; Creating
 
+(defun efrit-agent-instance-discard (buffer)
+  "Kill agent BUFFER and ask nobody.
+For a buffer that efrit made and whose setup or first turn failed: the
+user did not open it, so a question about it has no reader.  A turn
+that runs is cancelled first, so its request stops with the buffer.
+
+The question of an agent buffer (`efrit-agent--kill-buffer-query') is
+on the buffer-local value of `kill-buffer-query-functions'.  The
+binding that turns it off is made in BUFFER: a `let' made in another
+buffer binds the global value and leaves the question on."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and (bound-and-true-p efrit-agent--repl-session)
+                 (memq (efrit-repl-session-status efrit-agent--repl-session)
+                       '(working waiting paused))
+                 (fboundp 'efrit-agent-cancel))
+        (ignore-errors (efrit-agent-cancel)))
+      (let ((kill-buffer-query-functions nil))
+        (kill-buffer buffer)))))
+
 (defun efrit-agent-instance-create (&optional root name)
   "A new agent buffer for ROOT (default the current project) named NAME.
 Without NAME the first instance is unnamed, later ones are numbered.
@@ -123,9 +144,7 @@ to the caller."
           (efrit-agent--create-repl-session)
           (setq ready t))
       (unless ready
-        (when (buffer-live-p buf)
-          (let ((kill-buffer-query-functions nil))
-            (kill-buffer buf)))))
+        (efrit-agent-instance-discard buf)))
     (unless (member root efrit-agent--projects)
       (setq efrit-agent--projects (append efrit-agent--projects (list root))))
     buf))

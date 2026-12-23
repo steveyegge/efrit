@@ -649,7 +649,7 @@ Uses the centralized tool-view renderer for consistent display."
   '("review" "session_complete" "todo_write" "eval_sexp" "shell_exec" "run_program"
     "edit_file" "create_file" "edit_buffer" "write_file" "format_file" "undo_edit"
     "define_tool" "undefine_tool" "request_user_input" "display_hint" "probe_command"
-    "generate_image" "generate_video" "decide")
+    "generate_image" "generate_video" "decide" "start_session")
   "Tools whose rows stay one per call.")
 
 (defcustom efrit-agent-merge-tool-runs t

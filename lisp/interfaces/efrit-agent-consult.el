@@ -31,6 +31,13 @@
 ;; Permission class `read': the peer's conversation may hold things
 ;; the asking session was not shown, so the sandbox asks once per
 ;; session per peer unless granted.
+;;
+;; `start_session' makes a new agent buffer for a directory and starts
+;; its first turn with a message that the asking model wrote.  The
+;; user is asked at each call, with the directory and the message in
+;; view, and no grant is read or recorded
+;; (`efrit-sandbox-approve-once').  With nobody at the keyboard the
+;; call is refused: a session that nobody saw start must not exist.
 
 ;;; Code:
 
@@ -55,6 +62,12 @@
 (declare-function efrit-vcs-root "efrit-vcs")
 (declare-function efrit-sandbox-check "efrit-sandbox")
 (declare-function efrit-ask-response-text "efrit-ask")
+(declare-function efrit-sandbox-approve-once "efrit-sandbox" (cap target tool detail))
+(declare-function efrit-sandbox-request-create "efrit-sandbox")
+(declare-function efrit-tool--get-project-root "efrit-tool-utils")
+(declare-function efrit-agent-instance-create "efrit-agent-instances" (&optional root name))
+(declare-function efrit-agent-instance-discard "efrit-agent-instances" (buffer))
+(declare-function efrit-submit "efrit-agent-input" (shown &optional api-input buffer))
 (defvar efrit-agent--repl-session)
 (defvar efrit-current-session-id)
 (defvar efrit-default-model)
@@ -213,8 +226,105 @@ Synchronous; returns the answer text or an error string starting with
       (format "Error: reading %s's conversation was not allowed" (efrit-agent-consult--label buffer)))
      (t (efrit-agent-consult-ask buffer question)))))
 
+;;;; Starting a session
+
+(defconst efrit-agent-consult--start-frame
+  "Efrit session %s started this session with the start_session tool and wrote the message below. The user did not type it.%s The answer of this session does not go to that session by itself; that session reads this conversation with ask_session.\n\n%s"
+  "What the model of a started session reads as its first input.
+A format string: the name of the asking session, a sentence on the
+user's approval or the empty string, and the message.")
+
+(defun efrit-agent-consult--asking-label ()
+  "A name for the session whose code runs: the label of its agent buffer, else its id."
+  (let ((buffer (and efrit-current-session-id
+                     (seq-find (lambda (b)
+                                 (let ((s (buffer-local-value 'efrit-agent--repl-session b)))
+                                   (and s (equal (efrit-repl-session-id s) efrit-current-session-id))))
+                               (efrit-agent-buffers)))))
+    (cond (buffer (efrit-agent-consult--label buffer))
+          (efrit-current-session-id (format "%s" efrit-current-session-id))
+          (t "another session"))))
+
+(defun efrit-agent-consult--start-approved (dir name text)
+  "Make the agent buffer for DIR named NAME and start its first turn with TEXT.
+Returns the result string of start_session.  A buffer whose first turn
+does not start is killed: an agent buffer with no turn, which the user
+did not open, must not stay behind."
+  (unless (file-directory-p dir)
+    (error "The directory %s does not exist" (abbreviate-file-name dir)))
+  (let* ((asker (efrit-agent-consult--asking-label))
+         (buffer (efrit-agent-instance-create dir name))
+         (started nil))
+    (unwind-protect
+        (setq started
+              (efrit-submit
+               (format "[from session %s] %s" asker text)
+               (format efrit-agent-consult--start-frame asker
+                       (if (bound-and-true-p efrit-sandbox-enabled)
+                           " The user read the message at a prompt and allowed the start."
+                         "")
+                       text)
+               buffer))
+      (unless started
+        (efrit-agent-instance-discard buffer)))
+    (if started
+        (let ((label (efrit-agent-consult--label buffer)))
+          (format "Started session %s in %s. Its first turn runs with your message. Its answer does not come back to you: use list_sessions for its status and ask_session with session %S to read its work."
+                  label (abbreviate-file-name dir) label))
+      "Error: start_session: the new session did not start its first turn. Its buffer was removed, and nothing was sent.")))
+
+(defun efrit-agent-consult-start (directory name text)
+  "Start an agent session in DIRECTORY named NAME, with TEXT as its first message.
+For the start_session tool.  DIRECTORY is absolute, or relative to the
+project root.  NAME is optional.  Returns the result string; bad input
+is an error string, and nobody is asked about it.
+
+The user is asked at each call, with the directory and the message in
+view, and no grant is read or recorded (`efrit-sandbox-approve-once').
+A local directory must exist before the question.  A remote directory
+is checked after the yes, so no connection opens before consent.
+
+With nobody at the keyboard (`efrit-prompt-unattended-p') the call is
+refused and nobody is asked.  The request is not kept for the user:
+the session would start hours later, with a message from a turn that
+ended.  Signals `efrit-sandbox-denied' on a refusal."
+  (require 'efrit-sandbox)
+  (require 'efrit-agent)
+  (require 'efrit-agent-instances)
+  (let* ((text (and (stringp text) (string-trim text)))
+         (name (and (stringp name) (not (string-empty-p (string-trim name))) (string-trim name)))
+         (dir (and (stringp directory) (not (string-empty-p (string-trim directory)))
+                   (file-name-as-directory
+                    (expand-file-name (string-trim directory) (efrit-tool--get-project-root))))))
+    (cond
+     ((null dir) "Error: start_session: directory is required")
+     ((or (null text) (string-empty-p text))
+      "Error: start_session: text is required (the first message of the new session)")
+     ((not (or (file-remote-p dir) (file-directory-p dir)))
+      (format "Error: start_session: the directory %s does not exist" (abbreviate-file-name dir)))
+     (t
+      (let ((where (abbreviate-file-name (directory-file-name dir))))
+        (when (efrit-prompt-unattended-p)
+          (efrit-log 'info "start_session in %s refused: nobody is at the keyboard" where)
+          (signal 'efrit-sandbox-denied
+                  (list (efrit-sandbox-request-create
+                         :cap 'write :target dir :tool "start_session"
+                         :detail (format "start an agent session in %s: nobody is at the keyboard in this turn, and a session starts only with the user's yes at a prompt"
+                                         where)))))
+        (efrit-sandbox-approve-once
+         'write dir "start_session"
+         (format "start an agent session in %s%s, with this first message:\n%s"
+                 where (if name (format " named %s" name) "") text))
+        (efrit-agent-consult--start-approved dir name text))))))
+
+(defun efrit-agent-consult--tool-start (input)
+  "The start_session tool: INPUT is an alist with directory, name and text."
+  (efrit-agent-consult-start (alist-get "directory" input nil nil #'equal)
+                             (alist-get "name" input nil nil #'equal)
+                             (alist-get "text" input nil nil #'equal)))
+
 (defun efrit-agent-consult-register-tools ()
-  "Offer list_sessions and ask_session to the model."
+  "Offer list_sessions, ask_session and start_session to the model."
   (efrit-register-tool
    "list_sessions"
    :description "The other efrit agent sessions in this Emacs: name, project, branch, status, what each was last asked. Use it before ask_session."
@@ -227,7 +337,16 @@ Synchronous; returns the answer text or an error string starting with
                    ("properties" . (("session" . (("type" . "string") ("description" . "Name from list_sessions, e.g. proj or proj:fix")))
                                     ("question" . (("type" . "string")))))
                    ("required" . ["session" "question"]))
-   :function #'efrit-agent-consult--tool-ask :class 'read :package 'efrit-agent-consult))
+   :function #'efrit-agent-consult--tool-ask :class 'read :package 'efrit-agent-consult)
+  (efrit-register-tool
+   "start_session"
+   :description "Start a new efrit agent session in a directory, with a first message that you write. The user is asked every time, with the directory and the message in view; no grant covers it, and with nobody at the keyboard it is refused. The new session works on its own and its answer does not come back to you: use list_sessions for its status and ask_session to read its work. Call it only when the user asked for another session."
+   :input-schema '(("type" . "object")
+                   ("properties" . (("directory" . (("type" . "string") ("description" . "Directory the new session works in: absolute, or relative to the project root")))
+                                    ("name" . (("type" . "string") ("description" . "Name of the new session (optional)")))
+                                    ("text" . (("type" . "string") ("description" . "The first message of the new session")))))
+                   ("required" . ["directory" "text"]))
+   :function #'efrit-agent-consult--tool-start :class 'exec :package 'efrit-agent-consult))
 
 (efrit-agent-consult-register-tools)
 
