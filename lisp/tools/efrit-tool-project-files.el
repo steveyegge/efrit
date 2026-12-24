@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Keywords: ai, tools
-;; Version: 0.4.1
+;; Version: 0.12.12
 
 ;;; Commentary:
 ;;
@@ -21,6 +21,7 @@
 ;;; Code:
 
 (require 'efrit-tool-utils)
+(require 'efrit-vcs)
 (require 'cl-lib)
 
 ;;; Customization
@@ -37,17 +38,16 @@
 
 ;;; Git-based file listing
 
-(defun efrit-tool-project-files--git-ls-files (root pattern include-hidden)
-  "List files using git ls-files.
-ROOT is the repository root.
+(defun efrit-tool-project-files--project-files (root pattern include-hidden)
+  "List the project's files through `project-files' (VC-aware, ignores honoured).
+ROOT is the project root.
 PATTERN is an optional glob filter.
 INCLUDE-HIDDEN when non-nil includes dotfiles.
-Returns a list of relative paths."
+Returns a list of relative paths, or nil when ROOT is not a project."
   (let* ((default-directory root)
-         (args (list "ls-files" "--cached" "--others" "--exclude-standard"))
-         (result (efrit-tool-run-git args)))
-    (when (plist-get result :success)
-      (let ((files (split-string (plist-get result :output) "\n" t)))
+         (files (efrit-vcs-files root)))
+    (when files
+      (progn
         ;; Filter by pattern if specified
         (when pattern
           (let ((regex (wildcard-to-regexp pattern)))
@@ -65,21 +65,22 @@ Returns a list of relative paths."
 
 ;;; Directory-based file listing
 
-(defun efrit-tool-project-files--dir-recursive (root pattern max-depth include-hidden)
+(defun efrit-tool-project-files--dir-recursive (root pattern max-depth include-hidden &optional relative-to)
   "List files using directory traversal.
 ROOT is the starting directory.
-PATTERN is an optional glob filter.
+PATTERN is an optional glob filter, matched against each path relative
+to RELATIVE-TO (default ROOT), as the project.el listing matches it.
 MAX-DEPTH limits recursion depth.
 INCLUDE-HIDDEN when non-nil includes dotfiles.
 Returns a list of absolute paths."
   (let ((files '())
         (regex (when pattern (wildcard-to-regexp pattern))))
     (efrit-tool-project-files--collect-files
-     root root 0 max-depth include-hidden regex files)))
+     root (or relative-to root) 0 max-depth include-hidden regex files)))
 
 (defun efrit-tool-project-files--collect-files (dir root depth max-depth include-hidden regex files)
   "Recursively collect files from DIR.
-ROOT is the project root.
+ROOT is the directory the pattern's paths are relative to.
 DEPTH is the current depth, MAX-DEPTH is the limit.
 INCLUDE-HIDDEN controls dotfile inclusion.
 REGEX is the optional file pattern filter.
@@ -99,10 +100,13 @@ FILES is accumulated result (modified in place, returns new list)."
                   (setq files (efrit-tool-project-files--collect-files
                                entry root (1+ depth) max-depth
                                include-hidden regex files)))
-                 ;; File - check pattern and add
+                 ;; File - check pattern and add.  The pattern matches
+                 ;; the path relative to ROOT, as the project.el branch
+                 ;; matches it: "lisp/*.el" then means the same thing
+                 ;; whichever branch answers
                  ((file-regular-p entry)
                   (when (or (null regex)
-                            (string-match-p regex name))
+                            (string-match-p regex (file-relative-name entry root)))
                     (push entry files))))))))
       (file-error
        ;; Skip directories we can't read
@@ -147,7 +151,7 @@ Returns a standard tool response with file listing."
                           efrit-tool-project-files-max-default))
            (offset (or (alist-get 'offset args) 0))
            ;; Resolve path with sandbox check
-           (path-info (efrit-resolve-path path-input))
+           (path-info (efrit-resolve-path path-input 'read "project_files"))
            (root (plist-get path-info :path))
            (project-root (plist-get path-info :project-root))
            (warnings '())
@@ -157,21 +161,32 @@ Returns a standard tool response with file listing."
       (unless (file-directory-p root)
         (signal 'file-error (list "Not a directory" root)))
 
-      ;; Get files using appropriate method
-      (let ((project-type (efrit-tool-detect-project-type)))
-        (if (and (eq project-type 'git)
-                 (efrit-tool-git-available-p))
-            ;; Use git ls-files (fast, respects .gitignore)
-            (let ((git-files (efrit-tool-project-files--git-ls-files
-                              project-root pattern include-hidden)))
-              (setq files (mapcar (lambda (f)
-                                    (expand-file-name f project-root))
-                                  git-files)))
-          ;; Fall back to directory traversal
+      ;; Get files using appropriate method.  The project's own list
+      ;; (project.el: tracked plus untracked, ignores honoured, no git
+      ;; run here) answers only for a path inside the project, cut to
+      ;; that subtree; a path elsewhere is walked.  The project list
+      ;; used to answer for any path and name the project as root
+      ;; (2026-12-09 live drive: path /usr/share listed the project).
+      (let* ((project-type (efrit-tool-detect-project-type))
+             (root-dir (file-name-as-directory root))
+             (in-project (file-in-directory-p root-dir project-root)))
+        (if-let* ((project-files (and (eq project-type 'git) in-project
+                                      (efrit-tool-project-files--project-files
+                                       project-root pattern include-hidden))))
+            (setq files (cl-remove-if-not
+                         (lambda (f) (file-in-directory-p f root-dir))
+                         (mapcar (lambda (f) (expand-file-name f project-root))
+                                 project-files)))
+          ;; Fall back to directory traversal; inside the project the
+          ;; pattern is relative to the project root, as above
           (setq files (efrit-tool-project-files--dir-recursive
-                       root pattern max-depth include-hidden))
+                       root pattern max-depth include-hidden
+                       (and in-project project-root)))
           (when (not (eq project-type 'git))
-            (push ".gitignore not available (not a git repo)" warnings)))
+            (push ".gitignore not available (not a git repo)" warnings))
+          (when (and (eq project-type 'git) (not in-project))
+            (push (format "%s is outside the project; listed by walking it" (abbreviate-file-name root))
+                  warnings)))
 
         ;; Sort by path
         (setq files (sort files #'string<))

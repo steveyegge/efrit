@@ -3,15 +3,17 @@
 # Configuration
 EMACS = emacs
 EMACS_BATCH = $(EMACS) --batch --no-init-file
+LOAD_PATH = -L lisp -L lisp/core -L lisp/interfaces -L lisp/support -L lisp/tools -L lisp/dev
 PACKAGE_NAME = efrit
-VERSION = 0.3.0
+VERSION = 0.4.1
 
 # Source files
 EL_FILES = $(wildcard lisp/*.el lisp/core/*.el lisp/support/*.el lisp/interfaces/*.el lisp/tools/*.el)
 ELC_FILES = $(EL_FILES:.el=.elc)
 
-# Test files
-TEST_FILES = $(wildcard test/test-*.el)
+# Test files.  TEST_FILES is the test-unit knob (see there), empty by
+# default so the runner picks the ERT suites itself; a wildcard here
+# made make hand it every test/test-*.el, scripts included (2026-12-09).
 TEST_SCRIPTS = $(wildcard test/*.sh bin/*.sh)
 
 # Documentation files
@@ -20,10 +22,10 @@ DOC_FILES = README.md CONTRIBUTING.md AUTHORS AGENTS.md LICENSE
 # Distribution files
 DIST_FILES = lisp/ test/ bin/ plans/ $(DOC_FILES) Makefile .gitignore
 
-.PHONY: all compile test clean distclean install uninstall check help dist mcp-install mcp-build mcp-test mcp-start mcp-clean coverage coverage-simple coverage-report coverage-check lint lint-defun lint-toplevel clean-orphan-elc checkdoc
+.PHONY: all compile test test-unit autoloads emacs-index clean distclean install uninstall check help dist mcp-install mcp-build mcp-test mcp-start mcp-clean coverage coverage-simple coverage-report coverage-check lint lint-defun lint-toplevel clean-orphan-elc checkdoc
 
 # Default target
-all: compile
+all: compile autoloads
 
 # Help target
 help:
@@ -31,6 +33,7 @@ help:
 	@echo ""
 	@echo "Building:"
 	@echo "  compile     - Byte compile all Elisp files"
+	@echo "  emacs-index - Index the libraries and manuals of one Emacs (EMACS_SRC=, EMACS_REF=)"
 	@echo "  clean       - Remove compiled files"
 	@echo "  distclean   - Remove all generated files"
 	@echo ""
@@ -87,11 +90,8 @@ lisp/core/efrit-log.elc: lisp/core/efrit-config.elc
 lisp/core/efrit-common.elc: lisp/core/efrit-config.elc
 lisp/core/efrit-tools.elc: lisp/core/efrit-config.elc lisp/core/efrit-log.elc lisp/core/efrit-common.elc
 # Core module dependencies
-lisp/core/efrit-chat.elc: lisp/core/efrit-config.elc lisp/core/efrit-common.elc lisp/core/efrit-tools.elc lisp/interfaces/efrit-agent.elc
 lisp/core/efrit-session.elc: lisp/core/efrit-config.elc lisp/core/efrit-log.elc lisp/core/efrit-common.elc
 lisp/core/efrit-executor.elc: lisp/core/efrit-log.elc lisp/core/efrit-common.elc
-# Support module dependencies
-lisp/support/efrit-ui.elc: lisp/core/efrit-common.elc lisp/core/efrit-log.elc
 # Interface module dependencies
 lisp/interfaces/efrit-remote-queue.elc: lisp/core/efrit-tools.elc lisp/core/efrit-config.elc
 lisp/interfaces/efrit-agent.elc: lisp/core/efrit-tools.elc lisp/core/efrit-config.elc
@@ -107,7 +107,7 @@ lisp/%.elc: lisp/%.el
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/support\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/interfaces\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/tools\")" \
-		--eval "(setq byte-compile-error-on-warn nil)" \
+		--eval "(setq byte-compile-error-on-warn t byte-compile-warnings (quote (not docstrings docstrings-wide)))" \
 		--eval "(setq load-prefer-newer t)" \
 		-f batch-byte-compile $<
 
@@ -119,7 +119,7 @@ lisp/core/%.elc: lisp/core/%.el
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/support\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/interfaces\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/tools\")" \
-		--eval "(setq byte-compile-error-on-warn nil)" \
+		--eval "(setq byte-compile-error-on-warn t byte-compile-warnings (quote (not docstrings docstrings-wide)))" \
 		--eval "(setq load-prefer-newer t)" \
 		-f batch-byte-compile $<
 
@@ -131,7 +131,7 @@ lisp/support/%.elc: lisp/support/%.el
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/support\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/interfaces\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/tools\")" \
-		--eval "(setq byte-compile-error-on-warn nil)" \
+		--eval "(setq byte-compile-error-on-warn t byte-compile-warnings (quote (not docstrings docstrings-wide)))" \
 		--eval "(setq load-prefer-newer t)" \
 		-f batch-byte-compile $<
 
@@ -143,7 +143,7 @@ lisp/interfaces/%.elc: lisp/interfaces/%.el
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/support\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/interfaces\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/tools\")" \
-		--eval "(setq byte-compile-error-on-warn nil)" \
+		--eval "(setq byte-compile-error-on-warn t byte-compile-warnings (quote (not docstrings docstrings-wide)))" \
 		--eval "(setq load-prefer-newer t)" \
 		-f batch-byte-compile $<
 
@@ -155,7 +155,7 @@ lisp/tools/%.elc: lisp/tools/%.el
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/support\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/interfaces\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/tools\")" \
-		--eval "(setq byte-compile-error-on-warn nil)" \
+		--eval "(setq byte-compile-error-on-warn t byte-compile-warnings (quote (not docstrings docstrings-wide)))" \
 		--eval "(setq load-prefer-newer t)" \
 		-f batch-byte-compile $<
 
@@ -201,7 +201,7 @@ lint: checkdoc lint-defun lint-toplevel
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/support\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/interfaces\")" \
 		--eval "(add-to-list 'load-path \"$(PWD)/lisp/tools\")" \
-		--eval "(setq byte-compile-error-on-warn nil)" \
+		--eval "(setq byte-compile-error-on-warn t byte-compile-warnings (quote (not docstrings docstrings-wide)))" \
 		--eval "(setq load-prefer-newer t)" \
 		-f batch-byte-compile $(EL_FILES)
 	@echo "✅ Code style and warnings checks passed"
@@ -259,10 +259,61 @@ lint-defun:
 	      (message \"✅ No unexpected nested defun forms found\")))"
 
 # Testing
-test: compile
-	@echo "Running test suite..."
-	@cd test && ./efrit-test-simple.sh
-	@./bin/launch-autonomous-efrit.sh test || echo "⚠️  Autonomous tests skipped (optional)"
+#
+# test-unit runs every ERT suite under test/, one batch Emacs per
+# file (lisp/dev/efrit-run-tests.el picks the files that contain an
+# ert-deftest; live-API scripts have none).  One Emacs for all of them
+# let state leak between files (2026-09-30).  TEST_FILES limits the
+# run: make test-unit TEST_FILES="test/test-api.el test/test-vcs.el".
+# TEST_SELECTOR is a regexp on test names; each suite runs the tests
+# that match: make test-unit TEST_FILES="test/test-vcs.el" TEST_SELECTOR="ahead".
+# It reaches the runner through the environment and as it was given
+# ($(value ...)): no shell reads it, and make does not expand a "$" in it.
+# EFRIT_TEST_JOBS (default 4) suites run at once.
+TEST_FILES ?=
+TEST_SELECTOR ?=
+
+# The Emacs library index: what each library and manual of one Emacs
+# touches and documents.  A build artifact for that Emacs; it goes in
+# efrit's data directory, never into this checkout or an Emacs one.
+# EMACS_INDEX defaults to efrit's default data directory; if you set
+# `efrit-data-directory', pass EMACS_INDEX=<that dir>/efrit-emacs-index.eld.
+#   make emacs-index                         the $(EMACS) binary's own lisp and Info
+#   make emacs-index EMACS_SRC=~/src/emacs   a source checkout as it is (lisp/ doc/ HEAD)
+#   make emacs-index EMACS_SRC=~/src/emacs EMACS_REF=emacs-30.1
+#                                            one tag or commit, read with git archive;
+#                                            the checkout is not touched
+EMACS_INDEX ?= $(HOME)/.emacs.d/.efrit/efrit-emacs-index.eld
+EMACS_SRC ?=
+EMACS_REF ?=
+EMACS_INDEX_BUILD = $(EMACS_BATCH) -L lisp/dev -l efrit-emacs-index-build -f efrit-emacs-index-build-batch
+emacs-index:
+	@if [ -z "$(EMACS_SRC)" ]; then \
+		$(EMACS_INDEX_BUILD) installed out=$(EMACS_INDEX); \
+	elif [ -z "$(EMACS_REF)" ]; then \
+		$(EMACS_INDEX_BUILD) checkout=$(EMACS_SRC) out=$(EMACS_INDEX); \
+	else \
+		tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && \
+		git -C $(EMACS_SRC) archive --format=tar $(EMACS_REF) lisp doc configure.ac | tar -x -C "$$tmp" && \
+		$(EMACS_INDEX_BUILD) lisp="$$tmp/lisp" doc="$$tmp/doc" configure="$$tmp/configure.ac" \
+			revision=$$(git -C $(EMACS_SRC) rev-parse --short $(EMACS_REF)) ref=$(EMACS_REF) out=$(EMACS_INDEX); \
+	fi
+
+# Autoloads.  package.el only scans lisp/ itself, so the commands that
+# live in lisp/{core,interfaces,support,tools} (efrit-doctor,
+# efrit-select-model, efrit-menu, ...) would not be reachable before
+# something loads efrit.el.  This generates one file covering every
+# subdirectory; users on :load-path do (load "efrit-autoloads").
+autoloads: lisp/efrit-autoloads.el
+lisp/efrit-autoloads.el: $(EL_FILES) lisp/dev/efrit-gen-autoloads.el
+	@$(EMACS_BATCH) -l lisp/dev/efrit-gen-autoloads.el
+
+test-unit: export EFRIT_TEST_SELECTOR = $(value TEST_SELECTOR)
+test-unit:
+	@EFRIT_TEST_EMACS="$(EMACS)" $(EMACS_BATCH) -l lisp/dev/efrit-run-tests.el -f efrit-run-tests-main $(TEST_FILES)
+
+# Everything: byte-compile, ERT, smoke script, MCP tests.
+test: compile test-unit test-simple mcp-test
 
 test-simple:
 	@echo "Running basic tests..."
@@ -331,7 +382,6 @@ coverage-simple: compile
 	@$(EMACS_BATCH) -L lisp -L lisp/core -L lisp/interfaces -L lisp/support -L lisp/tools -L test \
 		--eval "(require 'efrit)" \
 		--eval "(require 'efrit-do)" \
-		--eval "(require 'efrit-chat)" \
 		--eval "(require 'efrit-coverage)" \
 		--eval "(efrit-coverage-simple-start)" \
 		--eval "(efrit-config-data-file \"test\")" \
@@ -372,8 +422,7 @@ mcp-clean:
 	@rm -rf mcp/node_modules mcp/dist mcp/coverage
 
 # Update existing targets to include MCP
-build: compile mcp-build
-test: test-simple mcp-test
+build: compile autoloads mcp-build
 
 # Cleaning
 clean: mcp-clean
@@ -435,7 +484,7 @@ config:
 	@echo "  Version: $(VERSION)"
 	@echo "  Emacs: $(EMACS)"
 	@echo "  Source files: $(words $(EL_FILES)) files"
-	@echo "  Test files: $(words $(TEST_FILES)) files"
+	@echo "  Test files: $(words $(wildcard test/test-*.el)) files"
 	@echo "  Site lisp: $(EMACS_SITE_LISP)"
 	@echo "  Structure: Professional elisp project layout"
 

@@ -168,7 +168,7 @@ describe('EfritClient', () => {
     });
 
     test('should use atomic write operations', async () => {
-      const responsePromise = client.execute('eval', '(+ 1 1)');
+      const responsePromise = client.execute('tool', '{"name":"eval_sexp","input":{"expr":"(+ 1 1)"}}');
       
       // Give it time to start writing
       await new Promise(resolve => setTimeout(resolve, 50));

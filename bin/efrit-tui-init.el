@@ -15,6 +15,13 @@
       (when (file-directory-p dir)
         (add-to-list 'load-path dir)))))
 
+;; Before efrit loads: efrit takes its data directory from
+;; `user-emacs-directory' at load.  The test Emacs works in a scratch
+;; directory and finds no API key, unless the start asked for the real
+;; API (lisp/dev/efrit-tui-setup.el).
+(require 'efrit-tui-setup)
+(efrit-tui-setup-from-environment)
+
 ;; Load efrit so its interactive commands are reachable via M-x,
 ;; like a user init that requires the package
 (require 'efrit-do)

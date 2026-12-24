@@ -14,10 +14,11 @@ jobs:
     strategy:
       matrix:
         emacs_version:
-          - '28.1'
-          - '28.2'
           - '29.1'
           - '29.4'
+          - '30.1'
+          - '30.2'
+          - '31.1'
           - 'snapshot'
       fail-fast: false
 
@@ -44,8 +45,18 @@ jobs:
     - name: Compile Emacs Lisp files
       run: make compile
 
+    - name: Build the Emacs library index for this Emacs
+      run: make emacs-index EMACS_INDEX=dist/efrit-emacs-index.eld
+
     - name: Run tests
       run: make test-simple
+
+    - name: Keep the Emacs library index
+      uses: actions/upload-artifact@v4
+      with:
+        name: efrit-emacs-index-${{ matrix.emacs_version }}
+        path: dist/efrit-emacs-index.eld
+        if-no-files-found: error
 
     - name: Archive compilation warnings
       if: always()

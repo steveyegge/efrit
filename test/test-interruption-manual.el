@@ -70,7 +70,7 @@
 ;;
 ;; TEST 5: State After Interruption
 ;; =================================
-;; Use M-x efrit-dashboard to check session state
+;; Use M-x efrit-agent-dashboard to check session state
 ;; After interrupting a session, verify:
 ;; - Session status shows "interrupted" or "complete"
 ;; - Tool history is preserved (what was executed before interrupt)

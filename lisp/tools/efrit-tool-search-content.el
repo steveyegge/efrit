@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Keywords: ai, tools
-;; Version: 0.4.1
+;; Version: 0.12.12
 
 ;;; Commentary:
 ;;
@@ -22,6 +22,8 @@
 
 (require 'efrit-tool-utils)
 (require 'efrit-common)
+(require 'efrit-tool-introspect)   ; the model-regexp guards of buffer_scan
+(require 'project)
 (require 'cl-lib)
 (require 'json)
 
@@ -66,18 +68,24 @@ warning telling Claude to narrow the scope."
 
 ;;; Tool Detection
 
-(defvar efrit-tool-search--ripgrep-available nil
-  "Cache for ripgrep availability check.")
+(defvar efrit-tool-search--ripgrep-available (make-hash-table :test 'equal)
+  "Cache for ripgrep availability, keyed by host (`file-remote-p' or nil).")
 
-(defun efrit-tool-search--ripgrep-available-p ()
-  "Check if ripgrep (rg) is available."
-  (or efrit-tool-search--ripgrep-available
-      (setq efrit-tool-search--ripgrep-available
-            (and (executable-find "rg") t))))
+(defun efrit-tool-search--ripgrep-available-p (&optional directory)
+  "Check if ripgrep (rg) is available on the host of DIRECTORY.
+DIRECTORY defaults to `default-directory'; for a Tramp path the
+remote PATH is consulted.  Results are cached per host."
+  (let* ((dir (or directory default-directory))
+         (host (or (file-remote-p dir) "local"))
+         (cached (gethash host efrit-tool-search--ripgrep-available 'unknown)))
+    (if (eq cached 'unknown)
+        (puthash host (and (efrit-tool-executable-find "rg" dir) t)
+                 efrit-tool-search--ripgrep-available)
+      cached)))
 
-(defun efrit-tool-search--grep-available-p ()
-  "Check if grep is available."
-  (and (executable-find "grep") t))
+(defun efrit-tool-search--grep-available-p (&optional directory)
+  "Check if grep is available on the host of DIRECTORY."
+  (and (efrit-tool-executable-find "grep" (or directory default-directory)) t))
 
 ;;; Ripgrep Implementation
 
@@ -103,11 +111,10 @@ If IS-REGEX is nil, escape regex special characters."
       (push (format "--glob=%s" file-pattern) args))
     (unless is-regex
       (push "--fixed-strings" args))
-    ;; Add pattern and path
-    (setq args (nreverse args))
-    (push pattern args)
-    (push path args)
-    (nreverse args)))
+    ;; The pattern goes after -e and the path after --, so neither is
+    ;; ever read as an option: a model pattern of "--pre=sh" would
+    ;; otherwise make rg run sh on every file it searched
+    (nconc (nreverse args) (list "-e" pattern "--" path))))
 
 (defun efrit-tool-search--truncate-line (line max-length)
   "Truncate LINE if longer than MAX-LENGTH.
@@ -188,8 +195,10 @@ Returns a plist with :matches and :files-searched."
          exit-code output)
     (unwind-protect
         (progn
+          ;; default-directory is PATH, so on a remote root this runs
+          ;; rg on the remote host over "."
           (setq exit-code
-                (apply #'call-process "rg" nil output-buffer nil args))
+                (apply #'efrit-tool-call-process "rg" nil output-buffer nil args))
           (setq output (with-current-buffer output-buffer (buffer-string)))
           (if (memq exit-code '(0 1))  ; 0=matches, 1=no matches
               (efrit-tool-search--parse-rg-output output path max-results)
@@ -208,27 +217,30 @@ Runs synchronously on the UI thread, so it is bounded (ef-b10b):
 VCS/build/dependency dirs are pruned, at most
 `efrit-tool-search-max-files' files are scanned, and the whole scan
 stops after `efrit-tool-search-max-seconds'.  Partial results carry
-a :warnings list telling Claude to narrow the scope."
+a :warnings list telling Claude to narrow the scope.  A regexp that
+nests a quantifier is refused, and the pattern is matched one line at
+a time unless it can match a newline (`efrit-tool-introspect-re-search'),
+so the time budget also ends a slow pattern between the lines of one
+file."
   (let* ((matches '())
          (files-searched 0)
          (match-count 0)
          (warnings '())
-         (start-time (current-time))
+         (deadline (+ (float-time) efrit-tool-search-max-seconds))
          (regex (if is-regex
-                    pattern
+                    (efrit-tool-introspect-check-regexp pattern)
                   (regexp-quote pattern)))
          (case-fold-search (not case-sensitive))
          ;; Get file list.  The git test must be about PATH, not the
          ;; project root: gating on the project root and running
          ;; ls-files there returned garbage paths (and silent zero
          ;; matches) whenever path pointed elsewhere (ef-b10b).
-         (files (or (when (and (executable-find "git")
-                               (locate-dominating-file path ".git"))
-                      (let ((default-directory path))
-                        (with-temp-buffer
-                          (when (eq 0 (call-process "git" nil t nil "ls-files"))
-                            (mapcar (lambda (f) (expand-file-name f path))
-                                    (split-string (buffer-string) "\n" t))))))
+         (files (or (when-let* ((project (project-current nil path)))
+                      ;; the project's own file list (VC-aware,
+                      ;; ignores honoured), narrowed to PATH
+                      (cl-remove-if-not
+                       (lambda (f) (string-prefix-p (file-name-as-directory path) f))
+                       (project-files project)))
                     ;; Never descend into VCS/build/dependency dirs: on a
                     ;; big non-git root (observed: a 27-clone container
                     ;; dir) the unpruned walk froze Emacs for minutes.
@@ -253,41 +265,51 @@ a :warnings list telling Claude to narrow the scope."
     ;; Search each file
     (catch 'done
       (dolist (file files)
-        ;; Wall-clock budget: stop with partial results rather than
-        ;; freezing the UI
-        (when (> (float-time (time-since start-time))
-                 efrit-tool-search-max-seconds)
-          (push (format "Search stopped after %ds time budget (%d files scanned) - narrow the search with path or file_pattern, or install ripgrep"
-                        efrit-tool-search-max-seconds files-searched)
-                warnings)
-          (throw 'done nil))
         (when (and (file-regular-p file)
+                   ;; a symlink to a file outside the search root is
+                   ;; outside the grant the root's check gave (ripgrep
+                   ;; skips symlinks; the two must agree on the boundary)
+                   (or (not (file-symlink-p file))
+                       (efrit-tool--path-in-directory-p (file-truename file) path))
                    (not (efrit-tool-binary-file-p file)))
           (setq files-searched (1+ files-searched))
           (with-temp-buffer
             (insert-file-contents file)
             (goto-char (point-min))
-            (while (and (< match-count max-results)
-                        (re-search-forward regex nil t))
-              (let* ((line-num (line-number-at-pos (match-beginning 0)))
-                     (col (- (match-beginning 0) (line-beginning-position)))
-                     (line-content (buffer-substring-no-properties
-                                    (line-beginning-position)
-                                    (line-end-position)))
-                     (context-before (efrit-tool-search--get-context-lines
-                                      (- line-num context-lines) (1- line-num))))
-                (push `((file . ,file)
-                        (file_relative . ,(file-relative-name file path))
-                        (line . ,line-num)
-                        (column . ,(1+ col))
-                        (content . ,(efrit-tool-search--truncate-line
-                                     line-content
-                                     efrit-tool-search-max-line-length))
-                        (context_before . ,(vconcat context-before)))
-                      matches)
-                (setq match-count (1+ match-count))
-                (when (>= match-count max-results)
-                  (throw 'done nil))))))))
+            (let ((more t))
+              (while (and more (< match-count max-results)
+                          (efrit-tool-introspect-re-search regex nil deadline))
+                (let* ((line-num (line-number-at-pos (match-beginning 0)))
+                       (col (- (match-beginning 0) (line-beginning-position)))
+                       (line-content (buffer-substring-no-properties
+                                      (line-beginning-position)
+                                      (line-end-position)))
+                       (context-before (efrit-tool-search--get-context-lines
+                                        (- line-num context-lines) (1- line-num))))
+                  (push `((file . ,file)
+                          (file_relative . ,(file-relative-name file path))
+                          (line . ,line-num)
+                          (column . ,(1+ col))
+                          (content . ,(efrit-tool-search--truncate-line
+                                       line-content
+                                       efrit-tool-search-max-line-length))
+                          (context_before . ,(vconcat context-before)))
+                        matches)
+                  (setq match-count (1+ match-count))
+                  (when (>= match-count max-results)
+                    (throw 'done nil)))
+                ;; an empty match must still advance, or the same spot
+                ;; is reported until max-results is reached
+                (when (= (match-beginning 0) (match-end 0))
+                  (if (eobp) (setq more nil) (forward-char 1)))))))
+        ;; Wall-clock budget: stop with partial results rather than
+        ;; freezing the UI.  Inside a file the search helper gives up
+        ;; between lines at the same deadline.
+        (when (> (float-time) deadline)
+          (push (format "Search stopped after %ds time budget (%d files scanned) - narrow the search with path or file_pattern, or install ripgrep"
+                        efrit-tool-search-max-seconds files-searched)
+                warnings)
+          (throw 'done nil))))
     (list :matches (vconcat (nreverse matches))
           :files-searched files-searched
           :total-matches match-count
@@ -326,23 +348,27 @@ ARGS is an alist with:
 Returns a standard tool response with search results."
   (efrit-tool-execute search_content args
     (let* ((pattern (alist-get 'pattern args))
-           (is-regex (alist-get 'is_regex args))
+           (is-regex (efrit-json-bool (alist-get 'is_regex args)))
            (path-input (alist-get 'path args))
            (file-pattern (alist-get 'file_pattern args))
            (context-lines (or (alist-get 'context_lines args)
                               efrit-tool-search-context-lines))
            (max-results (or (alist-get 'max_results args)
                             efrit-tool-search-max-results))
-           (case-sensitive (alist-get 'case_sensitive args))
+           (case-sensitive (efrit-json-bool (alist-get 'case_sensitive args)))
            (offset (or (alist-get 'offset args) 0))
            (warnings '()))
 
       ;; Validate pattern
       (unless (and pattern (not (string-empty-p pattern)))
         (signal 'user-error (list "Search pattern is required")))
+      ;; A glob never starts with "-"; one that does is an attempt at
+      ;; an rg option (it is one argument today, but say so)
+      (when (and (stringp file-pattern) (string-prefix-p "-" file-pattern))
+        (signal 'user-error (list "file_pattern must be a glob, not an option" file-pattern)))
 
       ;; Resolve path
-      (let* ((path-info (efrit-resolve-path path-input))
+      (let* ((path-info (efrit-resolve-path path-input 'read "search_content"))
              (path (plist-get path-info :path)))
 
         ;; Ensure path is a directory
@@ -351,7 +377,7 @@ Returns a standard tool response with search results."
 
         ;; Run search - request extra to support offset
         (let* ((fetch-count (+ max-results offset 1))  ; +1 to detect if more available
-               (result (if (efrit-tool-search--ripgrep-available-p)
+               (result (if (efrit-tool-search--ripgrep-available-p path)
                            (efrit-tool-search--rg-search
                             pattern path file-pattern context-lines
                             fetch-count case-sensitive is-regex)
@@ -382,7 +408,7 @@ Returns a standard tool response with search results."
                ,@(when has-more
                    `((continuation_hint . ,(format "Use offset=%d to get more"
                                                    (+ offset (length returned-matches))))))
-               (search_tool . ,(if (efrit-tool-search--ripgrep-available-p)
+               (search_tool . ,(if (efrit-tool-search--ripgrep-available-p path)
                                    "ripgrep" "elisp")))
              warnings)))))))
 

@@ -88,7 +88,7 @@ describe('EfritClient - Simple Tests', () => {
   });
 
   test('should handle response correctly when provided', async () => {
-    const executePromise = client.execute('eval', '(+ 1 1)');
+    const executePromise = client.execute('tool', '{"name":"eval_sexp","input":{"expr":"(+ 1 1)"}}');
 
     // Wait for request file and get request ID
     const requestId = await setup.waitForRequestFile(queueStructure.requestsDir);

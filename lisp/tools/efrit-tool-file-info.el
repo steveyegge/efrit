@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Keywords: ai, tools
-;; Version: 0.4.1
+;; Version: 0.12.12
 
 ;;; Commentary:
 ;;
@@ -50,8 +50,10 @@ Uses file-attribute-modes which returns a string like -rw-r--r--."
   (file-attribute-modes attrs))
 
 (defun efrit-tool-file-info--single (path project-root)
-  "Get info for a single file at PATH relative to PROJECT-ROOT."
-  (let* ((abs-path (expand-file-name path project-root))
+  "Get info for a single file at PATH relative to PROJECT-ROOT.
+PATH passes the sandbox as a read first, like the path of every other
+read tool: a refusal (`efrit-sandbox-denied') propagates."
+  (let* ((abs-path (plist-get (efrit-resolve-path path 'read "file_info") :path))
          (exists (file-exists-p abs-path))
          (attrs (when exists (file-attributes abs-path)))
          (is-dir (eq (file-attribute-type attrs) t))
@@ -99,7 +101,7 @@ Returns a standard tool response with file metadata for each path."
         (setq paths (seq-take paths efrit-tool-file-info-max-paths)))
 
       ;; Resolve project root once
-      (let* ((path-info (efrit-resolve-path nil))
+      (let* ((path-info (efrit-resolve-path nil 'read "file_info"))
              (project-root (plist-get path-info :project-root))
              (results (mapcar (lambda (p)
                                (efrit-tool-file-info--single p project-root))

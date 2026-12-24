@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -30,11 +30,12 @@
 (require 'efrit-api)
 (require 'efrit-session)
 (require 'efrit-progress)
+(require 'efrit-result-struct)
 (require 'efrit-chat-response)
+(require 'efrit-limits)   ; efrit-limits-hard-cap
 (declare-function efrit-do--command-system-prompt "efrit-do")
 (declare-function efrit-do--execute-tool "efrit-do-dispatch")
-(declare-function efrit-do--get-current-tools-schema "efrit-do")
-(defvar efrit-do--tools-schema)
+(declare-function efrit-do--get-current-tools-schema "efrit-do-schema")
 (defvar efrit-default-model)
 
 ;;; Customization
@@ -91,9 +92,13 @@
 
 ;;; API Communication
 
-(defun efrit-executor--api-request (request-data callback)
+(defun efrit-executor--api-request (request-data callback final-callback)
   "Send REQUEST-DATA to Claude API asynchronously.
-Calls CALLBACK with parsed response or error information."
+Calls CALLBACK with the parsed response.  A transport failure goes to
+`efrit-executor--handle-error' with FINAL-CALLBACK, the caller's own
+callback, which then hears the error once, as a string: handing it to
+CALLBACK (the response handler) reported the error twice and passed
+the caller a hash table where it expects a string."
   (efrit-log 'debug "API request starting")
   (let ((start-time (float-time)))
     (efrit-api-request-async
@@ -103,35 +108,7 @@ Calls CALLBACK with parsed response or error information."
        (funcall callback response))
      (lambda (error-msg)
        (efrit-log 'error "API request failed: %s" error-msg)
-       (efrit-executor--handle-error error-msg callback)))))
-
-(defun efrit-executor--handle-url-response (status callback)
-  "Handle url-retrieve STATUS and call CALLBACK with parsed response."
-  ;; The callback can change the current buffer (tools may call
-  ;; pop-to-buffer etc.), so capture the HTTP response buffer now
-  ;; lest the cleanup kill whatever buffer the callback left current.
-  (let ((response-buffer (current-buffer)))
-    (unwind-protect
-        (condition-case err
-            (progn
-              (when (plist-get status :error)
-                (error "HTTP error: %s" (plist-get status :error)))
-
-              (goto-char (point-min))
-              (when (search-forward-regexp "^$" nil t)
-                (let ((response-text (buffer-substring-no-properties (point) (point-max))))
-                  (if (string-empty-p (string-trim response-text))
-                      (funcall callback nil)
-                    (let* ((json-object-type 'hash-table)
-                           (json-array-type 'vector)
-                           (json-key-type 'string)
-                           (parsed-response (json-read-from-string response-text)))
-                      (funcall callback parsed-response))))))
-          (error
-           (efrit-log 'error "Response handling failed: %s" (error-message-string err))
-           (funcall callback nil)))
-      (when (buffer-live-p response-buffer)
-        (kill-buffer response-buffer)))))
+       (efrit-executor--handle-error error-msg final-callback)))))
 
 (defun efrit-executor--handle-error (error &optional callback)
   "Handle ERROR during execution.
@@ -152,7 +129,12 @@ Optionally calls CALLBACK with error message."
     (efrit-executor--clear-mode-line)
 
     (when callback
-      (funcall callback (format "Error: %s" message)))
+      ;; the caller's callback takes the result as a string, like a
+      ;; completed session's; "Error" first so efrit-do's display sees
+      ;; a failure (`efrit-do--extract-error-info')
+      (funcall callback (if (string-prefix-p "Error" message)
+                            message
+                          (concat "Error: " message))))
 
     ;; Process next queued command if any
     (efrit-executor--process-queue)))
@@ -170,26 +152,29 @@ Returns a plist with keys:
   (let* ((tool-id (gethash "id" item))
          (tool-input (gethash "input" item))
          (tool-result nil)
+         (blocks nil)
          (is-error nil)
          (session-complete nil)
          (completion-message nil))
 
-    ;; Execute the tool and capture result
+    ;; Execute the tool and read the dispatcher's verdict from the
+    ;; result struct: the control signals are keyed on the tool there,
+    ;; so a file whose content holds a marker cannot end the session
     (condition-case err
-        (setq tool-result (efrit-executor--execute-tool item session))
+        (let ((result (efrit-executor--execute-tool item session)))
+          (setq tool-result (efrit-tool-result-text result)
+                blocks (efrit-tool-result-blocks result)
+                is-error (efrit-tool-result-error-p result))
+          (when (efrit-tool-result-complete-p result)
+            (setq session-complete t
+                  completion-message (efrit-tool-result-message result)))
+          ;; waiting for the user: the session pauses
+          (when (efrit-tool-result-waiting-p result)
+            (setq session-complete t
+                  completion-message nil)))
       (error
        (setq tool-result (format "Error: %s" (error-message-string err)))
        (setq is-error t)))
-
-    ;; Check for session completion markers
-    (when (string-match "\\[SESSION-COMPLETE: \\(.+\\)\\]" tool-result)
-      (setq session-complete t)
-      (setq completion-message (match-string 1 tool-result)))
-
-    ;; Check for waiting-for-user (paused session)
-    (when (string-match "\\[WAITING-FOR-USER\\]" tool-result)
-      (setq session-complete t)
-      (setq completion-message nil))
 
     ;; Check if circuit breaker has tripped
     (when (and (boundp 'efrit-do--circuit-breaker-tripped)
@@ -203,6 +188,7 @@ Returns a plist with keys:
 
     ;; Return structured result
     (list :result tool-result
+          :blocks blocks
           :is-error is-error
           :tool-id tool-id
           :session-complete session-complete
@@ -252,7 +238,8 @@ Returns a plist with keys:
             (push (efrit-session-build-tool-result
                    (plist-get tool-result :tool-id)
                    (plist-get tool-result :result)
-                   (plist-get tool-result :is-error))
+                   (plist-get tool-result :is-error)
+                   (plist-get tool-result :blocks))
                   tool-result-blocks)
 
             ;; Track session state changes
@@ -377,36 +364,36 @@ CRITICAL: This function maintains proper Claude API message format by:
 
 (defun efrit-executor--execute-tool (tool-item session)
   "Execute a tool from TOOL-ITEM with SESSION context.
-Returns the tool result string."
+Returns the dispatcher's `efrit-tool-result'."
   (let ((tool-name (gethash "name" tool-item))
         (input-data (gethash "input" tool-item)))
 
-    ;; Safety limit check
-    (when (and session
-               (> (length (efrit-session-work-log session))
-                  efrit-executor-max-tool-calls))
-      (error "SESSION SAFETY LIMIT: Over %d tool calls - session terminated"
-             efrit-executor-max-tool-calls))
+    ;; Safety limit check.  The limit follows a raise of the tool-call
+    ;; limit (`efrit-limits-hard-cap').
+    (let ((cap (efrit-limits-hard-cap efrit-executor-max-tool-calls)))
+      (when (and session (> (length (efrit-session-work-log session)) cap))
+        (error "SESSION SAFETY LIMIT: Over %d tool calls - session terminated" cap)))
 
     ;; Show progress
     (efrit-progress-show-tool-start tool-name input-data)
 
     ;; Execute via efrit-do's tool handler
     (require 'efrit-do)
-    (let ((result
-           (condition-case err
-               (efrit-do--execute-tool tool-item)
-             (error
-              (let ((error-msg (error-message-string err)))
-                (efrit-progress-show-tool-result tool-name error-msg nil)
-                (signal (car err) (cdr err)))))))
+    (let* ((result
+            (condition-case err
+                (efrit-do--execute-tool tool-item)
+              (error
+               (let ((error-msg (error-message-string err)))
+                 (efrit-progress-show-tool-result tool-name error-msg nil)
+                 (signal (car err) (cdr err))))))
+           (text (efrit-tool-result-text result)))
 
       ;; Show result
-      (efrit-progress-show-tool-result tool-name result t)
+      (efrit-progress-show-tool-result tool-name text (not (efrit-tool-result-error-p result)))
 
       ;; Track in session
       (when session
-        (efrit-session-track-tool session tool-name input-data result))
+        (efrit-session-track-tool session tool-name input-data text))
 
       result)))
 
@@ -517,7 +504,7 @@ Claude remembers previous tool calls and their results."
                (api-messages (efrit-session-get-api-messages-for-continuation session))
                (request-data
                 `(("model" . ,efrit-default-model)
-                  ("max_tokens" . 8192)
+                  ("max_tokens" . ,efrit-default-max-tokens)
                   ("messages" . ,(efrit-api-cacheable-messages api-messages))
                   ("system" . ,(efrit-api-cacheable-system system-prompt))
                   ("tools" . ,(efrit-api-cacheable-tools
@@ -530,7 +517,8 @@ Claude remembers previous tool calls and their results."
           (efrit-executor--api-request
            request-data
            (lambda (response)
-             (efrit-executor--handle-response response callback)))))))))
+             (efrit-executor--handle-response response callback))
+           callback)))))))
 
 (defun efrit-executor--complete-session (session result)
   "Mark SESSION complete with final RESULT and process queue."
@@ -569,9 +557,7 @@ Claude remembers previous tool calls and their results."
 (defun efrit-executor--get-tools-schema ()
   "Get tools schema from efrit-do."
   (require 'efrit-do)
-  (if (fboundp 'efrit-do--get-current-tools-schema)
-      (efrit-do--get-current-tools-schema)
-    efrit-do--tools-schema))
+  (efrit-do--get-current-tools-schema))
 
 (defun efrit-executor--build-system-prompt (&optional session-id work-log extra-context)
   "Build system prompt for command execution.
@@ -607,15 +593,19 @@ Returns a plist with:
          ((string= type "tool_use")
           (let* ((tool-id (efrit-tool-use-id item))
                  (is-error nil)
+                 (blocks nil)
                  (tool-result
                   (condition-case tool-err
-                      (efrit-executor--execute-tool item session)
+                      (let ((result (efrit-executor--execute-tool item session)))
+                        (setq is-error (efrit-tool-result-error-p result)
+                              blocks (efrit-tool-result-blocks result))
+                        (efrit-tool-result-text result))
                     (error
                      (setq is-error t)
                      (format "Error: %s" (error-message-string tool-err))))))
             (setq result-text (concat result-text tool-result))
             ;; Use canonical tool_result builder
-            (push (efrit-api-build-tool-result tool-id tool-result is-error)
+            (push (efrit-api-build-tool-result tool-id tool-result is-error blocks)
                   tool-result-blocks))))))
     (list :result-text result-text
           :tool-result-blocks (nreverse tool-result-blocks))))
@@ -637,7 +627,7 @@ Returns the final result string."
                    efrit-executor-session-timeout))
       (let* ((request-data
               `(("model" . ,efrit-default-model)
-                ("max_tokens" . 8192)
+                ("max_tokens" . ,efrit-default-max-tokens)
                 ("messages" . ,(efrit-api-cacheable-messages messages))
                 ("system" . ,(efrit-api-cacheable-system system-prompt))
                 ("tools" . ,(efrit-api-cacheable-tools
@@ -758,7 +748,7 @@ Calls optional CALLBACK with the result when complete."
            (system-prompt (efrit-executor--build-system-prompt session-id "[]"))
            (request-data
             `(("model" . ,efrit-default-model)
-              ("max_tokens" . 8192)
+              ("max_tokens" . ,efrit-default-max-tokens)
               ("messages" . ,(efrit-api-cacheable-messages
                               (vector `(("role" . "user")
                                         ("content" . ,command)))))
@@ -772,14 +762,14 @@ Calls optional CALLBACK with the result when complete."
 
       (efrit-progress-start-session session-id command)
 
-      (efrit-executor--api-request
-       request-data
-       (lambda (response)
-         (efrit-executor--handle-response
-          response
-          (lambda (result)
-            (efrit-executor--update-mode-line "Complete!")
-            (when callback (funcall callback result)))))))))
+      (let ((finish (lambda (result)
+                      (efrit-executor--update-mode-line "Complete!")
+                      (when callback (funcall callback result)))))
+        (efrit-executor--api-request
+         request-data
+         (lambda (response)
+           (efrit-executor--handle-response response finish))
+         finish)))))
 
 ;;; Session Resume (for user input responses)
 
@@ -851,7 +841,7 @@ Continues the API call chain with the user's response in context."
                              base-system-prompt))
              (request-data
               `(("model" . ,efrit-default-model)
-                ("max_tokens" . 8192)
+                ("max_tokens" . ,efrit-default-max-tokens)
                 ("messages" . ,(efrit-api-cacheable-messages messages))
                 ("system" . ,(efrit-api-cacheable-system system-prompt))
                 ("tools" . ,(efrit-api-cacheable-tools
@@ -863,7 +853,8 @@ Continues the API call chain with the user's response in context."
         (efrit-executor--api-request
          request-data
          (lambda (response)
-           (efrit-executor--handle-response response callback)))))))
+           (efrit-executor--handle-response response callback))
+         callback)))))
 
 ;;;###autoload
 (defun efrit-executor-pending-question ()

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Free Software Foundation, Inc.
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1") (filenotify "0.2"))
 ;; Keywords: tools, convenience, ai, queue
 ;; URL: https://github.com/stevey/efrit
@@ -23,7 +23,10 @@
 ;; Conditional requires for efrit subsystems
 (declare-function efrit-do "efrit-do")
 (declare-function efrit-execute "efrit-executor")
-(declare-function efrit-streamlined-send "efrit-chat-streamlined")
+(declare-function efrit-do-execute-tool-as-turn "efrit-do-dispatch" (session-id tool-name tool-input origin))
+(declare-function efrit-tool-spec-get "efrit-tool-spec" (name))
+(declare-function efrit-registered-tool-get "efrit-tool-registry" (name &optional root))
+(declare-function efrit-tool-result-text "efrit-result-struct" (result))
 
 ;; Forward declarations for efrit-session functions
 (declare-function efrit-session-active "efrit-session")
@@ -44,6 +47,10 @@
 
 ;; Forward declarations for efrit-progress functions
 (declare-function efrit-progress-get-status "efrit-progress")
+
+;; bound by the REPL loop around a turn's tool dispatch; a queue
+;; request must not run under it (see `efrit-remote-queue--process-request')
+(defvar efrit-repl-loop--tool-session)
 
 ;;; Customization
 
@@ -106,13 +113,18 @@ module initialization. When nil (default), manual start is required."
   "Hash table tracking pending timers for debouncing file events.
   Maps file-path -> timer object for deduplication.")
 
-(defvar efrit-remote-queue--stats
-   '((requests-processed . 0)
-     (requests-succeeded . 0)
-     (requests-failed . 0)
-     (total-processing-time . 0.0)
-     (started-at . nil))
-   "Statistics for queue operations.")
+(defun efrit-remote-queue--fresh-stats ()
+  "A new statistics alist.
+Built with `list': the counters are changed in place, and a quoted
+literal is one constant shared by every load of the file."
+  (list (cons 'requests-processed 0)
+        (cons 'requests-succeeded 0)
+        (cons 'requests-failed 0)
+        (cons 'total-processing-time 0.0)
+        (cons 'started-at nil)))
+
+(defvar efrit-remote-queue--stats (efrit-remote-queue--fresh-stats)
+  "Statistics for queue operations.")
 
 ;;; Protocol constants
 
@@ -124,9 +136,12 @@ Must match EFRIT_SCHEMA_VERSION in mcp/src/types.ts.")
   "Valid response status values.
 Must match EfritResponseStatus in mcp/src/types.ts.")
 
-(defconst efrit-remote-queue-valid-request-types '("command" "chat" "eval" "status")
+(defconst efrit-remote-queue-valid-request-types '("command" "tool" "status")
   "Valid request type values.
-Must match EfritRequestType in mcp/src/types.ts.")
+Must match EfritRequestType in mcp/src/types.ts.  Until 0.34.0 the
+third was `eval', a raw Elisp form; a remote client now calls a tool
+of the catalog by name (`tool'), `eval_sexp' included, and gets the
+same circuit breaker, consent and sandbox checks as the model does.")
 
 ;;; Directory management
 
@@ -136,12 +151,13 @@ Must match EfritRequestType in mcp/src/types.ts.")
       (efrit-config-queue-dir)))
 
 (defun efrit-remote-queue--ensure-directories ()
-  "Ensure all required queue directories exist."
+  "Ensure all required queue directories exist, private to this user (0700).
+Requests and responses carry tool results and file contents."
   (let ((queue-dir (efrit-remote-queue--get-base-directory)))
     (dolist (subdir '("requests" "responses" "processing" "archive"))
       (let ((dir (expand-file-name subdir queue-dir)))
         (unless (file-directory-p dir)
-          (make-directory dir t))))))
+          (with-file-modes #o700 (make-directory dir t)))))))
 
 (defun efrit-remote-queue--get-directory (type)
   "Get the full path for a queue directory of TYPE."
@@ -174,19 +190,60 @@ Must match EfritRequestType in mcp/src/types.ts.")
          (message "Error parsing request file %s: %s" file-path (error-message-string err)))
        nil))))
 
+(defconst efrit-remote-queue-id-regexp "\\`[A-Za-z0-9_.-]+\\'"
+  "What a request id may look like: it names the response file.")
+
+(defun efrit-remote-queue--valid-id-p (id)
+  "Non-nil when ID is a string that may name a response file."
+  (and (stringp id) (string-match-p efrit-remote-queue-id-regexp id) t))
+
+(defun efrit-remote-queue--response-id (request)
+  "The id to answer REQUEST under: its own when it is well-formed, else \"unknown\"."
+  (let ((id (and (hash-table-p request) (gethash "id" request))))
+    (if (efrit-remote-queue--valid-id-p id) id "unknown")))
+
+(defconst efrit-remote-queue-partial-suffix ".tmp"
+  "What a queue file is called while it is being written.
+Both sides write `NAME.json.tmp' in the queue directory and rename it
+to `NAME.json' once it is whole, so the reader (the MCP client polling
+for a response, this watcher for a request) never parses a half-written
+file.  A name with this suffix is not a request or a response.")
+
+(defun efrit-remote-queue--queue-file-p (filename)
+  "Whether FILENAME (no directory) is a finished queue file: `*.json', not hidden, not partial."
+  (and (string-match-p "\\.json\\'" filename)
+       (not (string-prefix-p "." filename))))
+
 (defun efrit-remote-queue--write-response-file (request-id response-data)
-  "Write RESPONSE-DATA to a response file for REQUEST-ID."
-  (let* ((response-file (expand-file-name 
-                        (format "resp_%s.json" request-id)
-                        (efrit-remote-queue--get-directory "responses")))
+  "Write RESPONSE-DATA to a response file for REQUEST-ID; return the file's path.
+Nil when nothing was written: the id is checked again here, and the
+path must stay inside the responses directory, so a request cannot
+name a file elsewhere (`expand-file-name' folds `..' away).  The
+bytes go to the file's `efrit-remote-queue-partial-suffix' name first
+and are renamed into place, so the client never reads a part of them."
+  (let* ((responses (efrit-remote-queue--get-directory "responses"))
+         (response-file (expand-file-name (format "resp_%s.json" request-id) responses))
+         (partial-file (concat response-file efrit-remote-queue-partial-suffix))
          (json-encoding-pretty-print t))
-    (condition-case err
-        (with-temp-file response-file
-          (insert (json-encode response-data)))
-      (error
-       (when efrit-remote-queue-debug
-         (message "Error writing response file %s: %s" response-file (error-message-string err)))
-       nil))))
+    (cond
+     ((not (and (efrit-remote-queue--valid-id-p request-id)
+                (file-in-directory-p response-file responses)))
+      (when efrit-remote-queue-debug
+        (message "Refusing to write a response for id %S outside %s" request-id responses))
+      nil)
+     (t
+      (condition-case err
+          (progn
+            (with-file-modes #o600
+              (with-temp-file partial-file
+                (insert (json-encode response-data))))
+            (rename-file partial-file response-file t)
+            response-file)
+        (error
+         (ignore-errors (delete-file partial-file))
+         (when efrit-remote-queue-debug
+           (message "Error writing response file %s: %s" response-file (error-message-string err)))
+         nil))))))
 
 (defun efrit-remote-queue--move-to-processing (file-path)
   "Move request file from requests to processing directory."
@@ -227,7 +284,8 @@ Moves file to archive directory instead of deleting."
     (dolist (subdir '("processing" "requests" "responses"))
       (let ((dir (efrit-remote-queue--get-directory subdir)))
         (when (file-directory-p dir)
-          (dolist (file (directory-files dir t "\\.json$"))
+          ;; a partial file is a writer that died mid-way: as stale as any
+          (dolist (file (directory-files dir t (concat "\\.json\\(?:" (regexp-quote efrit-remote-queue-partial-suffix) "\\)?\\'")))
             (when (file-regular-p file)
               ;; Clean up files older than cleanup delay
               (let* ((file-time (nth 5 (file-attributes file)))
@@ -271,6 +329,9 @@ Returns STATUS if valid, signals an error otherwise."
 
    ((not (gethash "id" request))
     (cons nil "Request missing required 'id' field"))
+
+   ((not (efrit-remote-queue--valid-id-p (gethash "id" request)))
+    (cons nil "Request 'id' must be letters, digits, '_', '.' or '-' (it names the response file)"))
 
    ((not (gethash "version" request))
     (cons nil "Request missing required 'version' field"))
@@ -323,21 +384,25 @@ Includes schema version for protocol compatibility."
     
     (condition-case err
         (let ((result
-               (with-timeout (timeout (error "Request timed out"))
-                 (cond
-                  ((string= request-type "command")
-                   (efrit-remote-queue--execute-command content))
+               ;; The timer that runs this may fire inside another
+               ;; session's tool wait, where the REPL loop has its
+               ;; session bound: the request would then be checked
+               ;; against that session's grants and approval level.
+               ;; A queue request has no session of its own.
+               (let ((efrit-repl-loop--tool-session nil))
+                 (with-timeout (timeout (error "Request timed out"))
+                   (cond
+                    ((string= request-type "command")
+                     (efrit-remote-queue--execute-command content))
 
-                  ((string= request-type "chat")
-                   (efrit-remote-queue--execute-chat content))
 
-                  ((string= request-type "eval")
-                   (efrit-remote-queue--execute-eval content))
+                    ((string= request-type "tool")
+                     (efrit-remote-queue--execute-tool content))
 
-                  ((string= request-type "status")
-                   (efrit-remote-queue--execute-status content))
+                    ((string= request-type "status")
+                     (efrit-remote-queue--execute-status content))
 
-                  (t (error "Unknown request type: %s" request-type))))))
+                    (t (error "Unknown request type: %s" request-type)))))))
           
           (let ((execution-time (- (float-time) start-time))
                 (context (when return-context (efrit-tools-get-context))))
@@ -416,29 +481,36 @@ Returns the result string."
 
    (t (error "Neither efrit-execute nor efrit-do available"))))
 
-(defun efrit-remote-queue--execute-chat (content)
-  "Execute a chat-type request with CONTENT."
-  (condition-case err
-      (progn
-        ;; Load efrit-chat if not already loaded
-        (unless (fboundp 'efrit-streamlined-send)
-          (require 'efrit-chat))
-        
-        ;; Execute the chat request
-        ;; Note: This is a simplified version - real implementation would need
-        ;; to handle async responses properly
-        (efrit-streamlined-send content)
-        "Chat request sent to efrit-streamlined-send")
-    (error
-     (format "Chat execution failed: %s" (error-message-string err)))))
+(defconst efrit-remote-queue-session-id "efrit-remote-queue"
+  "The session the queue's tool calls run as.
+One session for the channel: its per-turn state, breaker and tool
+counters start afresh at every call (`efrit-do-execute-tool-as-turn'),
+and a grant for the session is a grant to the queue's clients.")
 
-(defun efrit-remote-queue--execute-eval (content)
-  "Execute an eval-type request with CONTENT."
-  (condition-case err
-      (let ((result (efrit-tools-eval-sexp content)))
-        (prin1-to-string result))
-    (error
-     (format "Eval failed: %s" (error-message-string err)))))
+(defun efrit-remote-queue--execute-tool (content)
+  "Run one tool of the catalog for a `tool' request with CONTENT.
+CONTENT is JSON text {\"name\": TOOL, \"input\": OBJECT}, the shape
+of a tool call from the model.  The call is a turn of its own
+\(`efrit-do-execute-tool-as-turn' under `efrit-remote-queue-session-id',
+origin \"mcp\"): the circuit breaker, the consent prompt and the
+sandbox treat it as they treat the model's, the transcript says who
+called, and no state of an earlier call reaches it; the result is the
+tool's text.  A name that is neither a built-in tool nor a registered
+one is an error before anything runs."
+  (require 'efrit-do-dispatch)
+  (let* ((item (condition-case err
+                   (json-parse-string content :object-type 'hash-table :null-object nil :false-object :json-false)
+                 (error (error "tool request is not JSON {\"name\", \"input\"}: %s" (error-message-string err)))))
+         (name (and (hash-table-p item) (gethash "name" item)))
+         (input (and (hash-table-p item) (gethash "input" item))))
+    (unless (stringp name)
+      (error "tool request needs a \"name\" string"))
+    (unless (or (efrit-tool-spec-get name) (efrit-registered-tool-get name))
+      (error "unknown tool: %s" name))
+    (unless (hash-table-p input)
+      (setq input (make-hash-table :test 'equal)))
+    (efrit-tool-result-text
+     (efrit-do-execute-tool-as-turn efrit-remote-queue-session-id name input "mcp"))))
 
 (defun efrit-remote-queue--execute-status (_content)
   "Execute a status query request.
@@ -515,15 +587,19 @@ Returns a JSON-encodable hash table with session and queue status."
 
 (defun efrit-remote-queue--on-file-event (event)
   "Handle file system EVENT in the requests directory.
-Uses debouncing to prevent timer accumulation under heavy file I/O."
+Uses debouncing to prevent timer accumulation under heavy file I/O.
+A client writes `req_ID.json.tmp' and renames it to `req_ID.json'
+once whole: that arrives as a `renamed' event whose new name is the
+request, while the `created' and `changed' events of the partial name
+are not."
   (let* ((event-type (nth 1 event))
-         (file-path (nth 2 event))
-         (filename (file-name-nondirectory file-path)))
-    
-    (when (and (member event-type '(created changed))
-               (string-match-p "\\.json$" filename)
-               (not (string-match-p "^\\." filename))) ; Ignore hidden files
-      
+         (file-path (if (eq event-type 'renamed) (nth 3 event) (nth 2 event)))
+         (filename (and (stringp file-path) (file-name-nondirectory file-path))))
+
+    (when (and filename
+               (member event-type '(created changed renamed))
+               (efrit-remote-queue--queue-file-p filename))
+
       (when efrit-remote-queue-debug
         (message "Queue event: %s on %s" event-type filename))
       
@@ -564,8 +640,8 @@ Removes the timer from tracking when processing begins."
                        processing-path efrit-remote-queue-cleanup-delay))))
               
               ;; Invalid request - write error response
-              (let* ((request-id (or (gethash "id" request) "unknown"))
-                     (error-response (efrit-remote-queue--create-response 
+              (let* ((request-id (efrit-remote-queue--response-id request))
+                     (error-response (efrit-remote-queue--create-response
                                      request-id "error" nil (cdr validation))))
                 (efrit-remote-queue--write-response-file request-id error-response)
                 (efrit-remote-queue--cleanup-processed-file file-path 1))))
@@ -651,33 +727,31 @@ Removes the timer from tracking when processing begins."
 ;;;###autoload
 (defun efrit-remote-queue-process (request-file)
   "Process a single REQUEST-FILE and return the response file path.
-This is the main entry point for external AI systems to communicate with Efrit."
+This is the main entry point for external AI systems to communicate with Efrit.
+The response goes to `responses/resp_ID.json' under the queue
+directory, as the watcher's do; the path returned is the file that
+was written, or nil when none could be."
   (when (not (file-exists-p request-file))
     (error "Request file does not exist: %s" request-file))
-  
-  (let* ((request (efrit-remote-queue--parse-request-file request-file))
-         (response-file (concat (file-name-sans-extension request-file) "_response.json")))
-    
+
+  (let ((request (efrit-remote-queue--parse-request-file request-file)))
     (if request
         (let ((validation (efrit-remote-queue--validate-request request)))
           (if (car validation)
               ;; Valid request - process it
               (let ((response (efrit-remote-queue--process-request request request-file)))
                 (when response
-                  (efrit-remote-queue--write-response-file 
-                   (gethash "id" request) response)
-                  response-file))
+                  (efrit-remote-queue--write-response-file
+                   (gethash "id" request) response)))
             ;; Invalid request
-            (let* ((request-id (or (gethash "id" request) "unknown"))
-                   (error-response (efrit-remote-queue--create-response 
+            (let* ((request-id (efrit-remote-queue--response-id request))
+                   (error-response (efrit-remote-queue--create-response
                                    request-id "error" nil (cdr validation))))
-              (efrit-remote-queue--write-response-file request-id error-response)
-              response-file)))
+              (efrit-remote-queue--write-response-file request-id error-response))))
       ;; Failed to parse
-      (let ((error-response (efrit-remote-queue--create-response 
+      (let ((error-response (efrit-remote-queue--create-response
                             "unknown" "error" nil "Failed to parse request file")))
-        (efrit-remote-queue--write-response-file "unknown" error-response)
-        response-file))))
+        (efrit-remote-queue--write-response-file "unknown" error-response)))))
 
 ;;;###autoload
 (defun efrit-remote-queue-reset ()
@@ -685,12 +759,7 @@ This is the main entry point for external AI systems to communicate with Efrit."
   (interactive)
   (when (y-or-n-p "Reset queue statistics and clean up files? ")
     ;; Reset stats
-    (setq efrit-remote-queue--stats
-          '((requests-processed . 0)
-            (requests-succeeded . 0) 
-            (requests-failed . 0)
-            (total-processing-time . 0.0)
-            (started-at . nil)))
+    (setq efrit-remote-queue--stats (efrit-remote-queue--fresh-stats))
     
     ;; Clean up directories
     (dolist (dir-type '("responses" "processing" "archive"))

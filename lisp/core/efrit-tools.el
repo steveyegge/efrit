@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Free Software Foundation, Inc.
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/stevey/efrit
@@ -35,7 +35,6 @@
 ;; 4. A simplified tool dispatching system
 
 (require 'efrit-common)
-;; 5. Support for both <elisp>...</elisp> syntax and traditional tools
 ;;
 ;; The design follows the principle that Emacs is already designed for
 ;; programmatic manipulation via Elisp, so Efrit leverages that power
@@ -46,8 +45,9 @@
 (require 'json)
 (require 'cl-lib)
 (require 'auth-source)
-(require 'efrit-tools-prompt)
 (require 'efrit-todo)
+(require 'efrit-elisp-fix)
+(require 'efrit-tool-last-error)
 
 ;; Load efrit-log if it exists, otherwise use minimal logging
 (declare-function efrit-log "efrit-log")
@@ -58,6 +58,8 @@
      "Fallback logging function when efrit-log is not available."
      (when (memq level '(warn error))
        (message (apply #'format format-string args))))))
+
+(require 'efrit-sandbox-eval)   ; wraps eval_sexp; see efrit-tools-eval-sexp
 
 ;; Declare functions from efrit-common.el
 (declare-function efrit-common-get-api-key "efrit-common")
@@ -86,9 +88,13 @@
 
 (defcustom efrit-tools-eval-timeout 30
   "Timeout in seconds for eval_sexp calls.
-If an evaluation takes longer than this, it will be interrupted.
-Set to 0 or nil to disable timeout (not recommended).
-Use C-g to manually interrupt if an eval hangs."
+An evaluation that waits (a process, `sleep-for', `accept-process-output',
+redisplay) longer than this is interrupted.  A tight Lisp loop is NOT:
+timers never run inside one, so neither `with-timeout' nor anything
+else efrit could set fires; only C-g reaches it (measured 2026-10-20,
+a `while-let' that never advanced ran 97 s until the user quit).  The
+reviewer flags the loop shapes that are known to do this before they
+run.  Set to 0 or nil to disable the timeout (not recommended)."
   :type '(choice (integer :tag "Timeout in seconds")
                  (const :tag "No timeout (dangerous)" nil))
   :group 'efrit-tools)
@@ -131,43 +137,38 @@ immediately, telling the model to use the request_user_input tool."
 (defvar efrit-tools--total-call-count 0
   "Count of all tool calls in current session.")
 
+(require 'efrit-events)
+(require 'efrit-limits)   ; efrit-limits-hard-cap
+;; per turn of one session, not shared across sessions
+(efrit-session-local 'efrit-tools--eval-count 'efrit-tools--total-call-count)
+
 (defun efrit-tools--reset-rate-limits ()
-  "Reset rate limiting counters. Called at session start."
+  "Reset the per-turn tool counters.
+Called at the start of every REPL turn and every efrit-do session;
+without that the counters span the whole Emacs process."
   (setq efrit-tools--eval-count 0
         efrit-tools--total-call-count 0))
 
 (defun efrit-tools--check-rate-limit (tool-name)
   "Check if TOOL-NAME can be called without exceeding rate limits.
-Signals an error if rate limit would be exceeded."
-  (when (> efrit-tools-max-total-calls-per-session 0)
-    (when (>= efrit-tools--total-call-count efrit-tools-max-total-calls-per-session)
-      (error "Tool call rate limit exceeded: %d calls per session (limit: %d)"
-             efrit-tools--total-call-count
-             efrit-tools-max-total-calls-per-session)))
-
-  (when (and (string= tool-name "eval_sexp")
-             (> efrit-tools-max-eval-per-session 0))
-    (when (>= efrit-tools--eval-count efrit-tools-max-eval-per-session)
-      (error "eval_sexp rate limit exceeded: %d calls per session (limit: %d)"
-             efrit-tools--eval-count
-             efrit-tools-max-eval-per-session))))
+Signals an error if rate limit would be exceeded.  Each cap follows a
+raise of the tool-call limit (`efrit-limits-hard-cap')."
+  (let ((total-cap (efrit-limits-hard-cap efrit-tools-max-total-calls-per-session))
+        (eval-cap (efrit-limits-hard-cap efrit-tools-max-eval-per-session)))
+    (when (and (> total-cap 0) (>= efrit-tools--total-call-count total-cap))
+      (error "Tool call limit for this turn reached (%d; efrit-max-tool-calls-per-session). Tell the user; do not retry."
+             total-cap))
+    (when (and (string= tool-name "eval_sexp")
+               (> eval-cap 0)
+               (>= efrit-tools--eval-count eval-cap))
+      (error "eval_sexp limit for this turn reached (%d; efrit-max-eval-per-session). Tell the user; do not retry."
+             eval-cap))))
 
 (defun efrit-tools--increment-rate-limit (tool-name)
   "Increment rate limit counters for TOOL-NAME."
   (setq efrit-tools--total-call-count (1+ efrit-tools--total-call-count))
   (when (string= tool-name "eval_sexp")
     (setq efrit-tools--eval-count (1+ efrit-tools--eval-count))))
-
-;;; Utility functions
-
-(defun efrit-tools--elisp-results-or-empty (result)
-  "Return an empty string for nil or blank RESULT, otherwise format it."
-  (if (or (null result) 
-          (equal result "") 
-          (equal result "nil")
-          (and (stringp result) (string-empty-p (string-trim result))))
-      ""
-    (format "%S" result)))
 
 ;;; Core Elisp Evaluation
 
@@ -201,20 +202,44 @@ Signals an error if rate limit would be exceeded."
 Each blocks the Emacs event loop waiting for keyboard input, which
 freezes the editor when called from the async tool loop (ef-bdg).")
 
+(defvar efrit-tools-input-allowed) ; defined in efrit-events, bound by `efrit-with-user-waiting'
+
+(defconst efrit-tools--timed-read-functions
+  '((read-event . 2) (read-char . 2))
+  "Input functions whose Nth argument (0-based) is a timeout in seconds.
+A call that passes one returns after that many seconds at worst, so
+it cannot freeze Emacs: `sit-for' is `(read-event nil t SECONDS)'.
+Such a call is a wait, not a prompt, and runs.  2026-11-12: a
+`(sit-for 2)' in a use-package :config block, reached by a reload
+from an eval, was refused and the rest of the block never ran.")
+
+(defun efrit-tools--timed-wait-p (fn args)
+  "Non-nil when the call (FN . ARGS) is bounded by a timeout argument."
+  (when-let* ((pos (alist-get fn efrit-tools--timed-read-functions)))
+    (let ((secs (nth pos args)))
+      (and (numberp secs) (> secs 0)))))
+
 (defun efrit-tools--call-with-input-blocked (thunk)
   "Call THUNK with synchronous input functions overridden to signal errors.
 Temporarily replaces each function in
 `efrit-tools--blocked-input-functions' with a stub that errors,
-directing the model to the request_user_input tool instead."
+directing the model to the request_user_input tool instead.  With
+`efrit-tools-input-allowed' non-nil the real function runs.  A read
+bounded by a timeout (`efrit-tools--timed-read-functions', what
+`sit-for' does) runs too: it is a pause, not a question."
   (let ((saved (mapcar (lambda (fn) (cons fn (symbol-function fn)))
                        efrit-tools--blocked-input-functions)))
     (unwind-protect
         (progn
-          (dolist (fn efrit-tools--blocked-input-functions)
-            (let ((fn-name fn))
-              (fset fn (lambda (&rest _)
-                         (error "`%s' is blocked in eval_sexp: synchronous user input freezes Emacs.  Use the request_user_input tool to ask the user"
-                                fn-name)))))
+          (dolist (pair saved)
+            (let ((fn-name (car pair)) (orig (cdr pair)))
+              (fset fn-name
+                    (lambda (&rest args)
+                      (if (or efrit-tools-input-allowed
+                              (efrit-tools--timed-wait-p fn-name args))
+                          (apply orig args)
+                        (error "`%s' is blocked in eval_sexp: synchronous user input freezes Emacs.  Use the request_user_input tool to ask the user"
+                               fn-name))))))
           (funcall thunk))
       (dolist (pair saved)
         (fset (car pair) (cdr pair))))))
@@ -227,17 +252,30 @@ non-nil."
   (let* ((timeout (and efrit-tools-eval-timeout
                        (> efrit-tools-eval-timeout 0)
                        efrit-tools-eval-timeout))
+         ;; The scope sandbox wraps the evaluation: static inspection,
+         ;; then file/process/network checks during the run
+         ;; (efrit-sandbox-eval).  The input-blocking wrapper is passed
+         ;; in as the evaluator so both apply.
+         (evaluator (lambda (form)
+                      (if efrit-tools-block-interactive-input
+                          (efrit-tools--call-with-input-blocked
+                           (lambda () (eval form t)))
+                        (eval form t))))
          (do-eval (lambda ()
-                    (if efrit-tools-block-interactive-input
-                        (efrit-tools--call-with-input-blocked
-                         (lambda () (eval sexp t)))
-                      (eval sexp t))))
-         (result (if timeout
-                     (with-timeout (timeout
-                                    (signal 'efrit-eval-timeout
-                                            (list (format "Evaluation timed out after %d seconds" timeout))))
-                       (funcall do-eval))
-                   (funcall do-eval)))
+                    (if (bound-and-true-p efrit-sandbox-enabled)
+                        (efrit-sandbox-eval-form sexp evaluator)
+                      (funcall evaluator sexp))))
+         ;; what the evaluation did besides return: messages written,
+         ;; buffers changed (efrit-tool-last-error)
+         (observed (efrit-eval-observe
+                    (lambda ()
+                      (if timeout
+                          (with-timeout (timeout
+                                         (signal 'efrit-eval-timeout
+                                                 (list (format "Evaluation timed out after %d seconds" timeout))))
+                            (funcall do-eval))
+                        (funcall do-eval)))))
+         (result (nth 0 observed))
          (result-string (format "%S" result)))
     ;; Truncate if result is too long
     (when (and result-string 
@@ -247,6 +285,8 @@ non-nil."
     
     (list :success t
           :result result-string
+          :messages (nth 1 observed)
+          :changed-buffers (nth 2 observed)
           :input (format "%S" sexp)
           :context (condition-case _
                       (efrit-tools-get-buffer-context)
@@ -307,17 +347,41 @@ Handles parsing, evaluation, error handling, and result formatting."
   ;; Increment rate limit counter
   (efrit-tools--increment-rate-limit "eval_sexp")
 
-  (let ((result-data (condition-case err
-                         (efrit-tools--eval-with-context
-                          (efrit-tools--parse-sexp-string sexp-string))
-                       (error (efrit-tools--handle-eval-error err sexp-string)))))
+  ;; Unbalanced parens are fixed before the read when the fix reads;
+  ;; the result says so, so the model sees what it sent was off.  The
+  ;; note is local to this call: a denial below leaves nothing behind
+  ;; for the next expression's result.
+  (let* ((fix (and (not (condition-case nil (progn (efrit-tools--safe-read sexp-string) t) (error nil)))
+                   (efrit-elisp-fix sexp-string)))
+         (fix-note (cdr fix)))
+    (when fix
+      (efrit-log 'info "eval_sexp: %s" fix-note)
+      (setq sexp-string (car fix)))
 
-    ;; Return formatted result
-    (if (plist-get result-data :success)
-        (format "%s" (plist-get result-data :result))
-      (format "Error evaluating %s: %s"
-              (efrit-truncate-string (plist-get result-data :input) 30)
-              (plist-get result-data :error)))))
+    (let ((result-data (condition-case err
+                           (efrit-tools--eval-with-context
+                            (efrit-tools--parse-sexp-string sexp-string))
+                         ;; A sandbox denial is not an eval error: let it
+                         ;; reach the dispatcher, which ends the turn
+                         (efrit-sandbox-denied (signal (car err) (cdr err)))
+                         (error (efrit-tools--handle-eval-error err sexp-string)))))
+
+      ;; Return formatted result
+      (concat
+       (if (plist-get result-data :success)
+           (concat (format "%s" (plist-get result-data :result))
+                   ;; side effects worth knowing about
+                   (when-let* ((ms (plist-get result-data :messages)))
+                     (format "\n[messages during evaluation: %s]"
+                             (efrit-truncate-string (mapconcat #'identity ms " | ") 400)))
+                   (when-let* ((bs (plist-get result-data :changed-buffers)))
+                     (format "\n[buffers changed: %s]" (mapconcat #'identity bs ", "))))
+         (format "Error evaluating %s: %s"
+                 (efrit-truncate-string (plist-get result-data :input) 30)
+                 (plist-get result-data :error)))
+       (when fix-note
+         (format "\n[Your expression was unbalanced: %s. Fixed before evaluation; write balanced Lisp.]"
+                 fix-note))))))
 
 ;;; Safe Text Manipulation Functions
 
@@ -573,84 +637,28 @@ to better understand the environment and generate appropriate Elisp code."
     (error
      (json-encode (list :error (format "Context gathering failed: %s" (error-message-string err)))))))
 
-;;; Tool Extraction
-
-(defun efrit-tools-extract-tools-from-response (text)
-  "Extract and process tool calls from assistant response TEXT.
-
-This function parses the response text, looking for Elisp code blocks,
-executes them, and replaces them with their results. It handles:
-
-1. Elisp evaluation: <elisp>ELISP_CODE</elisp>
-
-The function processes all code blocks in the text, evaluates them,
-and embeds their results in the response.
-
-If any errors occur during extraction or execution, they are caught and
-properly formatted in the result text.
-
-Return:
-  A cons cell (PROCESSED-TEXT . RESULTS) where:
-  - PROCESSED-TEXT is the original text with tool calls replaced by results
-  - RESULTS is a list of all tool execution results in order of appearance
-
-Arguments:
-  TEXT - The text containing Elisp code blocks and/or tool calls to process."
-  (unless (stringp text)
-    (error "Response text must be a string"))
-  
-  (let ((results nil)
-        (processed-text (or text ""))
-        (elisp-regex "<elisp>\\([\\s\\S]+?\\)</elisp>"))
-    
-    (condition-case-unless-debug extraction-err
-        (progn
-          ;; Process Elisp evaluation requests
-          (while (string-match elisp-regex processed-text)
-            (let* ((elisp-code (match-string 1 processed-text))
-                   (call-start (match-beginning 0))
-                   (call-end (match-end 0))
-                   (result (condition-case eval-err
-                               (efrit-tools-eval-sexp elisp-code)
-                             (error
-                              (format "Error in Elisp evaluation: %s"
-                                     (error-message-string eval-err))))))
-              
-              ;; Add result to the list
-              (push result results)
-              
-              ;; Replace the Elisp call with its result in the text
-              (setq processed-text
-                    (concat (substring processed-text 0 call-start)
-                            (efrit-tools--elisp-results-or-empty result)
-                            (substring processed-text call-end))))))
-      
-      ;; Handle extraction errors
-      (error 
-       (message "Error extracting tools: %s" (or (error-message-string extraction-err) "Unknown error"))
-       (setq processed-text (concat processed-text 
-                                  "\n[Error processing tool calls: " 
-                                  (or (error-message-string extraction-err) "Unknown error") "]"))))
-    
-    ;; Return both the processed text and results
-    (cons processed-text (nreverse results))))
-
-;;; Updated System Prompt
-;; NOTE: efrit-tools-system-prompt has been moved to efrit-tools-prompt.el
-
 ;;; Pure Tools for Claude to Use Explicitly
+
+(defvar efrit-tool-report-buffer)   ; efrit-tool-edit-buffer.el: the buffers efrit made
 
 (defun efrit-tools-create-buffer (name content &optional mode)
   "Create a buffer with NAME and CONTENT, optionally setting MODE.
 This is a pure executor tool - no smart decisions about formatting.
-MODE can be a symbol like \\='markdown-mode, \\='org-mode, \\='text-mode, etc."
+MODE can be a symbol like \\='markdown-mode, \\='org-mode, \\='text-mode, etc.
+Only a major mode is entered (`efrit-major-mode-p'): the name comes
+from the model.  An existing buffer of that NAME is erased, so it
+passes the sandbox's buffer check first (a file outside the project
+needs a grant)."
+  (when-let* ((existing (get-buffer name)))
+    (efrit-sandbox-check-buffer existing "buffer_create"))
   (let ((buffer (get-buffer-create name)))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert content)
-        (when (and mode (fboundp mode))
+        (when (efrit-major-mode-p mode)
           (funcall mode))
+        (setq-local efrit-tool-report-buffer t)
         (goto-char (point-min))
         (setq buffer-read-only t)))
     
@@ -681,11 +689,19 @@ This provides explicit sorting control to Claude rather than hardcoded logic."
 
 (defun efrit-tools-display-in-buffer (buffer-name content &optional window-height)
   "Display CONTENT in buffer BUFFER-NAME with optional WINDOW-HEIGHT.
-Pure display control tool for Claude."
+Pure display control tool for Claude.  The buffer is erased first, so
+an existing one must be one efrit made (`efrit-tool-report-buffer'):
+a file the user visits, or the agent buffer itself, is refused."
+  (when-let* ((existing (get-buffer buffer-name)))
+    (unless (and (local-variable-p 'efrit-tool-report-buffer existing)
+                 (buffer-local-value 'efrit-tool-report-buffer existing))
+      (error "Buffer %s exists and efrit did not create it; display in a new buffer name" buffer-name))
+    (efrit-sandbox-check-buffer existing "display_in_buffer"))
   (with-current-buffer (get-buffer-create buffer-name)
     (let ((inhibit-read-only t))
       (erase-buffer)
-      (insert content)))
+      (insert content)
+      (setq-local efrit-tool-report-buffer t)))
   (display-buffer (get-buffer buffer-name) 
                   `(display-buffer-reuse-window
                     display-buffer-below-selected

@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Free Software Foundation, Inc.
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -54,8 +54,12 @@
 (require 'efrit-progress)
 (require 'efrit-common)
 (require 'efrit-todo)
+(require 'efrit-sandbox)
+(require 'efrit-events)
+(require 'efrit-result-struct)   ; efrit-tool-result-attach-block
 
 ;; Forward declarations
+(declare-function efrit-tool-emacs-apropos "efrit-tool-emacs-apropos")
 (declare-function efrit-tool-confirm-action "efrit-tool-confirm-action")
 (declare-function efrit-tool-checkpoint "efrit-tool-checkpoint")
 (declare-function efrit-tool-restore-checkpoint "efrit-tool-checkpoint")
@@ -67,6 +71,22 @@
 (declare-function efrit-tool-project-files "efrit-tool-project-files")
 (declare-function efrit-tool-search-content "efrit-tool-search-content")
 (declare-function efrit-tool-read-file "efrit-tool-read-file")
+(declare-function efrit-tool-read-files "efrit-tool-outline")
+(declare-function efrit-tool-project-outline "efrit-tool-outline")
+(declare-function efrit-tool-load-project-file "efrit-tool-lisp-dev")
+(declare-function efrit-tool-run-ert "efrit-tool-lisp-dev")
+(declare-function efrit-tool-reproduce-command "efrit-tool-lisp-dev")
+(declare-function efrit-tool-symbol-info "efrit-tool-introspect")
+(declare-function efrit-tool-library-contract "efrit-tool-contract")
+(declare-function efrit-tool-library-profile "efrit-tool-contract")
+(declare-function efrit-tool-info-lookup "efrit-tool-contract")
+(declare-function efrit-tool-probe-command "efrit-tool-lisp-dev")
+(declare-function efrit-tool-show-ui-element "efrit-agent-screenshot")
+(declare-function efrit-tool-live-state "efrit-tool-introspect")
+(declare-function efrit-tool-key-bindings "efrit-tool-introspect")
+(declare-function efrit-tool-mode-line-report "efrit-tool-introspect")
+(declare-function efrit-tool-buffer-scan "efrit-tool-introspect")
+(declare-function efrit-tool-buffer-list "efrit-tool-introspect")
 (declare-function efrit-tool-undo-edit "efrit-tool-undo-edit")
 (declare-function efrit-tool-edit-file "efrit-tool-edit-file")
 (declare-function efrit-tool-create-file "efrit-tool-create-file")
@@ -75,6 +95,10 @@
 (declare-function efrit-tool-vcs-diff "efrit-tool-vcs-diff")
 (declare-function efrit-tool-vcs-log "efrit-tool-vcs-log")
 (declare-function efrit-tool-vcs-blame "efrit-tool-vcs-blame")
+(declare-function efrit-tool-vcs-stage "efrit-tool-vcs-write")
+(declare-function efrit-tool-vcs-unstage "efrit-tool-vcs-write")
+(declare-function efrit-tool-vcs-commit "efrit-tool-vcs-write")
+(declare-function efrit-tool-vcs-push "efrit-tool-vcs-write")
 (declare-function efrit-tool-elisp-docs "efrit-tool-elisp-docs")
 (declare-function efrit-tool--get-project-root "efrit-tool-utils")
 (declare-function efrit-set-project-root "efrit-tool-utils")
@@ -89,7 +113,14 @@
 (declare-function efrit-tool-read-buffer "efrit-tool-edit-buffer")
 (declare-function efrit-tool-buffer-info "efrit-tool-edit-buffer")
 ;; Other tools with dynamic require
-(declare-function efrit-tool-get-diagnostics "efrit-tool-diagnostics")
+(declare-function efrit-tool-get-diagnostics "efrit-tool-get-diagnostics")
+(declare-function efrit-tool-xref-references "efrit-tool-navigate")
+(declare-function efrit-tool-xref-apropos "efrit-tool-navigate")
+(declare-function efrit-tool-imenu-symbols "efrit-tool-navigate")
+(declare-function efrit-tool-treesit-info "efrit-tool-navigate")
+(declare-function efrit-tool-surrounding-context "efrit-tool-navigate")
+(declare-function efrit-tool-show-location "efrit-tool-navigate")
+(declare-function efrit-tool-get-last-error "efrit-tool-last-error")
 (declare-function efrit-tool-read-image "efrit-tool-read-image")
 (declare-function efrit-tool-format-file "efrit-tool-format-file")
 (declare-function efrit-tool-beads-ready "efrit-tool-beads")
@@ -98,12 +129,11 @@
 (declare-function efrit-tool-beads-close "efrit-tool-beads")
 (declare-function efrit-tool-beads-list "efrit-tool-beads")
 (declare-function efrit-tool-beads-show "efrit-tool-beads")
+(declare-function efrit-context-snapshot "efrit-context-sources")
+(declare-function efrit-context-target-buffer "efrit-context-sources")
 
-;; TODO struct accessors and state now come from efrit-todo.el
-;; Backward-compatible aliases (efrit-do-todo-item-*, efrit-do--current-todos) are provided there.
-;; Declare the aliased variables to silence byte-compiler warnings
-(defvar efrit-do--current-todos)
-(defvar efrit-do--todo-counter)
+;; TODO struct accessors, state and the efrit-do--* aliases come from
+;; efrit-todo.el (required above).
 
 ;;; Customization
 
@@ -119,8 +149,19 @@ Prevents runaway searches from overwhelming the system."
   :type 'integer
   :group 'efrit-do)
 
+(defcustom efrit-do-shell-output-max 8000
+  "Characters of shell_exec output returned to the model; the tail is kept."
+  :type 'integer
+  :group 'efrit-do)
+
 (defcustom efrit-do-shell-timeout 10
-  "Seconds to allow a shell_exec command before it is killed."
+  "Seconds to allow a shell_exec or run_program command before it is killed.
+run_program may ask for more, up to `efrit-do-run-program-max-timeout'."
+  :type 'integer
+  :group 'efrit-do)
+
+(defcustom efrit-do-run-program-max-timeout 120
+  "Longest timeout the model may request for one run_program call, in seconds."
   :type 'integer
   :group 'efrit-do)
 
@@ -302,15 +343,18 @@ Returns error string if invalid, nil if valid."
   "Extract fields from TOOL-INPUT according to FIELD-SPECS.
 FIELD-SPECS is a list of (json-key . transform-fn) or just json-key strings.
 Returns an alist with SYMBOL keys suitable for passing to tool functions.
-Nil values and nil results from transforms are filtered out."
+A field absent from TOOL-INPUT is left out.  A field present with nil
+is kept: the dispatcher hands a boolean the model set to false over as
+nil (`efrit-do--normalize-tool-input'), and a tool whose default is
+true must see (FIELD . nil), not a missing FIELD."
   (delq nil
         (mapcar (lambda (spec)
                   (let* ((key (if (consp spec) (car spec) spec))
                          (transform (if (consp spec) (cdr spec) #'identity))
-                         (val (gethash key tool-input))
+                         (val (gethash key tool-input 'absent))
                          ;; Convert string keys to symbols for alist-get compatibility
                          (sym-key (if (stringp key) (intern key) key)))
-                    (when val
+                    (unless (eq val 'absent)
                       (cons sym-key (funcall transform val)))))
                 field-specs)))
 
@@ -341,6 +385,8 @@ Validates syntax before execution and returns the result or error."
               (format "\n[Executed: %s]\n[Result: %s]"
                       input-str
                       eval-result))
+          ;; Sandbox denials end the turn; the dispatcher handles them
+          (efrit-sandbox-denied (signal (car eval-err) (cdr eval-err)))
           (error
            (format "\n[Efrit internal error: %s]\n[This error was raised by efrit's own tool dispatch, NOT by your elisp, which was likely never evaluated. Do not debug efrit internals. Retry the tool call once; if the error persists, stop and report it to the user.]"
                    (error-message-string eval-err))))
@@ -350,35 +396,67 @@ Validates syntax before execution and returns the result or error."
 
 (define-error 'efrit-shell-timeout "Shell command timeout")
 
-(defun efrit-do--shell-exec-to-string (command timeout)
-  "Run COMMAND via the shell and return its output as a string.
+(defun efrit-do--run-argv (argv timeout &optional stdin)
+  "Run ARGV (a list of strings, no shell) and return (OUTPUT . EXIT-CODE).
+STDIN, when a string, is written to the process and its input closed.
 Kill the process and signal `efrit-shell-timeout' if it runs longer
 than TIMEOUT seconds.  `shell-command-to-string' wrapped in
 `with-timeout' cannot time out at all: timers never fire while Emacs
 blocks inside `call-process'.  This loop checks the clock between
 `accept-process-output' calls instead."
   (with-temp-buffer
-    (let ((proc (make-process :name "efrit-shell-exec"
-                              :buffer (current-buffer)
-                              :command (list shell-file-name
-                                             shell-command-switch command)
-                              :connection-type 'pipe))
-          (deadline (+ (float-time) timeout)))
+    ;; Run in the project root, on its host: for a Tramp root
+    ;; `start-file-process' spawns the program remotely (efrit-tramp).
+    (let* ((default-directory (efrit-tool--get-project-root))
+           (proc (if (file-remote-p default-directory)
+                     (apply #'start-file-process "efrit-run" (current-buffer) argv)
+                   (make-process :name "efrit-run"
+                                 :buffer (current-buffer)
+                                 :command argv
+                                 :connection-type 'pipe)))
+           (deadline (+ (float-time) timeout)))
       (set-process-query-on-exit-flag proc nil)
-      (while (process-live-p proc)
-        (accept-process-output proc 0.2)
-        (when (and (process-live-p proc)
-                   (> (float-time) deadline))
-          (delete-process proc)
-          (signal 'efrit-shell-timeout (list command))))
-      (buffer-string))))
+      ;; C-g while waiting must kill the command, not leave it running
+      ;; against a dead buffer
+      (unwind-protect
+          (progn
+            (when (stringp stdin)
+              (process-send-string proc stdin)
+              (process-send-eof proc))
+            (while (process-live-p proc)
+              (accept-process-output proc 0.2)
+              (when (and (process-live-p proc)
+                         (> (float-time) deadline))
+                (delete-process proc)
+                (signal 'efrit-shell-timeout (list (mapconcat #'identity argv " ")))))
+            ;; the exit can be seen before the last of the output is
+            ;; read from the pipe: drain it, or a loaded machine loses
+            ;; the tail (the test suite at 6 jobs, 2026-11-12)
+            (while (accept-process-output proc 0.05)))
+        (when (process-live-p proc) (delete-process proc)))
+      (cons (buffer-string) (process-exit-status proc)))))
+
+(defun efrit-do--shell-exec-to-string (command timeout)
+  "Run COMMAND via the shell and return its output as a string."
+  (car (efrit-do--run-argv (list shell-file-name shell-command-switch command) timeout)))
 
 (defun efrit-do--handle-shell-exec (input-str)
   "Handle shell_exec tool to execute a shell command.
 INPUT-STR is the shell command to execute.
-Validates against security whitelist before execution.
+With the scope sandbox on, the command names on the line need a
+`shell' grant (`efrit-sandbox-shell-commands'); a line matching
+`efrit-sandbox-shell-always-ask' is asked about every time.  Without
+the sandbox the legacy whitelist applies.
 Returns output or security error."
-  (let ((validation (efrit-do--validate-shell-command input-str)))
+  (when (bound-and-true-p efrit-sandbox-enabled)
+    (efrit-sandbox-check 'shell input-str "shell_exec" input-str)
+    ;; the user may have rewritten the line at the prompt
+    (when-let* ((edited (efrit-sandbox-take-edited-input "shell_exec")))
+      (efrit-log 'info "shell_exec: running the user's edited line instead of the model's")
+      (setq input-str edited)))
+  (let ((validation (if (bound-and-true-p efrit-sandbox-enabled)
+                        (cons t nil)
+                      (efrit-do--validate-shell-command input-str))))
     (if (car validation)
         ;; Command is safe, execute it
         (condition-case shell-err
@@ -387,11 +465,13 @@ Returns output or security error."
                                   input-str efrit-do-shell-timeout))
                    (end-time (current-time))
                    (duration (float-time (time-subtract end-time start-time))))
-              (format "\n[Executed: %s]\n[Duration: %.2fs]\n[Result: %s]"
-                      input-str duration
-                      (if (> (length shell-result) 1000)
-                          (concat (substring shell-result 0 1000) "\n... (output truncated)")
-                        shell-result)))
+              (format "\n[Executed: %s]%s\n[Duration: %.2fs]\n[Result: %s]"
+                      input-str
+                      (let ((remote (file-remote-p (efrit-tool--get-project-root))))
+                        (if remote (format "\n[On host: %s]" remote) ""))
+                      duration
+                      ;; Keep the tail: that's where the error is
+                      (efrit-truncate-output shell-result efrit-do-shell-output-max 'tail)))
           (efrit-shell-timeout
            (format "\n[Shell command killed after exceeding the %d second timeout: %s]"
                    efrit-do-shell-timeout input-str))
@@ -400,6 +480,51 @@ Returns output or security error."
       ;; Command failed validation
       (format "\n[SECURITY: Shell command blocked - %s]\n[Command: %s]"
               (cdr validation) input-str))))
+
+(defun efrit-do--handle-run-program (tool-input)
+  "Handle run_program: one program with an argument vector, no shell.
+The sandbox sees the program name alone, so a grant on `tmux' covers
+every tmux call and nothing else; there is no redirection,
+substitution or loop for the user to read.  STDIN, when given, is fed
+to the program, which replaces `echo X | prog'.  The result carries
+the exit code (2026-10-16: a tmux.conf review asked the user eight
+times for lines of `tmux ... 2>&1 | grep ...; sleep; for v in ...')."
+  (or (efrit-do--validate-hash-table tool-input "run_program")
+      (let* ((program (gethash "program" tool-input))
+             (args (efrit-do--vector-to-list (gethash "args" tool-input)))
+             (stdin (gethash "stdin" tool-input))
+             (timeout (let ((v (gethash "timeout" tool-input)))
+                        (if (and (numberp v) (> v 0)) (min v efrit-do-run-program-max-timeout)
+                          efrit-do-shell-timeout)))
+             (argv (cons program args))
+             (line (and (stringp program) (listp args) (cl-every #'stringp args)
+                        (mapconcat #'shell-quote-argument argv " "))))
+        (cond
+         ((or (not (stringp program)) (string-empty-p program))
+          "\n[Error: run_program requires 'program', the executable name or path]")
+         ((not (and (listp args) (cl-every #'stringp args)))
+          "\n[Error: run_program 'args' must be an array of strings]")
+         ((not (or (null stdin) (stringp stdin)))
+          "\n[Error: run_program 'stdin' must be a string]")
+         (t
+          (when (bound-and-true-p efrit-sandbox-enabled)
+            (efrit-sandbox-check 'shell line "run_program" line))
+          (condition-case err
+              (let* ((start (current-time))
+                     (run (efrit-do--run-argv argv timeout stdin))
+                     (duration (float-time (time-subtract (current-time) start))))
+                (format "\n[Ran: %s]%s\n[Exit: %d]\n[Duration: %.2fs]\n[Output: %s]"
+                        line
+                        (let ((remote (file-remote-p (efrit-tool--get-project-root))))
+                          (if remote (format "\n[On host: %s]" remote) ""))
+                        (cdr run) duration
+                        (efrit-truncate-output (car run) efrit-do-shell-output-max 'tail)))
+            (efrit-sandbox-denied (signal (car err) (cdr err)))
+            (efrit-shell-timeout
+             (format "\n[Program killed after exceeding the %d second timeout: %s]" timeout line))
+            (file-missing
+             (format "\n[Error: program not found: %s]" program))
+            (error (format "\n[Error running %s: %s]" line (error-message-string err)))))))))
 
 (defun efrit-do--handle-todo-write (tool-input)
   "Handle todo_write tool - replaces entire TODO list.
@@ -441,6 +566,7 @@ Claude sends without validation or state machine logic."
     ;; Replace the entire TODO list (nreverse is destructive, so capture result)
     (setq efrit-do--current-todos (nreverse new-todos))
     (setq efrit-do--todo-counter (length efrit-do--current-todos))
+    (efrit-publish 'todos-changed `((:todos . ,efrit-do--current-todos)))
 
     ;; Return a summary
     (let* ((total (length efrit-do--current-todos))
@@ -465,28 +591,41 @@ Claude sends without validation or state machine logic."
                   (format "\nCurrent task: %s" (efrit-do-todo-item-content current-task))
                 "")))))
 
-(defun efrit-do--handle-buffer-create (tool-input input-str)
+(defun efrit-do--handle-buffer-create (tool-input)
   "Handle buffer_create tool to create or update a buffer with content.
 TOOL-INPUT is a hash table with name, content, and optional mode fields.
-INPUT-STR is fallback content if not specified in tool-input."
+A mode that is not a major mode of this Emacs is not entered; the
+result says so."
   (let* ((input (efrit-buffer-create-input-create tool-input))
          (name (efrit-buffer-create-input-get-name input))
-         (content (or (efrit-buffer-create-input-get-content input) input-str))
-         (mode (efrit-buffer-create-input-get-mode input)))
+         (content (efrit-buffer-create-input-get-content input))
+         (mode (efrit-buffer-create-input-get-mode input))
+         (mode-asked (and (hash-table-p tool-input) (gethash "mode" tool-input))))
     (condition-case err
         (let ((result (efrit-tools-create-buffer name content mode)))
-          (format "\n[%s]" result))
+          (format "\n[%s]%s" result
+                  (if (and mode-asked (not mode))
+                      (format "\n[mode %s ignored: not a major mode in this Emacs]" mode-asked)
+                    "")))
+      (efrit-sandbox-denied (signal (car err) (cdr err)))
       (error
        (format "\n[Error creating buffer: %s]" (error-message-string err))))))
 
-(defun efrit-do--handle-format-file-list (input-str)
+(defun efrit-do--handle-format-file-list (tool-input)
   "Handle format_file_list tool to format a file listing for display.
-INPUT-STR is a newline-separated list of file paths."
-  (condition-case err
-      (let ((result (efrit-tools-format-file-list input-str)))
-        (format "\n[Formatted file list]\n%s" result))
-    (error
-     (format "\n[Error formatting file list: %s]" (error-message-string err)))))
+TOOL-INPUT is the tool's hash table; its `content' is a
+newline-separated list of file paths.  A bare string is accepted too.
+Until 0.34.1 the tool was dispatched as an input string, which the
+dispatcher extracts only from expr/expression/code/command, never
+from `content': every call failed with \"requires input parameter\"."
+  (let ((content (cond ((hash-table-p tool-input) (gethash "content" tool-input))
+                       ((stringp tool-input) tool-input))))
+    (if (not (stringp content))
+        "\n[Error: format_file_list needs content, a newline-separated list of paths]"
+      (condition-case err
+          (format "\n[Formatted file list]\n%s" (efrit-tools-format-file-list content))
+        (error
+         (format "\n[Error formatting file list: %s]" (error-message-string err)))))))
 
 (defun efrit-do--handle-format-todo-list (tool-input)
   "Handle format_todo_list tool to format current TODOs for display.
@@ -522,6 +661,7 @@ INPUT-STR is fallback content if not in tool-input."
     (condition-case err
         (let ((result (efrit-tools-display-in-buffer buffer-name content height)))
           (format "\n[%s]" result))
+      (efrit-sandbox-denied (signal (car err) (cdr err)))
       (error
       (format "\n[Error displaying in buffer: %s]" (error-message-string err))))))
 
@@ -545,53 +685,33 @@ Includes safety limits to prevent hanging on large directories."
        ((or (null extension) (string-empty-p extension))
         "\n[Error: glob_files requires 'extension' field (e.g., 'el' or 'py,js' or '*')]")
 
-       ;; Reject dangerous patterns that could hang Emacs
-       ((and recursive
-             (member (expand-file-name pattern)
-                     (list (expand-file-name "~")
-                           (expand-file-name "/")
-                           (expand-file-name "~/"))))
-        (format "\n[Error: Recursive search from '%s' not allowed - too broad. Please specify a more specific directory.]" pattern))
-
        (t
         (condition-case err
-            (let* ((expanded-pattern (expand-file-name pattern))
+            ;; the directory is a read like any other path tool's: under
+            ;; the project root without a prompt, outside it with one
+            (let* ((expanded-pattern (efrit-resolve-path-simple pattern 'read "glob_files"))
                    (extensions (if (string= extension "*")
-                                  '("")
-                                (split-string extension ",")))
-                   (all-files '())
-                   (file-limit efrit-do-glob-files-max-results)
-                   (limit-reached nil))
+                                   nil
+                                 (mapcar #'string-trim (split-string extension ","))))
+                   (file-limit efrit-do-glob-files-max-results))
+              ;; Reject dangerous patterns that could hang Emacs
+              (when (and recursive
+                         (member (file-name-as-directory expanded-pattern)
+                                 (list (expand-file-name "~/") "/")))
+                (error "Recursive search from '%s' not allowed - too broad. Please specify a more specific directory" pattern))
 
               ;; Verify directory exists
               (unless (file-directory-p expanded-pattern)
                 (error "Directory not found: %s" expanded-pattern))
 
-              (catch 'limit-reached
-                (dolist (ext extensions)
-                  (let* ((ext-clean (string-trim ext))
-                         (files (if (string= ext-clean "")
-                                   (if recursive
-                                       (directory-files-recursively expanded-pattern ".*")
-                                     (directory-files expanded-pattern t "^[^.]"))
-                                 (if recursive
-                                     (directory-files-recursively
-                                      expanded-pattern
-                                      (format "\\.%s$" (regexp-quote ext-clean)))
-                                   (file-expand-wildcards
-                                    (format "%s/*.%s" expanded-pattern ext-clean))))))
-                    (setq all-files (append all-files files))
-                    ;; Check limit
-                    (when (> (length all-files) file-limit)
-                      (setq limit-reached t)
-                      (setq all-files (seq-take all-files file-limit))
-                      (throw 'limit-reached t)))))
-
-              (let ((file-count (length all-files))
-                    (preview (if (> (length all-files) 10)
-                                (append (seq-take all-files 8)
-                                       (list (format "... and %d more files" (- (length all-files) 8))))
-                              all-files)))
+              (let* ((walk (efrit-do--glob-walk expanded-pattern extensions recursive file-limit))
+                     (all-files (car walk))
+                     (limit-reached (cdr walk))
+                     (file-count (length all-files))
+                     (preview (if (> (length all-files) 10)
+                                  (append (seq-take all-files 8)
+                                          (list (format "... and %d more files" (- (length all-files) 8))))
+                                all-files)))
                 (format "\n[Found %d files%s in %s:\n%s]"
                         file-count
                         (if limit-reached
@@ -599,18 +719,47 @@ Includes safety limits to prevent hanging on large directories."
                           "")
                         pattern
                         (mapconcat #'identity preview "\n"))))
+          (efrit-sandbox-denied (signal (car err) (cdr err)))
           (error
            (format "\n[Error finding files: %s]" (error-message-string err))))))))))
 
-(defun efrit-do--waiting-for-user-marker (question options)
+(defun efrit-do--glob-walk (directory extensions recursive limit)
+  "Files under DIRECTORY with one of EXTENSIONS (nil: any), at most LIMIT.
+Hidden entries are skipped; with RECURSIVE, subdirectories are entered
+\(symlinked ones are not).  Returns (FILES . MORE-P): MORE-P says the
+walk stopped at LIMIT, so a home-sized tree costs LIMIT entries, not a
+full traversal before the cut."
+  (let ((queue (list directory))
+        (files nil)
+        (count 0)
+        (more nil))
+    (while (and queue (not more))
+      (dolist (entry (condition-case nil
+                         (directory-files (pop queue) t "\\`[^.]" t)
+                       (file-error nil)))
+        (unless more
+          (cond
+           ((file-directory-p entry)
+            (when (and recursive (not (file-symlink-p entry)))
+              (setq queue (append queue (list entry)))))
+           ((or (null extensions)
+                (member (file-name-extension entry) extensions))
+            (if (< count limit)
+                (progn (push entry files) (setq count (1+ count)))
+              (setq more t)))))))
+    (cons (nreverse files) more)))
+
+(defun efrit-do--waiting-for-user-marker (question options &optional multi)
   "Format the [WAITING-FOR-USER] tool result for QUESTION with OPTIONS.
 The executor and the REPL loop both recognize this marker and pause
-the turn until the user responds."
-  (format "\n[WAITING-FOR-USER]\nQuestion: %s%s\n\nSession paused. User response required before continuing."
+the turn until the user responds.  MULTI says the answer may name
+several options."
+  (format "\n[WAITING-FOR-USER]\nQuestion: %s%s%s\n\nSession paused. User response required before continuing."
           question
           (if options
               (format "\nOptions: %s" (mapconcat #'identity options ", "))
-            "")))
+            "")
+          (if multi "\n(multi-select: the answer lists the chosen options, separated by \"; \", or says none)" "")))
 
 (defun efrit-do--handle-request-user-input (tool-input)
   "Handle request_user_input tool to pause and ask user a question.
@@ -626,6 +775,7 @@ session whose tool call is executing (ef-dcn)."
         (format "\n[Error: %s]" (cdr validation))
       (let* ((question (efrit-request-user-input-input-get-question input))
              (options (efrit-request-user-input-input-get-options input))
+             (multi (efrit-json-bool (gethash "multi" tool-input)))
              (repl-session (bound-and-true-p efrit-repl-loop--tool-session))
              (session (and (not repl-session) (efrit-session-active))))
         (cond
@@ -633,10 +783,11 @@ session whose tool call is executing (ef-dcn)."
          ;; pauses on the marker and the next user input is the answer.
          (repl-session
           (setf (efrit-repl-session-pending-question repl-session)
-                (list question options (current-time)))
+                (list question options (current-time) (and multi (list :multi t))))
           (when (fboundp 'efrit-agent-show-question)
-            (efrit-agent-show-question question options))
-          (efrit-do--waiting-for-user-marker question options))
+            (efrit-agent-show-question question options
+                                       (efrit-repl-session-buffer repl-session) multi))
+          (efrit-do--waiting-for-user-marker question options multi))
 
          ((not session)
           "\n[Error: request_user_input requires an active session]")
@@ -703,12 +854,17 @@ Returns JSON-encoded list of checkpoint metadata."
   :label "Delete Result")
 
 (defun efrit-do--convert-changes-array (changes)
-  "Convert CHANGES array from hash tables to alists for tool functions."
+  "Convert CHANGES array from hash tables to alists for tool functions.
+A content sent as JSON null (a new file, a deletion) is nil, as the
+preview tests it; the parser hands it over as `:null'."
   (mapcar (lambda (change)
             (if (hash-table-p change)
-                `((file . ,(gethash "file" change))
-                  (old_content . ,(gethash "old_content" change))
-                  (new_content . ,(gethash "new_content" change)))
+                (let ((content (lambda (key)
+                                 (let ((value (gethash key change)))
+                                   (if (eq value :null) nil value)))))
+                  `((file . ,(gethash "file" change))
+                    (old_content . ,(funcall content "old_content"))
+                    (new_content . ,(funcall content "new_content"))))
               change))
           (efrit-do--vector-to-list changes)))
 
@@ -759,12 +915,116 @@ Returns JSON-encoded list of checkpoint metadata."
   :fn efrit-tool-search-content
   :label "Search Content Result")
 
-(efrit-define-simple-tool-handler efrit-do--handle-read-file "read_file"
+(efrit-define-simple-tool-handler efrit-do--handle-read-file-1 "read_file"
   :require efrit-tool-read-file
   :required ("path")
   :fields ("path" "start_line" "end_line" "encoding" "max_size")
   :fn efrit-tool-read-file
   :label "Read File Result")
+
+(efrit-define-optional-input-handler efrit-do--handle-read-files "read_file"
+  :require efrit-tool-outline
+  :fields ("paths" "budget")
+  :fn efrit-tool-read-files
+  :label "Read Files Result")
+
+(defun efrit-do--handle-read-file (tool-input)
+  "read_file: one path with an optional range, or several paths whole (efrit-tool-outline)."
+  (if (and (hash-table-p tool-input)
+           (let ((paths (gethash "paths" tool-input)))
+             (and paths (> (length paths) 0))))
+      (efrit-do--handle-read-files tool-input)
+    (efrit-do--handle-read-file-1 tool-input)))
+
+(efrit-define-simple-tool-handler efrit-do--handle-load-project-file "load_project_file"
+  :require efrit-tool-lisp-dev
+  :required ("path")
+  :fields ("path")
+  :fn efrit-tool-load-project-file
+  :label "Load Result")
+
+(efrit-define-optional-input-handler efrit-do--handle-run-ert "run_ert"
+  :require efrit-tool-lisp-dev
+  :fields ("selector")
+  :fn efrit-tool-run-ert
+  :label "ERT Result")
+
+(efrit-define-optional-input-handler efrit-do--handle-reproduce-command "reproduce_command"
+  :require efrit-tool-lisp-dev
+  :fields ("command" "form" "buffer")
+  :fn efrit-tool-reproduce-command
+  :label "Reproduced")
+
+(efrit-define-simple-tool-handler efrit-do--handle-probe-command "probe_command"
+  :require efrit-tool-lisp-dev
+  :required ("command")
+  :fields ("command" "text" "point" "mark" "mode" "args" "stubs")
+  :fn efrit-tool-probe-command
+  :label "Probe")
+
+(efrit-define-optional-input-handler efrit-do--handle-project-outline "project_outline"
+  :require efrit-tool-outline
+  :fields ("path" "pattern" "max_files")
+  :fn efrit-tool-project-outline
+  :label "Project Outline")
+
+(efrit-define-simple-tool-handler efrit-do--handle-symbol-info "symbol_info"
+  :require efrit-tool-introspect
+  :required ("symbol")
+  :fields ("symbol" "buffer" "include_source" "include_callers")
+  :fn efrit-tool-symbol-info
+  :label "Symbol Info")
+
+(efrit-define-optional-input-handler efrit-do--handle-info-lookup "info_lookup"
+  :require efrit-tool-contract
+  :fields ("term" "kind" "exact" "manual" "node")
+  :fn efrit-tool-info-lookup
+  :label "Info Lookup")
+
+(efrit-define-optional-input-handler efrit-do--handle-library-profile "library_profile"
+  :require efrit-tool-contract
+  :fields ("library" "query")
+  :fn efrit-tool-library-profile
+  :label "Library Profile")
+
+(efrit-define-simple-tool-handler efrit-do--handle-library-contract "library_contract"
+  :require efrit-tool-contract
+  :required ("symbol")
+  :fields ("symbol" "include_callers")
+  :fn efrit-tool-library-contract
+  :label "Library Contract")
+
+(efrit-define-simple-tool-handler efrit-do--handle-live-state "live_state"
+  :require efrit-tool-introspect
+  :required ("names")
+  :fields (("names" . efrit-do--vector-to-list) "buffer")
+  :fn efrit-tool-live-state
+  :label "Live State")
+
+(efrit-define-optional-input-handler efrit-do--handle-key-bindings "key_bindings"
+  :require efrit-tool-introspect
+  :fields ("key" "command" "keymap" "buffer")
+  :fn efrit-tool-key-bindings
+  :label "Key Bindings")
+
+(efrit-define-optional-input-handler efrit-do--handle-mode-line-report "mode_line_report"
+  :require efrit-tool-introspect
+  :fields ("frame" "buffer")
+  :fn efrit-tool-mode-line-report
+  :label "Mode Line Report")
+
+(efrit-define-optional-input-handler efrit-do--handle-buffer-list "buffer_list"
+  :require efrit-tool-introspect
+  :fields ("pattern" "include_hidden" "max")
+  :fn efrit-tool-buffer-list
+  :label "Buffer List")
+
+(efrit-define-simple-tool-handler efrit-do--handle-buffer-scan "buffer_scan"
+  :require efrit-tool-introspect
+  :required ("pattern")
+  :fields ("pattern" "buffer" "buffer_regexp" "context" "max" "from_end" "include_remote")
+  :fn efrit-tool-buffer-scan
+  :label "Buffer Scan")
 
 (efrit-define-simple-tool-handler efrit-do--handle-undo-edit "undo_edit"
   :require efrit-tool-undo-edit
@@ -783,7 +1043,7 @@ Returns JSON-encoded list of checkpoint metadata."
 (efrit-define-simple-tool-handler efrit-do--handle-create-file "create_file"
   :require efrit-tool-create-file
   :required ("path" "content")
-  :fields ("path" "content" "overwrite")
+  :fields ("path" "content" "overwrite" "show")
   :fn efrit-tool-create-file
   :label "Create File Result")
 
@@ -819,9 +1079,46 @@ Returns JSON-encoded list of checkpoint metadata."
   :fn efrit-tool-vcs-blame
   :label "VCS Blame Result")
 
+(efrit-define-simple-tool-handler efrit-do--handle-vcs-stage "vcs_stage"
+  :require efrit-tool-vcs-write
+  :required ("files")
+  :fields (("files" . efrit-do--vector-to-list) "path")
+  :fn efrit-tool-vcs-stage
+  :label "VCS Stage Result")
+
+(efrit-define-simple-tool-handler efrit-do--handle-vcs-unstage "vcs_unstage"
+  :require efrit-tool-vcs-write
+  :required ("files")
+  :fields (("files" . efrit-do--vector-to-list) "path")
+  :fn efrit-tool-vcs-unstage
+  :label "VCS Unstage Result")
+
+(efrit-define-simple-tool-handler efrit-do--handle-vcs-commit "vcs_commit"
+  :require efrit-tool-vcs-write
+  :required ("message")
+  :fields ("message" ("files" . efrit-do--vector-to-list) "path")
+  :fn efrit-tool-vcs-commit
+  :label "VCS Commit Result")
+
+(efrit-define-optional-input-handler efrit-do--handle-vcs-push "vcs_push"
+  :require efrit-tool-vcs-write
+  :fields ("path")
+  :fn efrit-tool-vcs-push
+  :label "VCS Push Result")
+
 (defun efrit-do--handle-set-project-root (tool-input)
-  "Handle set_project_root tool to set the project context."
+  "Handle set_project_root: refused under the scope sandbox.
+Letting the model move the project root let it move its own fence.
+The tool is no longer in the schema; a stale conversation may still
+call it, so answer clearly instead of silently obeying."
   (require 'efrit-tool-utils)
+  (if (bound-and-true-p efrit-sandbox-enabled)
+      (format "\n[Error: set_project_root is not available. The project root is %s and only the user can change it (M-x efrit-set-project-root). If you need files outside it, request them by path and the user will be asked to grant access.]"
+              (efrit-tool--get-project-root))
+    (efrit-do--handle-set-project-root-legacy tool-input)))
+
+(defun efrit-do--handle-set-project-root-legacy (tool-input)
+  "Pre-sandbox set_project_root behaviour (efrit-sandbox-enabled nil)."
   (or (efrit-do--validate-hash-table tool-input "set_project_root")
       (let ((path (gethash "path" tool-input)))
         (cond
@@ -838,12 +1135,71 @@ Returns JSON-encoded list of checkpoint metadata."
               (efrit-format-error "set_project_root"
                                   (format "Path does not exist: %s" path)))))))))
 
+(efrit-define-simple-tool-handler efrit-do--handle-emacs-apropos "emacs_apropos"
+  :require efrit-tool-emacs-apropos
+  :required ("query")
+  :fields ("query" "kind" "include_values" "include_internal" "max")
+  :fn efrit-tool-emacs-apropos
+  :label "Emacs Apropos Result")
+
 (efrit-define-simple-tool-handler efrit-do--handle-elisp-docs "elisp_docs"
   :require efrit-tool-elisp-docs
   :required ("symbol")
   :fields (("symbol" . efrit-do--vector-to-list) "type" "include_source" "related")
   :fn efrit-tool-elisp-docs
   :label "Elisp Docs Result")
+
+(efrit-define-simple-tool-handler efrit-do--handle-xref-references "xref_references"
+  :require efrit-tool-navigate
+  :required ("symbol")
+  :fields ("symbol" "file" "line" "column")
+  :fn efrit-tool-xref-references
+  :label "References")
+
+(efrit-define-simple-tool-handler efrit-do--handle-xref-apropos "xref_apropos"
+  :require efrit-tool-navigate
+  :required ("pattern")
+  :fields ("pattern" "file")
+  :fn efrit-tool-xref-apropos
+  :label "Definitions")
+
+(efrit-define-optional-input-handler efrit-do--handle-imenu-symbols "imenu_symbols"
+  :require efrit-tool-navigate
+  :fields ("file")
+  :fn efrit-tool-imenu-symbols
+  :label "Symbols")
+
+(efrit-define-optional-input-handler efrit-do--handle-treesit-info "treesit_info"
+  :require efrit-tool-navigate
+  :fields ("file" "line" "column" "ancestors" "children" "whole_tree")
+  :fn efrit-tool-treesit-info
+  :label "Syntax")
+
+(efrit-define-optional-input-handler efrit-do--handle-surrounding-context "surrounding_context"
+  :require efrit-tool-navigate
+  :fields ("file" "line" "depth")
+  :fn efrit-tool-surrounding-context
+  :label "Context")
+
+(efrit-define-simple-tool-handler efrit-do--handle-show-ui-element "show_ui_element"
+  :require efrit-agent-screenshot
+  :required ("buffer")
+  :fields ("buffer" "element")
+  :fn efrit-tool-show-ui-element
+  :label "UI Element")
+
+(efrit-define-simple-tool-handler efrit-do--handle-show-location "show_location"
+  :require efrit-tool-navigate
+  :required ("file")
+  :fields ("file" "start_text" "end_text" "line" "end_line")
+  :fn efrit-tool-show-location
+  :label "Shown")
+
+(efrit-define-optional-input-handler efrit-do--handle-get-last-error "get_last_error"
+  :require efrit-tool-last-error
+  :fields ("count")
+  :fn efrit-tool-get-last-error
+  :label "Last error")
 
 (efrit-define-optional-input-handler efrit-do--handle-get-diagnostics "get_diagnostics"
   :require efrit-tool-get-diagnostics
@@ -852,20 +1208,29 @@ Returns JSON-encoded list of checkpoint metadata."
   :label "Diagnostics Result")
 
 (defun efrit-do--handle-read-image (tool-input)
-  "Handle read_image tool to read and return image data for Claude vision.
-Returns the image as base64-encoded data that Claude can analyze visually."
+  "Handle read_image: send the image to the model with a text about the file.
+The image goes to the model as a content block of the tool result
+\(`efrit-tool-result-attach-block').  The string returned here is the
+text of that result: the path, the size and the type of the file.  A
+failed read returns the tool's error and attaches nothing."
   (require 'efrit-tool-read-image)
   (or (efrit-do--validate-hash-table tool-input "read_image")
       (efrit-do--validate-required tool-input "read_image" "path")
       (let* ((args (efrit-do--extract-fields tool-input '("path")))
              (result (efrit-tool-read-image args)))
-        (if (and (listp result) (alist-get 'success result))
-            (let* ((metadata (alist-get 'metadata result))
-                   (path (alist-get 'path metadata))
-                   (size (alist-get 'size metadata))
-                   (mime (alist-get 'mime_type metadata)))
-              (format "\n[Read Image Result]\n{\"success\":true,\"path\":\"%s\",\"size\":%d,\"mime_type\":\"%s\",\"note\":\"Image data loaded. Claude can now analyze this image visually.\"}"
-                      path size mime))
+        ;; `eq' t: a failed read has `:json-false' here, which is non-nil
+        (if (eq (alist-get 'success result) t)
+            (let ((metadata (alist-get 'metadata result))
+                  (warnings (alist-get 'warnings result)))
+              (when-let* ((image (alist-get 'image result)))
+                (efrit-tool-result-attach-block image))
+              (efrit-do--format-tool-result
+               `((success . t)
+                 (path . ,(alist-get 'path metadata))
+                 (size . ,(alist-get 'size metadata))
+                 (mime_type . ,(alist-get 'mime_type metadata))
+                 ,@(when warnings `((warnings . ,warnings))))
+               "Read Image Result"))
           (efrit-do--format-tool-result result "Read Image Result")))))
 
 (efrit-define-simple-tool-handler efrit-do--handle-format-file "format_file"
@@ -968,8 +1333,9 @@ Returns the image as base64-encoded data that Claude can analyze visually."
 ;;
 ;; These handlers provide aliases for chat-mode tool names.
 ;; Canonical naming uses object_verb pattern (buffer_create, buffer_read).
-;; Aliases accept verb_object pattern (create_buffer, read_buffer).
-;; Both patterns work identically.
+;; Aliases accept verb_object pattern (create_buffer).
+;; Both patterns work identically.  read_buffer is a tool of its own
+;; since 0.35.0 (offered to the model, line ranges).
 
 (defun efrit-do--handle-create-buffer-alias (tool-input)
   "Alias handler for create_buffer (canonical: buffer_create).
@@ -1009,19 +1375,40 @@ TOOL-INPUT contains buffer, text, position, and optional replace fields."
                      ,@(when to-pos `((to-pos . ,to-pos))))))
         (format "\n[%s]" (efrit-tool-edit-buffer args)))))
 
-(defun efrit-do--handle-read-buffer-alias (tool-input)
-  "Alias handler for read_buffer.
-TOOL-INPUT contains buffer and optional start/end fields."
+(declare-function efrit-tool-read-buffer-refresh "efrit-tool-edit-buffer" (buffer wanted))
+(declare-function efrit-sandbox-check-buffer-read "efrit-sandbox" (buffer &optional tool detail))
+
+(defun efrit-do--handle-read-buffer (tool-input)
+  "Handle read_buffer: a buffer's text by name, whole or by line range.
+TOOL-INPUT has buffer (required) and optional start_line and end_line
+\(1-indexed, inclusive), and refresh (revert the buffer from its file
+first, `efrit-tool-read-buffer-refresh').  The read passes the
+sandbox's buffer check in `efrit-tool-read-buffer'.  A hidden chat-mode alias until 0.35.0, with
+character positions; the model needs lines, as read_file gives them."
   (require 'efrit-tool-edit-buffer)
   (or (efrit-do--validate-hash-table tool-input "read_buffer")
       (efrit-do--validate-required tool-input "read_buffer" "buffer")
-      (let* ((buffer (gethash "buffer" tool-input))
-             (start (gethash "start" tool-input))
-             (end (gethash "end" tool-input))
-             (args `((buffer . ,buffer)
-                     ,@(when start `((start . ,start)))
-                     ,@(when end `((end . ,end))))))
-        (format "\n[%s]" (efrit-tool-read-buffer args)))))
+      (let* ((name (gethash "buffer" tool-input))
+             (buf (get-buffer name))
+             (start-line (gethash "start_line" tool-input))
+             (end-line (gethash "end_line" tool-input)))
+        (if (not buf)
+            (format "\n[Error: no buffer named %s]" name)
+          (let* ((refreshed (efrit-tool-read-buffer-refresh buf (gethash "refresh" tool-input)))
+                 (total (with-current-buffer buf (count-lines (point-min) (point-max))))
+                 (first (if (integerp start-line) (max 1 start-line) 1))
+                 (last (if (integerp end-line) (min total (max first end-line)) total))
+                 (bounds (with-current-buffer buf
+                           (save-excursion
+                             (save-restriction
+                               (widen)
+                               (goto-char (point-min))
+                               (forward-line (1- first))
+                               (let ((from (point)))
+                                 (forward-line (- last first))
+                                 (cons from (line-end-position)))))))
+                 (text (efrit-tool-read-buffer `((buffer . ,buf) (start . ,(car bounds)) (end . ,(cdr bounds))))))
+            (format "\n[Buffer %s, lines %d-%d of %d%s]\n%s" (buffer-name buf) first last total (or refreshed "") text))))))
 
 (defun efrit-do--handle-buffer-info-alias (tool-input)
   "Alias handler for buffer_info.
@@ -1030,8 +1417,31 @@ TOOL-INPUT contains buffer name to get info about."
   (or (efrit-do--validate-hash-table tool-input "buffer_info")
       (efrit-do--validate-required tool-input "buffer_info" "buffer")
       (let* ((buffer (gethash "buffer" tool-input))
-             (args `((buffer . ,buffer))))
-        (format "\n[%s]" (efrit-tool-buffer-info args)))))
+             (args `((buffer . ,buffer) (commands . ,(gethash "commands" tool-input))))
+             (result (efrit-tool-buffer-info args)))
+        ;; the alist as JSON, as the other read tools answer; the old
+        ;; "[((name . …))]" print was hard for the model to read
+        (if (stringp result)
+            (format "\n[%s]" result)
+          (efrit-do--format-tool-result result "Buffer Info")))))
+
+(defun efrit-do--handle-editor-state (tool-input)
+  "Handle editor_state: return the editor-context snapshot.
+TOOL-INPUT may name a BUFFER; otherwise the user's working buffer is
+used (see `efrit-context-target-buffer')."
+  (require 'efrit-context-sources)
+  (require 'efrit-sandbox)
+  (let* ((name (and (hash-table-p tool-input) (gethash "buffer" tool-input)))
+         (buf (if (and name (not (string-empty-p name)))
+                  (or (get-buffer name)
+                      (error "No buffer named %s" name))
+                (efrit-context-target-buffer))))
+    ;; A named buffer may visit a file outside the project; the default
+    ;; target buffer is always allowed by the buffer rules.
+    (when (and name (not (string-empty-p name)))
+      (efrit-sandbox-check-buffer-read buf "editor_state"))
+    (or (efrit-context-snapshot buf)
+        "<editor-context>\n(no context sources enabled)\n</editor-context>")))
 
 (defun efrit-do--handle-get-context-alias (_tool-input)
   "Alias handler for get_context.
@@ -1061,8 +1471,11 @@ TOOL-INPUT is a hash table with keys:
              (auto-expand (gethash "auto_expand" tool-input))
              (importance (gethash "importance" tool-input))
              (annotations (gethash "annotations" tool-input))
-             (agent-buffer (and (boundp 'efrit-agent-buffer-name)
-                               (get-buffer efrit-agent-buffer-name))))
+             ;; the buffer of the session whose tool this is, not "the" one
+             (agent-buffer (or (and (bound-and-true-p efrit-repl-loop--tool-session)
+                                    (efrit-repl-session-buffer efrit-repl-loop--tool-session))
+                               (and (boundp 'efrit-agent-buffer-name)
+                                    (get-buffer efrit-agent-buffer-name)))))
         
         ;; Validate required parameters
         (unless tool-use-id

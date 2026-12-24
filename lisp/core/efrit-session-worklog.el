@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -29,6 +29,8 @@
 (require 'efrit-common)
 (require 'efrit-budget)
 (require 'efrit-session-core)
+(require 'efrit-events)
+(require 'efrit-chat-response)   ; efrit-content-replayable-messages
 
 ;;; Customization
 
@@ -49,6 +51,13 @@
 
 (defcustom efrit-session-max-result-length 200
   "Maximum length of result strings in compressed logs."
+  :type 'integer
+  :group 'efrit-session)
+
+(defcustom efrit-session-max-tool-history-entries 200
+  "Most tool calls kept in a session's tool history; older ones are dropped.
+Loop detection and the session report read the newest few; the list
+grew by one entry per tool call for the life of the session."
   :type 'integer
   :group 'efrit-session)
 
@@ -110,6 +119,11 @@ Records TOOL-NAME, INPUT-DATA, and RESULT."
            (result-hash (secure-hash 'sha1 (format "%s" result)))
            (entry (list tool-name timestamp progress-tick input-hash result-hash)))
       (push entry (efrit-session-tool-history session))
+      (when (> (length (efrit-session-tool-history session))
+               efrit-session-max-tool-history-entries)
+        (setf (efrit-session-tool-history session)
+              (seq-take (efrit-session-tool-history session)
+                        efrit-session-max-tool-history-entries)))
 
       ;; Update last-tool-called for simple repeat detection
       (setf (efrit-session-last-tool-called session) tool-name))))
@@ -373,7 +387,9 @@ OPTIONS is an optional list of choices for the user."
     (setf (efrit-session-status session) 'waiting-for-user)
     (efrit-log 'info "Session %s waiting for user input: %s"
                (efrit-session-id session)
-               (efrit-truncate-string question 60))))
+               (efrit-truncate-string question 60))
+    (efrit-publish 'question `((:session-id . ,(efrit-session-id session))
+                               (:question . ,question) (:options . ,options)))))
 
 (defun efrit-session-get-pending-question (session)
   "Get the pending question from SESSION.
@@ -398,6 +414,8 @@ Clears the pending question and returns the session to active status."
     (setf (efrit-session-status session) 'active)
     (efrit-log 'info "Session %s received user response"
                (efrit-session-id session))
+    (efrit-publish 'question-answered `((:session-id . ,(efrit-session-id session))
+                                        (:response . ,response)))
     response))
 
 (defun efrit-session-waiting-for-user-p (session)
@@ -461,9 +479,12 @@ and content. Added as a user message with vector of tool_result blocks."
 
 (defun efrit-session-get-api-messages-for-continuation (session)
   "Get SESSION's api-messages formatted for API continuation.
-Returns a vector of messages suitable for the messages field."
+Returns a vector of messages suitable for the messages field.
+Thinking blocks the API refuses on replay (no text or no signature)
+are left out, as `efrit-repl-session-get-api-messages' does."
   (when session
-    (let ((messages (efrit-session-api-messages session)))
+    (let ((messages (car (efrit-content-replayable-messages
+                          (efrit-session-api-messages session)))))
       (if messages
           (vconcat messages)
         ;; Fallback: just the original command
@@ -473,7 +494,7 @@ Returns a vector of messages suitable for the messages field."
 ;; efrit-session-build-tool-result is now an alias to the canonical
 ;; efrit-api-build-tool-result in efrit-api.el which handles:
 ;; - Text strings
-;; - Image results as ((image . ...)) alists
+;; - Content blocks that go with the text (the image of read_image)
 ;; - Error marking with is_error field
 (require 'efrit-api)
 (defalias 'efrit-session-build-tool-result 'efrit-api-build-tool-result

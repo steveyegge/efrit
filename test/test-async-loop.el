@@ -14,6 +14,19 @@
 
 ;;; Test Fixtures
 
+;; The loop fires a real API request the moment it starts; without a
+;; key that fails synchronously and tears the loop entry down again,
+;; so the state assertions below saw an empty table (ef-3ou).  Park
+;; the request for the whole file instead: the callback is never
+;; invoked, leaving each loop in its "request in flight" state.
+(defun test-async-loop--parked-api-call (_session _messages _callback)
+  "Stand-in for `efrit-do-async--api-call' that never completes."
+  nil)
+
+(advice-add 'efrit-do-async--api-call :override
+            #'test-async-loop--parked-api-call
+            '((name . test-async-loop-park)))
+
 (defun test-async-loop-cleanup ()
   "Clean up test async loop state."
   (clrhash efrit-do-async--loops)
@@ -116,8 +129,9 @@
       (let ((session (efrit-session-create "test-session-8" "test")))
         (let ((session-id (efrit-do-async-loop session nil)))
           (let ((loop-state (gethash session-id efrit-do-async--loops)))
-            ;; Iteration count should be 0 initially
-            (should (= (nth 2 loop-state) 0)))))
+            ;; The first request has been sent, so one iteration is
+            ;; in flight (the engine increments before sending)
+            (should (= (nth 2 loop-state) 1)))))
     (test-async-loop-cleanup)))
 
 (ert-deftest test-async-loop-on-api-error ()
@@ -218,6 +232,38 @@
           ;; Check interrupt flag
           (should (efrit-session-should-interrupt-p session))))
     (test-async-loop-cleanup)))
+
+(ert-deftest test-async-loop-runs-as-its-session ()
+  "The turn's start and its tools run as the session's code.
+The sandbox's turn state, the limits' one-shot raise and the
+unattended answers are keyed by `efrit-current-session-id'; outside
+the binding they landed under nil and an `efrit-do' turn's end summed
+up no unattended answer.  Checked: the turn state carries the command
+under the session's id, and the dispatcher sees the id."
+  (require 'efrit-sandbox)
+  (remhash nil efrit-sandbox--turn-state)
+  (let ((seen 'unset))
+    (unwind-protect
+        (cl-letf (((symbol-function 'efrit-do--execute-tool)
+                   (lambda (_tool-item)
+                     (setq seen efrit-current-session-id)
+                     (efrit-tool-result-ok "ok"))))
+          (let* ((session (efrit-session-create "test-session-16" "list the buffers"))
+                 (session-id (efrit-do-async-loop session nil)))
+            (should (equal "list the buffers"
+                           (plist-get (gethash session-id efrit-sandbox--turn-state) :user-text)))
+            (should-not (gethash nil efrit-sandbox--turn-state))
+            (let ((input (make-hash-table :test 'equal)))
+              (puthash "name" "x" input)
+              (efrit-loop--execute-single-tool session efrit-do-async--adapter
+                                               "t1" "buffer_list" input))
+            (should (equal session-id seen))
+            (should-not efrit-current-session-id)
+            ;; the one-turn session's state goes when its loop stops
+            (efrit-do-async--stop-loop session "end_turn")
+            (should-not (gethash session-id efrit-sandbox--turn-state))))
+      (remhash "test-session-16" efrit-sandbox--turn-state)
+      (test-async-loop-cleanup))))
 
 (provide 'test-async-loop)
 

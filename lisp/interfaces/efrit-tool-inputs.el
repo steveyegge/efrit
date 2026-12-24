@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Free Software Foundation, Inc.
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, validation, ai
 
@@ -24,6 +24,8 @@
 ;;; Code:
 
 (require 'eieio)
+(require 'efrit-common)   ; efrit-major-mode-p
+(require 'efrit-tool-utils)
 
 ;;; Base class with common validation
 
@@ -88,9 +90,12 @@ Subclasses should override to export their fields."
    :content (or (and (hash-table-p tool-input)
                      (gethash "content" tool-input))
                 "")
+   ;; the name reaches `funcall': only a major mode of this Emacs
+   ;; passes, never a minor mode or a command (kill-emacs is fboundp)
    :mode (and (hash-table-p tool-input)
-              (let ((mode-str (gethash "mode" tool-input)))
-                (when mode-str (intern mode-str))))))
+              (let* ((mode-str (gethash "mode" tool-input))
+                     (symbol (and (stringp mode-str) (intern-soft mode-str))))
+                (and (efrit-major-mode-p symbol) symbol)))))
 
 (cl-defmethod efrit-buffer-create-input-get-name ((input efrit-buffer-create-input))
   "Return the buffer name from INPUT."
@@ -133,10 +138,9 @@ Subclasses should override to export their fields."
                   "*")
    :recursive (if (hash-table-p tool-input)
                   (let ((val (gethash "recursive" tool-input 'no-value)))
-                    (cond
-                     ((eq val 'no-value) t)       ; Key doesn't exist, default to recursive
-                     ((eq val :json-false) nil)   ; JSON false → nil
-                     (t val)))                    ; Use the explicit value (t or nil)
+                    (if (eq val 'no-value)
+                        t                        ; absent: recursive
+                      (efrit-json-bool val)))    ; :false, :json-false, "false" are all no
                 t)))
 
 (cl-defmethod efrit-glob-files-input-get-pattern ((input efrit-glob-files-input))

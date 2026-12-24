@@ -15,8 +15,7 @@
 
 (defun test-queue-cleanup ()
   "Clean up test queue state."
-  (setq efrit-do-queue--global-queue nil)
-  (setq efrit-do-queue--processing nil))
+  (setq efrit-do-queue--global-queue nil))
 
 ;;; Tests
 
@@ -164,39 +163,9 @@
                   t)))
     (test-queue-cleanup)))
 
-(ert-deftest test-queue-process-next ()
-  "Test queue processing function."
-  (unwind-protect
-      (progn
-        (efrit-do-queue-add-command "cmd1")
-        
-        ;; Process next should return t if a command exists
-        (let ((has-cmd (efrit-do-queue-process-next)))
-          (should (eq has-cmd t))))
-    (test-queue-cleanup)))
-
-(ert-deftest test-queue-process-next-empty ()
-  "Test queue processing on empty queue."
-  (unwind-protect
-      (progn
-        (let ((has-cmd (efrit-do-queue-process-next)))
-          (should (null has-cmd))))
-    (test-queue-cleanup)))
-
-(ert-deftest test-queue-autoproc-disabled ()
-  "Test that queue doesn't process when auto-process is disabled."
-  (unwind-protect
-      (let ((original-auto efrit-do-queue-auto-process))
-        (setq efrit-do-queue-auto-process nil)
-        (unwind-protect
-            (progn
-              (efrit-do-queue-add-command "cmd1")
-              (let ((has-cmd (efrit-do-queue-process-next)))
-                (should (null has-cmd))
-                ;; Command should still be in queue since auto-process is off
-                (should (= (efrit-do-queue-size) 1))))
-          (setq efrit-do-queue-auto-process original-auto)))
-    (test-queue-cleanup)))
+;; The tests of `efrit-do-queue-process-next' and
+;; `efrit-do-queue-auto-process' moved with those functions to
+;; attic/test/test-efrit-do-queue-legacy.el.
 
 (ert-deftest test-queue-show-queue-command ()
   "Test the show-queue interactive command."
@@ -224,24 +193,34 @@
     (test-queue-cleanup)))
 
 (ert-deftest test-queue-next-command ()
-  "Test the next interactive command."
+  "`efrit-do-next' hands the front command to `efrit-do' when no session
+runs; with one running it leaves the queue alone and says so."
   (unwind-protect
-      (progn
-        (efrit-do-queue-add-command "cmd1")
-        ;; Should not error
-        (should (progn
-                  (efrit-do-next)
-                  t)))
+      (let ((ran nil) (said nil))
+        (cl-letf (((symbol-function 'efrit-do) (lambda (cmd) (push cmd ran)))
+                  ((symbol-function 'message)
+                   (lambda (fmt &rest args) (setq said (apply #'format fmt args)))))
+          (efrit-do-next)
+          (should (equal "No queued commands" said))
+          (efrit-do-queue-add-command "cmd1")
+          (efrit-do-queue-add-command "cmd2")
+          (cl-letf (((symbol-function 'efrit-session-active) (lambda () t)))
+            (efrit-do-next))
+          (should (null ran))
+          (should (equal '("cmd1" "cmd2") efrit-do-queue--global-queue))
+          (should (string-match-p "session is running" said))
+          (cl-letf (((symbol-function 'efrit-session-active) #'ignore))
+            (efrit-do-next))
+          (should (equal '("cmd1") ran))
+          (should (equal '("cmd2") efrit-do-queue--global-queue))))
     (test-queue-cleanup)))
 
 (ert-deftest test-queue-command-command ()
   "Test the queue-command interactive command."
   (unwind-protect
-      (let ((original-add (symbol-function 'efrit-do-queue-add-command)))
-        ;; Just verify it doesn't error
-        (should (progn
-                  (efrit-do-queue-command "test command")
-                  t)))
+      (progn
+        (efrit-do-queue-command "test command")
+        (should (equal '("test command") efrit-do-queue--global-queue)))
     (test-queue-cleanup)))
 
 (provide 'test-queue)

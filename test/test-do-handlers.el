@@ -9,6 +9,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'efrit-test-sandbox-helpers)
 (require 'json)
 
 ;; Add load paths for test
@@ -22,14 +23,12 @@
 (require 'efrit-tool-inputs)
 (require 'efrit-do-handlers)
 
-;; Mock the TODO struct accessors if not available
-(unless (fboundp 'efrit-do-todo-item-create)
-  (cl-defstruct (efrit-do-todo-item (:constructor efrit-do-todo-item-create))
-    id content status priority created-at completed-at))
-
-;; Variables needed by handlers
-(defvar efrit-do--current-todos nil)
-(defvar efrit-do--todo-counter 0)
+;; The TODO struct, its efrit-do-todo-item-* aliases and the
+;; efrit-do--current-todos alias all come from efrit-todo.el, loaded
+;; by efrit-do-handlers.  A "mock" struct once defined here inside an
+;; `unless' was still expanded at load time (cl-defstruct is a macro),
+;; so it redefined the accessors as record accessors and the three
+;; todo_write tests failed for days (found 2026-09-30).
 
 ;;; ============================================================
 ;;; Tests for efrit-do--validate-elisp
@@ -126,11 +125,15 @@ so extra chars after are ignored (not a syntax error)."
         (should (stringp (cdr result)))))))
 
 (ert-deftest test-validate-shell-blocked-patterns ()
-  "Test validation blocks forbidden patterns."
+  "Test validation blocks forbidden patterns.
+Command substitution is blocked; plain chaining (&&, ;, |) is allowed
+by design (see `efrit-do-forbidden-shell-patterns')."
   (let ((efrit-do-shell-security-enabled t))
-    (dolist (cmd '("ls && rm" "ls ; rm" "echo $(whoami)" "echo `date`"))
+    (dolist (cmd '("echo $(whoami)" "echo `date`" "echo ${HOME}"))
       (let ((result (efrit-do--validate-shell-command cmd)))
-        (should-not (car result))))))
+        (should-not (car result))))
+    (dolist (cmd '("ls && echo ok" "ls ; echo ok" "ls | wc -l"))
+      (should (car (efrit-do--validate-shell-command cmd))))))
 
 (ert-deftest test-validate-shell-empty-command ()
   "Test validation rejects empty command."
@@ -139,14 +142,11 @@ so extra chars after are ignored (not a syntax error)."
       (should-not (car result))
       (should (string-match-p "Empty" (cdr result))))))
 
-(ert-deftest test-validate-shell-too-long ()
-  "Test validation rejects overly long commands.
-Note: whitelist check happens first, so very long commands fail that check first."
+(ert-deftest test-validate-shell-long-command-allowed ()
+  "There is no length cap; a long but whitelisted command passes."
   (let ((efrit-do-shell-security-enabled t))
-    ;; Use an allowed command that's too long
-    (let ((result (efrit-do--validate-shell-command (concat "echo " (make-string 250 ?a)))))
-      (should-not (car result))
-      (should (string-match-p "too long" (cdr result))))))
+    (should (car (efrit-do--validate-shell-command
+                  (concat "echo " (make-string 250 ?a)))))))
 
 (ert-deftest test-validate-shell-security-disabled ()
   "Test all commands allowed when security disabled."
@@ -167,8 +167,15 @@ Note: whitelist check happens first, so very long commands fail that check first
       (should (string-match-p "hello" result)))))
 
 (ert-deftest test-handle-shell-exec-blocked ()
-  "Test shell-exec blocks dangerous command."
-  (let ((efrit-do-shell-security-enabled t))
+  "Without a shell grant the sandbox denies; with the sandbox off the
+legacy whitelist blocks rm."
+  (let ((efrit-sandbox-request-function nil)
+        (efrit-sandbox--session-grants (make-hash-table :test 'equal))
+        (efrit-sandbox--project-grants (make-hash-table :test 'equal))
+        (efrit-sandbox--turn-state (make-hash-table :test (quote equal))))
+    (should-error (efrit-do--handle-shell-exec "rm important.txt")
+                  :type 'efrit-sandbox-denied))
+  (let ((efrit-sandbox-enabled nil) (efrit-do-shell-security-enabled t))
     (let ((result (efrit-do--handle-shell-exec "rm important.txt")))
       (should (stringp result))
       (should (string-match-p "SECURITY" result))
@@ -182,6 +189,51 @@ Note: whitelist check happens first, so very long commands fail that check first
       (should (stringp result))
       (when (> (length result) 1200)
         (should (string-match-p "truncated" result))))))
+
+;;; ============================================================
+;;; Tests for efrit-do--handle-run-program
+;;; ============================================================
+
+(defun test-run-program--input (&rest kv)
+  (let ((h (make-hash-table :test 'equal)))
+    (while kv (puthash (pop kv) (pop kv) h))
+    h))
+
+(ert-deftest test-handle-run-program-argv-stdin-exit-and-grant ()
+  "run_program runs one program with an argv (no shell: `$x' stays
+literal), feeds stdin, reports the exit code; the sandbox is asked about
+the program name alone, so a grant on it covers the next call; a missing
+program is an error result, not a signal."
+  (skip-unless (executable-find "sh"))
+  (let ((efrit-sandbox-request-function (lambda (_req) 'session))
+        (efrit-sandbox--session-grants (make-hash-table :test 'equal))
+        (efrit-sandbox--project-grants (make-hash-table :test 'equal))
+        (efrit-sandbox--turn-state (make-hash-table :test 'equal))
+        (efrit-sandbox-shell-refuse-emacs-equivalents nil)
+        (asked nil))
+    (progn
+      (let ((efrit-sandbox-request-function (lambda (req) (push (efrit-sandbox-request-target req) asked) 'session)))
+        (let ((result (efrit-do--handle-run-program
+                       (test-run-program--input "program" "sh" "args" ["-c" "cat; echo \"$1\"; exit 3" "x" "$HOME"]
+                                                "stdin" "from-stdin\n"))))
+          (should (string-match-p "\\[Exit: 3\\]" result))
+          (should (string-match-p "from-stdin" result))
+          ;; the argv literal `$HOME' reached sh as the text, printed unexpanded
+          (should (string-match-p "\n\\$HOME\n" result))
+          (should (equal '((shell "sh")) asked)))
+        ;; second call: the grant covers sh, no new prompt
+        (setq asked nil)
+        (efrit-do--handle-run-program (test-run-program--input "program" "sh" "args" ["-c" "true"]))
+        (should (null asked))))
+    (should (string-match-p "requires 'program'" (efrit-do--handle-run-program (test-run-program--input "args" ["x"]))))
+    (should (string-match-p "array of strings" (efrit-do--handle-run-program (test-run-program--input "program" "sh" "args" [1]))))
+    (should (string-match-p "not found" (efrit-do--handle-run-program
+                                         (test-run-program--input "program" "efrit-no-such-program-xyz"))))
+    ;; refused without a prompt when the sandbox denies
+    (let ((efrit-sandbox-request-function nil))
+      (clrhash efrit-sandbox--session-grants)
+      (should-error (efrit-do--handle-run-program (test-run-program--input "program" "sh" "args" ["-c" "true"]))
+                    :type 'efrit-sandbox-denied))))
 
 ;;; ============================================================
 ;;; Tests for efrit-do--handle-todo-write
@@ -287,11 +339,16 @@ Note: whitelist check happens first, so very long commands fail that check first
 ;;; Tests for efrit-do--handle-glob-files
 ;;; ============================================================
 
+(defconst test-do-handlers--checkout
+  (expand-file-name ".." (file-name-directory (or load-file-name buffer-file-name)))
+  "The checkout: glob_files resolves a relative pattern against the project root.")
+
 (ert-deftest test-handle-glob-files-returns-string ()
   "Test glob_files returns a string, not a symbol.
 This is a regression test for ef-lwj where paren imbalance caused
 the function to return 'efrit-do--handle-request-user-input instead."
-  (let* ((input (make-hash-table :test 'equal)))
+  (let* ((efrit-project-root test-do-handlers--checkout)
+         (input (make-hash-table :test 'equal)))
     (puthash "pattern" "lisp/core" input)
     (puthash "extension" "el" input)
     (let ((result (efrit-do--handle-glob-files input)))
@@ -309,7 +366,8 @@ the function to return 'efrit-do--handle-request-user-input instead."
 
 (ert-deftest test-handle-glob-files-defaults-extension ()
   "Test glob_files defaults extension to '*' (all files)."
-  (let* ((input (make-hash-table :test 'equal)))
+  (let* ((efrit-project-root test-do-handlers--checkout)
+         (input (make-hash-table :test 'equal)))
     (puthash "pattern" "lisp/core" input)
     ;; No extension provided - should default to "*"
     (let ((result (efrit-do--handle-glob-files input)))
@@ -454,6 +512,101 @@ A turn that pauses on request_user_input must end in `waiting', not
   "Test normal evaluation is unaffected by the input guard."
   (let ((efrit-tools-block-interactive-input t))
     (should (equal (efrit-tools-eval-sexp "(+ 1 2)") "3"))))
+
+(ert-deftest test-eval-sexp-guard-lets-timed-waits-through ()
+  "A read bounded by a timeout is a pause, not a prompt: `sit-for' (which
+is `read-event' with SECONDS) runs under the guard; a bare `read-event'
+is still refused.  2026-11-12: `(sit-for 2)' in a use-package :config
+reached by a reload from an eval was refused, and the block aborted."
+  (let ((efrit-tools-block-interactive-input t)
+        (calls nil))
+    ;; in batch, sit-for sleeps; stub read-event's real definition under
+    ;; the guard's to see the arguments reach it
+    (cl-letf* ((real (symbol-function 'read-event))
+               ((symbol-function 'read-event)
+                (lambda (&rest args) (push args calls) nil)))
+      (ignore real)
+      (should (equal "t" (efrit-tools-eval-sexp "(progn (read-event nil t 0.01) t)")))
+      (should (equal '(nil t 0.01) (car calls)))
+      (should (string-match-p "blocked in eval_sexp" (efrit-tools-eval-sexp "(read-event)")))
+      (should (string-match-p "blocked in eval_sexp" (efrit-tools-eval-sexp "(read-event \"key? \")")))
+      (should (string-match-p "blocked in eval_sexp" (efrit-tools-eval-sexp "(read-char nil nil 0)")))
+      (should (= 1 (length calls))))
+    ;; the real thing: sit-for itself completes
+    (should (equal "\"done\"" (efrit-tools-eval-sexp "(progn (sit-for 0.01) \"done\")")))))
+
+(ert-deftest test-format-file-list-reaches-the-handler-through-dispatch ()
+  "format_file_list takes its input as `content'.  Dispatched as an input
+string until 0.34.1, which the dispatcher extracts only from
+expr/expression/code/command, every call failed with \"requires input
+parameter\".  The whole path, as the model's call takes it."
+  (require 'efrit-do-dispatch)
+  (let ((input (make-hash-table :test 'equal)))
+    (puthash "content" "lisp/a.el\nlisp/b.el" input)
+    (let ((out (efrit-do--dispatch-tool "format_file_list" input nil)))
+      (should (string-match-p "Formatted file list" out))
+      (should (string-match-p "lisp/a.el" out))
+      (should (string-match-p "lisp/b.el" out))
+      (should-not (string-match-p "requires input parameter" out))))
+  ;; a bare string still works; a missing content is a plain error text
+  (should (string-match-p "x.el" (efrit-do--handle-format-file-list "x.el")))
+  (should (string-match-p "needs content" (efrit-do--handle-format-file-list (make-hash-table :test 'equal)))))
+
+(ert-deftest test-read-buffer-is-a-visible-tool-with-line-ranges ()
+  "read_buffer is offered to the model and takes a line range; the whole
+buffer when none; the text goes through the sandbox's buffer check."
+  (require 'efrit-do-dispatch)
+  (require 'efrit-tool-spec)
+  (should-not (efrit-tool-spec-hidden (efrit-tool-spec-get "read_buffer")))
+  (with-temp-buffer
+    (insert "one\ntwo\nthree\nfour\n")
+    (let ((efrit-sandbox-enabled nil)
+          (input (make-hash-table :test 'equal)))
+      (puthash "buffer" (buffer-name) input)
+      (puthash "start_line" 2 input)
+      (puthash "end_line" 3 input)
+      (let ((out (efrit-do--dispatch-tool "read_buffer" input nil)))
+        (should (string-match-p "lines 2-3 of 4" out))
+        (should (string-match-p "two\ntwo\\|two\nthree" out))
+        (should-not (string-match-p "one" out))
+        (should-not (string-match-p "four" out)))
+      (remhash "start_line" input) (remhash "end_line" input)
+      (should (string-match-p "lines 1-4 of 4" (efrit-do--dispatch-tool "read_buffer" input nil)))
+      (puthash "buffer" "*no such buffer zz*" input)
+      (should (string-match-p "no buffer named" (efrit-do--dispatch-tool "read_buffer" input nil))))))
+
+(ert-deftest test-read-buffer-refresh-reverts-a-buffer-with-no-edits ()
+  "With refresh, read_buffer reverts the buffer from its file when the file
+changed on disk and the buffer holds no unsaved edits.  A buffer with
+unsaved edits is left as it is, and the header says so."
+  (require 'efrit-do-dispatch)
+  (let* ((create-lockfiles nil)
+         (file (make-temp-file "efrit-refresh-" nil ".txt" "old text\n"))
+         (buf (find-file-noselect file))
+         (efrit-sandbox-enabled nil)
+         (input (make-hash-table :test 'equal))
+         (change (lambda (text seconds)
+                   (write-region text nil file nil 'silent)
+                   (set-file-times file (time-add (current-time) seconds)))))
+    (unwind-protect
+        (progn
+          (puthash "buffer" (buffer-name buf) input)
+          (puthash "refresh" t input)
+          (funcall change "new text\n" 5)
+          (let ((out (efrit-do--dispatch-tool "read_buffer" input nil)))
+            (message "after a change on disk: %s" out)
+            (should (string-match-p "new text" out))
+            (should (string-match-p "refreshed from the file" out)))
+          (with-current-buffer buf (goto-char (point-max)) (insert "my edit\n"))
+          (funcall change "newer text\n" 10)
+          (let ((out (efrit-do--dispatch-tool "read_buffer" input nil)))
+            (message "with unsaved edits: %s" out)
+            (should (string-match-p "my edit" out))
+            (should-not (string-match-p "newer text" out))
+            (should (string-match-p "unsaved edits" out))))
+      (with-current-buffer buf (set-buffer-modified-p nil))
+      (kill-buffer buf)
+      (delete-file file))))
 
 (provide 'test-do-handlers)
 

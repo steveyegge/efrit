@@ -359,19 +359,26 @@ export class EfritClient {
     const archiveDir = path.join(queueDir, 'archive');
     await fs.mkdir(archiveDir, { recursive: true, mode: 0o700 });
     
-    // Clean up old response files
+    // Clean up old response files.  Efrit writes `resp_ID.json.tmp` and
+    // renames it into place; a `.tmp` older than the limit is a writer
+    // that died mid-way and is removed, not archived.
     const responsesDir = path.join(queueDir, 'responses');
     try {
       const responseFiles = await fs.readdir(responsesDir);
       for (const file of responseFiles) {
-        if (!file.endsWith('.json')) continue;
-        
+        const partial = file.endsWith('.json.tmp');
+        if (!file.endsWith('.json') && !partial) continue;
+
         const filepath = path.join(responsesDir, file);
         const stats = await fs.stat(filepath);
-        
+
         if (stats.mtimeMs < maxAge) {
-          const archivePath = path.join(archiveDir, file);
-          await fs.rename(filepath, archivePath);
+          if (partial) {
+            await fs.unlink(filepath);
+          } else {
+            const archivePath = path.join(archiveDir, file);
+            await fs.rename(filepath, archivePath);
+          }
         }
       }
     } catch (error) {

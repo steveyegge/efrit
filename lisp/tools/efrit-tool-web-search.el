@@ -4,7 +4,7 @@
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
 ;; Keywords: ai, tools, web
-;; Version: 0.4.1
+;; Version: 0.12.12
 
 ;;; Commentary:
 ;;
@@ -21,8 +21,11 @@
 ;;; Code:
 
 (require 'efrit-tool-utils)
+(require 'efrit-sandbox)
+(require 'efrit-events)   ; efrit-with-user-waiting
 (require 'url)
 (require 'url-http)
+(declare-function libxml-parse-html-region "xml.c")
 (require 'dom)
 (require 'cl-lib)
 
@@ -102,6 +105,18 @@ Options:
     (let ((key (efrit-web-search--cache-key query site)))
       (puthash key (cons (float-time) results) efrit-web-search--cache))))
 
+;;; The engine's host
+
+(defconst efrit-web-search--engine-hosts
+  '((duckduckgo . "html.duckduckgo.com")
+    (brave . "api.search.brave.com"))
+  "The host each `efrit-web-search-backend' talks to.")
+
+(defun efrit-web-search-host ()
+  "The host the configured search engine runs on."
+  (or (alist-get efrit-web-search-backend efrit-web-search--engine-hosts)
+      "unknown-host"))
+
 ;;; DuckDuckGo HTML search
 
 (defun efrit-web-search--duckduckgo-url (query site)
@@ -123,8 +138,8 @@ Options:
         (let* ((link-node (car (dom-by-class result-node "result__a")))
                (snippet-node (car (dom-by-class result-node "result__snippet")))
                (url (when link-node (dom-attr link-node 'href)))
-               (title (when link-node (dom-texts link-node)))
-               (snippet (when snippet-node (dom-texts snippet-node))))
+               (title (when link-node (efrit-tool--dom-text link-node)))
+               (snippet (when snippet-node (efrit-tool--dom-text snippet-node))))
           ;; DuckDuckGo uses redirect URLs, extract actual URL
           (when (and url (string-match "uddg=\\([^&]+\\)" url))
             (setq url (url-unhex-string (match-string 1 url))))
@@ -143,7 +158,8 @@ Options:
   (let* ((url (efrit-web-search--duckduckgo-url query site))
          (url-request-extra-headers
           '(("User-Agent" . "Mozilla/5.0 (compatible; Emacs Efrit)")))
-         (buffer (url-retrieve-synchronously url t nil 10)))
+         ;; INHIBIT-COOKIES: the user's jar stays out of a model-driven request
+         (buffer (url-retrieve-synchronously url t t 10)))
     (if (not buffer)
         (list :success nil :error "Failed to connect to DuckDuckGo")
       (unwind-protect
@@ -172,7 +188,7 @@ Options:
          (url-request-extra-headers
           `(("Accept" . "application/json")
             ("X-Subscription-Token" . ,efrit-brave-search-api-key)))
-         (buffer (url-retrieve-synchronously url t nil 10)))
+         (buffer (url-retrieve-synchronously url t t 10)))
     (if (not buffer)
         (list :success nil :error "Failed to connect to Brave Search API")
       (unwind-protect
@@ -214,12 +230,13 @@ In batch/noninteractive mode, auto-approves to avoid blocking."
    (noninteractive
     (setq efrit-web-search--session-enabled t)
     t)
-   ;; Need to ask user
+   ;; Need to ask user; the clocks stop while they think
    (t
-    (let ((response (y-or-n-p
-                     (format "Enable web search for this session?\nQuery: %s\nThis will send the query to %s. "
-                             query
-                             (symbol-name efrit-web-search-backend)))))
+    (let ((response (efrit-with-user-waiting
+                      (y-or-n-p
+                       (format "Enable web search for this session?\nQuery: %s\nThis will send the query to %s. "
+                               query
+                               (symbol-name efrit-web-search-backend))))))
       (when response
         (setq efrit-web-search--session-enabled t))
       response))))
@@ -240,6 +257,13 @@ Returns standard tool response with search results.
 Note: Search queries are sent to external services.
 Do not include sensitive user data in queries."
   (efrit-tool-execute web_search args
+    ;; The target is the engine's host, which the sandbox knows as a
+    ;; configured one: a search is not "a host your request did not
+    ;; name" (2026-11-11, every search prompted as unusual)
+    (efrit-sandbox-check 'net (cons 'host (efrit-web-search-host)) "web_search"
+                         (format "search %S%s" (or (alist-get 'query args) "")
+                                 (if-let* ((site (alist-get 'site args)))
+                                     (format " (site: %s)" site) "")))
     (let* ((query (alist-get 'query args))
            (site (alist-get 'site args))
            (max-results (or (alist-get 'max_results args) 5)))
@@ -251,54 +275,55 @@ Do not include sensitive user data in queries."
       (when (string-empty-p (string-trim query))
         (signal 'user-error (list "query cannot be empty")))
 
-      ;; Check consent
-      (unless (efrit-web-search--check-consent query)
+      ;; A refused consent or a spent limit is the result; the search
+      ;; never runs (until 0.35.19 both error values were dropped and
+      ;; the search went ahead)
+      (cond
+       ((not (efrit-web-search--check-consent query))
         (efrit-tool-error 'permission_denied
                           "Web search not enabled for this session"
                           `((query . ,query))))
-
-      ;; Check rate limit
-      (when (and (> efrit-web-search-max-per-session 0)
-                 (>= efrit-web-search--session-count efrit-web-search-max-per-session))
+       ((and (> efrit-web-search-max-per-session 0)
+             (>= efrit-web-search--session-count efrit-web-search-max-per-session))
         (efrit-tool-error 'rate_limited
                           (format "Web search limit reached (%d per session)"
                                   efrit-web-search-max-per-session)
                           `((count . ,efrit-web-search--session-count)
                             (limit . ,efrit-web-search-max-per-session))))
+       (t
+        ;; Check cache
+        (let ((cached (efrit-web-search--cache-get query site)))
+          (if cached
+              (efrit-tool-success
+               `((query_used . ,query)
+                 (results . ,(vconcat cached))
+                 (from_cache . t)
+                 (returned . ,(length cached))))
 
-      ;; Check cache
-      (let ((cached (efrit-web-search--cache-get query site)))
-        (if cached
-            (efrit-tool-success
-             `((query_used . ,query)
-               (results . ,(vconcat cached))
-               (from_cache . t)
-               (returned . ,(length cached))))
+            ;; Perform search
+            (setq efrit-web-search--session-count (1+ efrit-web-search--session-count))
+            (let ((search-result
+                   (pcase efrit-web-search-backend
+                     ('duckduckgo (efrit-web-search--duckduckgo query site max-results))
+                     ('brave (efrit-web-search--brave query site max-results))
+                     (_ (efrit-web-search--duckduckgo query site max-results)))))
 
-          ;; Perform search
-          (setq efrit-web-search--session-count (1+ efrit-web-search--session-count))
-          (let ((search-result
-                 (pcase efrit-web-search-backend
-                   ('duckduckgo (efrit-web-search--duckduckgo query site max-results))
-                   ('brave (efrit-web-search--brave query site max-results))
-                   (_ (efrit-web-search--duckduckgo query site max-results)))))
+              (if (not (plist-get search-result :success))
+                  (efrit-tool-error 'search_failed
+                                    (plist-get search-result :error)
+                                    `((query . ,query)
+                                      (backend . ,efrit-web-search-backend)))
 
-            (if (not (plist-get search-result :success))
-                (efrit-tool-error 'search_failed
-                                  (plist-get search-result :error)
-                                  `((query . ,query)
-                                    (backend . ,efrit-web-search-backend)))
-
-              ;; Cache and return results
-              (let ((results (plist-get search-result :results)))
-                (efrit-web-search--cache-put query site results)
-                (efrit-tool-success
-                 `((query_used . ,query)
-                   ,@(when site `((site_filter . ,site)))
-                   (results . ,(vconcat results))
-                   (total_estimated . ,(plist-get search-result :total))
-                   (returned . ,(plist-get search-result :returned))
-                   (from_cache . :json-false)))))))))))
+                ;; Cache and return results
+                (let ((results (plist-get search-result :results)))
+                  (efrit-web-search--cache-put query site results)
+                  (efrit-tool-success
+                   `((query_used . ,query)
+                     ,@(when site `((site_filter . ,site)))
+                     (results . ,(vconcat results))
+                     (total_estimated . ,(plist-get search-result :total))
+                     (returned . ,(plist-get search-result :returned))
+                     (from_cache . :json-false)))))))))))))
 
 (provide 'efrit-tool-web-search)
 

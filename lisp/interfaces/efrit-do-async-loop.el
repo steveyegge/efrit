@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.33.2
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -28,9 +28,16 @@
 (require 'efrit-common)
 (require 'efrit-session)
 (require 'efrit-loop)
+(declare-function efrit-review-forget-session "efrit-review")
+(require 'efrit-tools)
+(require 'efrit-sandbox)   ; efrit-tools--reset-rate-limits
 (require 'efrit-progress)
 (require 'efrit-progress-buffer)
 (require 'efrit-api)
+(declare-function efrit-agent-buffer-for "efrit-agent-core")
+(require 'efrit-do-prompt)
+(require 'efrit-do-schema)
+(require 'efrit-do-dispatch)
 (require 'efrit-agent)
 
 ;;; Customization
@@ -62,7 +69,8 @@ Each entry contains: (session callback iteration-count)")
 
 ;;; Engine Adapter
 
-(defvar efrit-do-async--adapter
+;; defconst, see efrit-repl-loop--adapter
+(defconst efrit-do-async--adapter
   (efrit-loop-adapter-create
    :name "Session"
    :state-hash efrit-do-async--loops
@@ -83,7 +91,7 @@ Each entry contains: (session callback iteration-count)")
    ;; Wall-clock timeout over the whole session (ef-5o5): the session
    ;; completes per command, so session age is the right measure.
    :elapsed-fn (lambda (session)
-                 (float-time (time-since (efrit-session-start-time session))))
+                 (efrit-elapsed-working (efrit-session-start-time session)))
    :timeout-fn (lambda () efrit-session-timeout)
    ;; Dispatch failures never reach efrit-do--execute-tool's own work
    ;; logging, so record them here (ef-c1h)
@@ -93,6 +101,19 @@ Each entry contains: (session callback iteration-count)")
                                                nil
                                                tool-name))
    :event-fn #'efrit-progress-insert-event
+   :system-prompt-fn (lambda (session-id)
+                       (efrit-do--command-system-prompt nil nil nil session-id nil t))
+   :request-state-fn #'efrit-do--request-state-block
+   :tools-fn #'efrit-do--get-current-tools-schema
+   :dispatch-fn #'efrit-do--execute-tool
+   ;; as the session's code (see `efrit-with-session'): the sandbox's
+   ;; turn state, the limits' one-shot raise, and the unattended
+   ;; answers are keyed by `efrit-current-session-id'; a tool run
+   ;; outside the session recorded under nil and the turn's end summed
+   ;; up nothing
+   :wrap-dispatch-fn (lambda (session thunk)
+                       (efrit-with-session (efrit-session-id session)
+                         (funcall thunk)))
    :thinking-p t
    :handles-waiting-p nil
    :api-call-fn 'efrit-do-async--api-call
@@ -120,6 +141,18 @@ Returns the session ID."
 
     ;; Initialize agent buffer for session
     (efrit-agent-start-session session-id (efrit-session-command session))
+    ;; Per-session tool counters (see efrit-repl-continue), as the
+    ;; session's code: `efrit-sandbox-begin-turn' keys the turn state
+    ;; by `efrit-current-session-id', and the tools read it under the
+    ;; same id (the adapter's wrap-dispatch-fn)
+    (efrit-with-session session-id
+      (efrit-tools--reset-rate-limits)
+      (efrit-sandbox-begin-turn (efrit-session-command session))
+      (efrit-review-forget-session session-id)
+      (efrit-loop-stall-reset session-id)
+      (efrit-guard-reset session-id)
+      (efrit-lookback-reset session-id)
+      (efrit-provenance-begin-turn session-id (efrit-session-api-messages session)))
 
     ;; Store loop state
     (puthash session-id
@@ -138,7 +171,8 @@ Returns the session ID."
 (defun efrit-do-async--api-call (session messages callback)
   "Make async API call to Claude with MESSAGES for SESSION.
 CALLBACK is (lambda (response error) ...) called when complete."
-  (efrit-loop-api-call (efrit-session-id session) messages callback))
+  (efrit-loop-api-call (efrit-session-id session) messages callback
+                       efrit-do-async--adapter))
 
 (defun efrit-do-async--execute-tools (session content)
   "Execute tools requested in Claude's CONTENT for SESSION.
@@ -146,11 +180,15 @@ CONTENT is a vector of content blocks."
   (efrit-loop-execute-tools session efrit-do-async--adapter content))
 
 (defun efrit-do-async--on-api-error (session error)
-  "Handle API ERROR for SESSION."
+  "Handle API ERROR for SESSION: the engine's api-error exit.
+It skips `efrit-loop--finish', which publishes turn-complete, so the
+event is published here (as `efrit-repl-loop--on-api-error' does)."
   (let ((session-id (efrit-session-id session)))
     (efrit-log 'error "Session %s: API error: %s" session-id error)
-    (when (fboundp 'efrit-agent-hide-thinking)
-      (efrit-agent-hide-thinking))
+    (efrit-publish 'turn-complete `((:session-id . ,session-id)
+                                    (:stop-reason . "api-error")
+                                    (:error-message . ,(format "%s" error))))
+    (efrit-publish 'thinking-stop `((:session-id . ,(efrit-session-id session))))
 
     ;; Fire error event
     (efrit-progress-insert-event session-id 'error
@@ -184,6 +222,14 @@ from the session_complete tool, rendered in the agent buffer (ef-ter)."
 
     ;; Complete session (this clears active session state)
     (efrit-session-complete session stop-reason)
+    ;; the per-turn tables keyed by this id (efrit-loop's stall rounds,
+    ;; the guard, the look-back, the provenance entries, the sandbox's
+    ;; turn state) go with the session: an efrit-do session is one turn
+    (efrit-loop-stall-reset session-id)
+    (efrit-guard-reset session-id)
+    (efrit-lookback-reset session-id)
+    (efrit-provenance-forget session-id)
+    (efrit-sandbox-forget-session session-id)
 
     ;; Fire appropriate event based on stop reason
     (let ((elapsed (float-time
@@ -205,7 +251,8 @@ from the session_complete tool, rendered in the agent buffer (ef-ter)."
     ;; the success path too: it means Claude called the session_complete
     ;; tool rather than simply ending its turn.
     (efrit-agent-end-session (member stop-reason '("end_turn" "session-complete"))
-                             stop-reason error-message completion-message)
+                             stop-reason error-message completion-message
+                             (efrit-agent-buffer-for session-id))
 
     ;; Archive progress buffer
     (efrit-progress-archive-buffer session-id)

@@ -13,7 +13,7 @@ set -e
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DAEMON_NAME="efrit-ai"
-STARTUP_FILE="$SCRIPT_DIR/../lisp/efrit-autonomous-startup.el"
+STARTUP_FILE="$SCRIPT_DIR/../lisp/dev/efrit-autonomous-startup.el"
 QUEUE_DIR="$HOME/.emacs.d/efrit-queue-ai"
 WORK_DIR="$HOME/.emacs.d/efrit-ai-workspace"
 LOG_FILE="$WORK_DIR/daemon.log"

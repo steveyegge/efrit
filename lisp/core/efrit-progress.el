@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -34,6 +34,7 @@
 (require 'efrit-log)
 (require 'efrit-config)
 (require 'efrit-event)
+(require 'efrit-events)
 
 ;;; Customization
 
@@ -156,10 +157,13 @@ External processes write JSON files here to inject messages into the session."
 Also creates the inject queue subdirectory."
   (let ((dir (efrit-progress--session-dir session-id))
         (inject-dir (efrit-progress--inject-dir session-id)))
-    (unless (file-directory-p dir)
-      (make-directory dir t))
-    (unless (file-directory-p inject-dir)
-      (make-directory inject-dir t))
+    ;; 0700, like the transcript and the session files beside them:
+    ;; progress.jsonl carries tool inputs and results
+    (with-file-modes #o700
+      (unless (file-directory-p dir)
+        (make-directory dir t))
+      (unless (file-directory-p inject-dir)
+        (make-directory inject-dir t)))
     dir))
 
 ;;; JSONL Event Emission
@@ -181,7 +185,8 @@ DATA is an alist of event-specific data."
       (condition-case err
           (with-temp-buffer
             (insert json-string "\n")
-            (append-to-file (point-min) (point-max) efrit-progress--current-file))
+            (with-file-modes #o600
+              (write-region (point-min) (point-max) efrit-progress--current-file t 'quiet)))
         (error
          (efrit-log 'warn "Failed to emit progress event: %s"
                    (error-message-string err)))))))
@@ -227,6 +232,7 @@ Uses `efrit-truncate-string' with ellipsis counted in max length."
 
 (defun efrit-progress-start-session (session-id command)
   "Start progress tracking for SESSION-ID with COMMAND."
+  (efrit-publish 'session-start `((:session-id . ,session-id) (:command . ,command)))
   ;; Reset state
   (setq efrit-progress--current-session session-id)
   (setq efrit-progress--event-counter 0)
@@ -266,6 +272,7 @@ Uses `efrit-truncate-string' with ellipsis counted in max length."
 
 (defun efrit-progress-end-session (session-id success-p)
   "End progress tracking for SESSION-ID with SUCCESS-P status."
+  (efrit-publish 'session-end `((:session-id . ,session-id) (:success . ,success-p)))
   ;; Emit session-end event
   (efrit-progress--emit-event 'session-end
                               `((success . ,(if success-p t :json-false))))
@@ -287,6 +294,8 @@ Uses `efrit-truncate-string' with ellipsis counted in max length."
 (defun efrit-progress-show-message (message &optional type)
   "Show MESSAGE in progress output with optional TYPE.
 TYPE can be \\='claude, \\='error, \\='success, or nil."
+  (efrit-publish 'message `((:session-id . ,efrit-progress--current-session)
+                            (:text . ,message) (:kind . ,type)))
   ;; Emit text event
   (efrit-progress--emit-event 'text
                               `((message . ,message)
@@ -302,6 +311,8 @@ TYPE can be \\='claude, \\='error, \\='success, or nil."
 
 (defun efrit-progress-show-tool-start (tool-name input)
   "Show the start of TOOL-NAME execution with INPUT."
+  (efrit-publish 'tool-start `((:session-id . ,efrit-progress--current-session)
+                               (:tool . ,tool-name) (:input . ,input)))
   ;; Track current tool and timing
   (setq efrit-progress--current-tool tool-name)
   (setq efrit-progress--current-tool-start (current-time))
@@ -364,6 +375,9 @@ TYPE can be \\='claude, \\='error, \\='success, or nil."
 (defun efrit-progress-show-tool-result (tool-name result success-p)
   "Show the RESULT of TOOL-NAME execution.
 SUCCESS-P indicates if the execution was successful."
+  (efrit-publish 'tool-result `((:session-id . ,efrit-progress--current-session)
+                                (:tool . ,tool-name) (:result . ,result)
+                                (:success . ,success-p)))
   ;; Calculate elapsed time for this tool
   (let ((tool-elapsed (if efrit-progress--current-tool-start
                           (float-time (time-subtract
@@ -447,14 +461,33 @@ DEPRECATED: Use `efrit-progress-check-inject-queue' instead."
                      (error-message-string err))
            nil))))))
 
+(defvar efrit-progress--inject-files-skipped nil
+  "Injection files that did not parse or could not be removed.
+They no longer count as pending: the queue always takes its first
+file, so one that stays put would be read again on every poll and the
+executor's drain loop would never end.")
+
 (defun efrit-progress--list-inject-files (session-id)
   "List pending injection files for SESSION-ID, sorted by timestamp."
   (let ((inject-dir (efrit-progress--inject-dir session-id)))
     (when (file-directory-p inject-dir)
-      (sort (directory-files inject-dir t "\\.json$") #'string<))))
+      (cl-remove-if (lambda (file) (member file efrit-progress--inject-files-skipped))
+                    (sort (directory-files inject-dir t "\\.json$") #'string<)))))
+
+(defun efrit-progress--skip-inject-file (file-path why)
+  "Move FILE-PATH aside as `.bad' (or remember it) and log WHY."
+  (efrit-log 'warn "Injection file %s set aside: %s" file-path why)
+  (push file-path efrit-progress--inject-files-skipped)
+  (condition-case err
+      (rename-file file-path (concat file-path ".bad") t)
+    (error
+     (efrit-log 'warn "Failed to set aside injection file %s: %s"
+                file-path (error-message-string err)))))
 
 (defun efrit-progress--parse-inject-file (file-path)
-  "Parse injection FILE-PATH and return alist, or nil on error."
+  "Parse injection FILE-PATH and return alist, or nil on error.
+A file that does not parse, or whose `type' or `message' is not a
+string, is set aside (see `efrit-progress--skip-inject-file')."
   (condition-case err
       (let* ((content (with-temp-buffer
                         (insert-file-contents file-path)
@@ -463,15 +496,14 @@ DEPRECATED: Use `efrit-progress-check-inject-queue' instead."
              (json-array-type 'vector)
              (json-key-type 'string)
              (data (json-read-from-string content)))
-        ;; Validate required fields
-        (if (and (assoc "type" data)
-                 (assoc "message" data))
+        (if (and (listp data)
+                 (stringp (cdr (assoc "type" data)))
+                 (stringp (cdr (assoc "message" data))))
             data
-          (efrit-log 'warn "Invalid injection file (missing type/message): %s" file-path)
+          (efrit-progress--skip-inject-file file-path "type or message missing or not a string")
           nil))
     (error
-     (efrit-log 'warn "Failed to parse injection file %s: %s"
-                file-path (error-message-string err))
+     (efrit-progress--skip-inject-file file-path (error-message-string err))
      nil)))
 
 (defun efrit-progress-check-inject-queue ()
@@ -490,8 +522,8 @@ Processed files are deleted after reading."
             (condition-case err
                 (delete-file next-file)
               (error
-               (efrit-log 'warn "Failed to delete injection file: %s"
-                          (error-message-string err))))
+               (efrit-progress--skip-inject-file
+                next-file (format "processed, but not deleted: %s" (error-message-string err)))))
             ;; Emit injection-received event
             (efrit-progress--emit-event 'injection-received
                                         `((content . ,data)
@@ -541,7 +573,7 @@ PRIORITY is optional (0-3, only used for priority type)."
                  ,@(when priority `(("priority" . ,priority))))))
     ;; Ensure directory exists
     (unless (file-directory-p inject-dir)
-      (make-directory inject-dir t))
+      (with-file-modes #o700 (make-directory inject-dir t)))
     ;; Write atomically: temp file then rename
     (with-temp-file temp-file
       (insert (json-encode data)))

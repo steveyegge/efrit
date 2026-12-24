@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -83,43 +83,6 @@ Returns messages in chronological order (oldest first)."
          (recent (seq-take filtered count)))
     (nreverse recent)))
 
-(defun efrit-unified-context-get-for-api (n &optional include-metadata)
-  "Get N recent messages formatted for Claude API.
-Returns a vector suitable for the \\='messages field.
-If INCLUDE-METADATA is nil, strips metadata fields."
-  (let ((messages (efrit-unified-context-get-messages n)))
-    (vconcat
-     (mapcar (lambda (msg)
-              (if include-metadata
-                  `(("role" . ,(symbol-name (alist-get 'role msg)))
-                   ("content" . ,(alist-get 'content msg))
-                   ("metadata" . ,(alist-get 'metadata msg)))
-                `(("role" . ,(symbol-name (alist-get 'role msg)))
-                 ("content" . ,(alist-get 'content msg)))))
-            messages))))
-
-(defun efrit-unified-context-format-for-system-prompt (&optional n)
-  "Format N recent messages as a string for system prompt inclusion.
-Returns a compressed summary suitable for system prompt context."
-  (let ((messages (efrit-unified-context-get-messages (or n 5))))
-    (if (null messages)
-        ""
-      (concat
-       "\n\nRECENT CONTEXT:\n"
-       (mapconcat
-        (lambda (msg)
-          (let ((role (alist-get 'role msg))
-                (content (alist-get 'content msg))
-                (mode (alist-get 'mode msg))
-                (timestamp (alist-get 'timestamp msg)))
-            (format "[%s|%s] %s: %s"
-                    (format-time-string "%H:%M:%S" timestamp)
-                    mode
-                    (capitalize (symbol-name role))
-                    (efrit-truncate-string content 150))))
-        messages
-        "\n")))))
-
 (defun efrit-unified-context-clear (&optional mode-filter)
   "Clear unified context history.
 If MODE-FILTER is provided, only clear messages from that mode."
@@ -134,10 +97,12 @@ If MODE-FILTER is provided, only clear messages from that mode."
   "Persist unified context to file."
   (when efrit-unified-context--message-history
     (let ((file (efrit-config-context-file "efrit-unified-context.el")))
-      (with-temp-file file
-        (insert ";; Efrit unified context data\n")
-        (insert ";; Saved: " (current-time-string) "\n\n")
-        (prin1 efrit-unified-context--message-history (current-buffer)))
+      ;; commands and tool results in full: owner-only
+      (with-file-modes #o600
+        (with-temp-file file
+          (insert ";; Efrit unified context data\n")
+          (insert ";; Saved: " (current-time-string) "\n\n")
+          (prin1 efrit-unified-context--message-history (current-buffer))))
       (efrit-log 'debug "Persisted %d messages to unified context"
                  (length efrit-unified-context--message-history)))))
 
@@ -247,12 +212,13 @@ cannot be serialized."
                    (efrit-config-context-file "efrit-context-ring.el")))
           (items (efrit-context-ring-get-recent)))
       (when items
-        (with-temp-file file
-          (insert ";; Efrit context ring data\n")
-          (insert ";; Saved: " (current-time-string) "\n\n")
-          ;; Convert items to serializable form before persisting
-          (prin1 (mapcar #'efrit-context-ring--make-serializable items)
-                 (current-buffer)))
+        (with-file-modes #o600
+          (with-temp-file file
+            (insert ";; Efrit context ring data\n")
+            (insert ";; Saved: " (current-time-string) "\n\n")
+            ;; Convert items to serializable form before persisting
+            (prin1 (mapcar #'efrit-context-ring--make-serializable items)
+                   (current-buffer))))
         (efrit-log 'debug "Persisted %d context items to %s" (length items) file)))))
 
 (defun efrit-context-ring-restore ()

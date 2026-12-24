@@ -401,9 +401,11 @@ Returns t if completed, nil if timeout."
       (should (equal stop-reason "interrupted")))))
 
 (ert-deftest test-agent-mock-iteration-limit ()
-  "Test that iteration limit is respected."
+  "Test that iteration limit is respected.
+The look-back at the cap (efrit-lookback) is off here: it would send
+one request more, with no tools, for the model's summary."
   (with-agent-mock
-    (let ((efrit-do-async-max-iterations 2))
+    (let ((efrit-do-async-max-iterations 2) (efrit-lookback-enabled nil))
       ;; Queue responses that would loop forever
       (dotimes (_ 5)
         (test-agent-mock--queue-response

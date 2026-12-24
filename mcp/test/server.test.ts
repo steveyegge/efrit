@@ -184,8 +184,8 @@ describe('EfritMcpServer - Tool Behavior (Conceptual)', () => {
       expect(true).toBe(true);
     });
 
-    test('should support eval type execution', () => {
-      // Expected: When called with type='eval', content='(buffer-name)'
+    test('should support tool type execution', () => {
+      // Expected: When called with type='tool', content='{"name":"buffer_info","input":{}}'
       // Should write request to queue and wait for response
       expect(true).toBe(true);
     });

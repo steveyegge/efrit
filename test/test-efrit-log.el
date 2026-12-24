@@ -182,5 +182,85 @@
       (should (string-match-p "100%" (buffer-string))))
     (kill-buffer efrit-log-buffer)))
 
+(ert-deftest test-log-echo-shows-percent-once ()
+  "The echoed line is passed as a `%s' argument, so a `%' in it is shown
+as it is: \"85% of the window\", not \"85%% of the window\"."
+  (let ((efrit-log-level 'debug)
+        (efrit-log-echo-level 'warn)
+        (efrit-log-buffer "*efrit-test-log*")
+        (echoed nil))
+    (when (get-buffer efrit-log-buffer)
+      (kill-buffer efrit-log-buffer))
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) echoed)) nil)))
+      (efrit-log 'warn "cut at %d%% of the window" 85))
+    (should (= 1 (length echoed)))
+    (should (string-match-p "WARN: cut at 85% of the window\\'" (car echoed)))
+    (should-not (string-match-p "%%" (car echoed)))
+    (kill-buffer efrit-log-buffer)))
+
+(ert-deftest test-log-show-errors-finds-the-logs-own-lines ()
+  "`efrit-show-errors' matches the prefix the log writes, [HH:MM:SS] LEVEL: ,
+and lists only the WARN and ERROR lines."
+  (let ((efrit-log-level 'debug)
+        (efrit-log-echo-level 'none)
+        (efrit-log-buffer "*efrit-test-log*")
+        (said nil))
+    (when (get-buffer efrit-log-buffer)
+      (kill-buffer efrit-log-buffer))
+    (when (get-buffer "*efrit-errors*")
+      (kill-buffer "*efrit-errors*"))
+    (efrit-log 'info "all is well")
+    (efrit-log 'warn "the first warning")
+    (efrit-log 'error "the only error")
+    (efrit-log 'debug "a line that says ERROR: inside, not at the front")
+    (cl-letf (((symbol-function 'message)
+               (lambda (fmt &rest args) (when fmt (push (apply #'format fmt args) said)) nil))
+              ((symbol-function 'display-buffer) #'ignore))
+      (efrit-show-errors))
+    (should-not (cl-some (lambda (m) (string-match-p "No errors or warnings" m)) said))
+    (with-current-buffer "*efrit-errors*"
+      (let ((text (buffer-string)))
+        (should (string-match-p "WARN: the first warning" text))
+        (should (string-match-p "ERROR: the only error" text))
+        (should-not (string-match-p "all is well" text))
+        (should-not (string-match-p "not at the front" text))
+        (should (string-match-p "Total: 2 errors/warnings" text))))
+    (kill-buffer "*efrit-errors*")
+    (kill-buffer efrit-log-buffer)))
+
+;;; Errors with their frames
+
+(defun test-log--fail-deep (x)
+  "A named frame between the macro and the signal."
+  (string-width x))
+
+(ert-deftest test-log-errors-with-backtrace-logs-the-frames-and-resignals ()
+  "An error that escapes BODY is logged with the function that signalled it,
+then goes on to the caller.  An error BODY handles itself is not logged."
+  (let ((efrit-log-level 'debug)
+        (efrit-log-echo-level 'none)
+        (efrit-log-buffer "*efrit-test-log*"))
+    (when (get-buffer efrit-log-buffer)
+      (kill-buffer efrit-log-buffer))
+    (should-error (efrit-log-errors-with-backtrace "the opener"
+                    (test-log--fail-deep nil))
+                  :type 'wrong-type-argument)
+    (with-current-buffer efrit-log-buffer
+      (message "logged:\n%s" (buffer-string))
+      (should (string-match-p "WARN: the opener: Wrong type argument: stringp, nil" (buffer-string)))
+      (when (fboundp 'handler-bind)
+        ;; the first frame is the call that signalled, the next its caller
+        (should (string-match-p "stringp, nil\n    (string-width nil)\n    (test-log--fail-deep nil)"
+                                (buffer-string)))))
+    (kill-buffer efrit-log-buffer)
+    ;; handled inside: nothing logged
+    (should (eq 'handled (efrit-log-errors-with-backtrace "quiet"
+                           (condition-case nil (test-log--fail-deep nil) (error 'handled)))))
+    (should-not (and (get-buffer efrit-log-buffer)
+                     (with-current-buffer efrit-log-buffer
+                       (string-match-p "quiet" (buffer-string)))))
+    (when (get-buffer efrit-log-buffer) (kill-buffer efrit-log-buffer))))
+
 (provide 'test-efrit-log)
 ;;; test-efrit-log.el ends here

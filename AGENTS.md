@@ -66,7 +66,7 @@ first bd command. (bd 1.0.4 removed `bd sync` — do not use it.)
 
 For all changes (necessary, not sufficient):
 - ✅ `make compile` passes (includes the top-level-form lint)
-- ✅ `emacs --batch` execution without errors
+- ✅ `make test-unit TEST_FILES="test/<file>.el"` passes for the test files of the change (one batch Emacs per file; failures print their backtrace and condition)
 
 For changes to live behavior (UI, sessions, async loops, buffers, timers):
 - ✅ Verify through `bin/efrit` against a live daemon (see docs/CHANNEL.md).
@@ -89,7 +89,7 @@ For changes to live behavior (UI, sessions, async loops, buffers, timers):
   *target* variable in efrit-config; the next session then fails inside
   efrit's own tool dispatch with void-variable errors that get blamed
   on Claude's elisp (observed live: ef-hn6).
-- ✅ Actual API calls for efrit-chat/efrit-do changes
+- ✅ Actual API calls for efrit/efrit-do changes
 
 Why batch mode is not enough: both June 2026 root-cause bugs (098182c —
 parens nested a defun inside its caller; 7916d58 — url-retrieve cleanup
@@ -117,7 +117,6 @@ efrit/
 ├── lisp/
 │   ├── efrit.el              # Main entry point
 │   ├── core/                 # Core functionality
-│   │   ├── efrit-chat.el     # Chat interface
 │   │   ├── efrit-tools.el    # Tool implementations
 │   │   ├── efrit-session.el  # Session management
 │   │   └── efrit-do-schema.el # Tool schemas
@@ -211,8 +210,8 @@ make compile
 # Run tests (if available)
 make test
 
-# Quick elisp check
-emacs --batch --eval "(progn (require 'efrit) (message \"OK\"))"
+# ERT suites, one batch Emacs per file; TEST_SELECTOR is a regexp on test names
+make test-unit TEST_FILES="test/test-vcs.el" TEST_SELECTOR="ahead"
 
 # Live verification channel (see docs/CHANNEL.md and Verification Requirements)
 bin/efrit ping

@@ -142,6 +142,44 @@
         (messages (vector '(("role" . "user") ("content" . "hi")))))
     (should (eq (efrit-api-cacheable-messages messages) messages))))
 
+(ert-deftest efrit-api-messages-with-trailing-text-goes-after-the-breakpoint ()
+  "Text that changes from one request to the next goes in one more block
+at the end of the last message, after the cache breakpoint.  The cached
+prefix then does not hold it.  The stored history and the marked copy
+are not changed.  A last message that is not the user's gives nil."
+  (let* ((efrit-api-prompt-caching t)
+         (stored (vector '((role . "user") (content . "go"))
+                         '((role . "assistant") (content . "ok"))
+                         (list '(role . "user")
+                               (cons 'content
+                                     (vector '((type . "tool_result") (tool_use_id . "t1") (content . "r")))))))
+         (marked (efrit-api-cacheable-messages stored))
+         (result (efrit-api-messages-with-trailing-text marked "STATE"))
+         (content (alist-get 'content (aref result 2))))
+    (should (= 2 (length content)))
+    (should (test-api-caching--block-cache-control (aref content 0)))
+    (should-not (test-api-caching--block-cache-control (aref content 1)))
+    (should (equal "STATE" (cdr (assoc "text" (aref content 1)))))
+    (should (= 1 (length (alist-get 'content (aref stored 2)))))
+    (should (= 1 (length (alist-get 'content (aref marked 2)))))
+    ;; the request encodes to JSON with the text in the last block
+    (let* ((parsed (json-parse-string (json-encode `(("messages" . ,result)))
+                                      :object-type 'hash-table))
+           (blocks (gethash "content" (aref (gethash "messages" parsed) 2))))
+      (should (equal "STATE" (gethash "text" (aref blocks 1)))))
+    ;; string content becomes two blocks, the mark on the first
+    (let ((blocks (alist-get 'content
+                             (aref (efrit-api-messages-with-trailing-text
+                                    (efrit-api-cacheable-messages
+                                     (vector '((role . "user") (content . "go"))))
+                                    "STATE")
+                                   0))))
+      (should (= 2 (length blocks)))
+      (should (test-api-caching--block-cache-control (aref blocks 0))))
+    (should-not (efrit-api-messages-with-trailing-text
+                 (vector '((role . "assistant") (content . "x"))) "STATE"))
+    (should-not (efrit-api-messages-with-trailing-text (vector) "STATE"))))
+
 ;;; JSON Encoding
 
 (ert-deftest efrit-api-caching-encodes-to-valid-json ()

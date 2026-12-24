@@ -3,7 +3,7 @@
 ;; Copyright (C) 2025 Steve Yegge
 
 ;; Author: Steve Yegge <steve.yegge@gmail.com>
-;; Version: 0.4.1
+;; Version: 0.12.12
 ;; Package-Requires: ((emacs "28.1"))
 ;; Keywords: tools, convenience, ai
 
@@ -365,20 +365,6 @@ Removes completed/cancelled sessions from registry."
         (display-buffer (current-buffer))))))
 
 ;;; Work Log and Event Management (NEW FUNCTIONS)
-
-(defun efrit-session-add-work-item (session action result &optional timestamp)
-  "Add work item to SESSION tracking what Claude accomplished.
-ACTION is a string describing what was done.
-RESULT is the outcome of the action.
-TIMESTAMP defaults to current time if not provided.
-Returns the work item entry."
-  (when session
-    (let ((ts (or timestamp (current-time)))
-          (work-item (list action result nil)))
-      ;; Work items are tracked alongside the work-log
-      ;; This stores simplified tracking for progress visibility
-      (setcar (cddr work-item) ts)
-      work-item)))
 
 (defun efrit-session-get-work-log (session)
   "Get the work log entries from SESSION.

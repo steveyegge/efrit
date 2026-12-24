@@ -181,10 +181,10 @@ export class EfritMcpServer {
       "efrit_execute",
       {
         title: "Execute Efrit Command",
-        description: "Execute a command, elisp code, or chat message in an Efrit (Emacs) instance. Returns execution results. Types: 'command' (efrit-do), 'eval' (elisp evaluation), 'chat' (efrit-chat). AI-friendly: accepts both string and number formats for timeout.",
+        description: "Execute a command, one of efrit's tools, or a chat message in an Efrit (Emacs) instance. Returns execution results. Types: 'command' (efrit-do, natural language), 'tool' (one tool of efrit's catalog by name; content is JSON {\"name\": TOOL, \"input\": OBJECT}, e.g. {\"name\":\"read_file\",\"input\":{\"path\":\"a.el\"}}; the call gets the same consent and sandbox checks as the model's own, eval_sexp included), 'chat' (efrit-chat). AI-friendly: accepts both string and number formats for timeout.",
         inputSchema: {
-          type: z.enum(['command', 'eval', 'chat']).describe('Type of execution: command, eval, or chat'),
-          content: z.string().describe('Command, elisp code, or chat message to execute'),
+          type: z.enum(['command', 'tool', 'chat']).describe('Type of execution: command, tool, or chat'),
+          content: z.string().describe('Command text, tool call JSON {"name","input"}, or chat message'),
           instance_id: z.string().optional().describe('Target Efrit instance ID (uses default if not specified)'),
           return_context: z.coerce.boolean().optional().describe('Whether to return Emacs context (buffers, modes, etc.)'),
           timeout: z.coerce.number().positive().finite().optional().describe('Timeout override in seconds (accepts number or string like "30")')
