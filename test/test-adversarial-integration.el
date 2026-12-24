@@ -66,6 +66,38 @@ is denied whatever the grants say."
       (should-error (efrit-sandbox-check 'write file "create_file")
                     :type 'efrit-sandbox-denied))))
 
+;;;; .git: read yes, write never
+
+(ert-deftest test-adversarial-int-git-directory-can-be-read-but-never-written ()
+  "A model may read what is under the .git entry of a work tree.  A
+write there is denied whatever the grants say, and nobody is asked.
+git runs the programs in .git/hooks and obeys .git/config, so a write
+there is code that runs later, outside the sandbox.  A write grant on
+the work tree covered both."
+  (test-adv-int--in-project
+    (make-directory (expand-file-name ".git/hooks" root) t)
+    (let ((hook (expand-file-name ".git/hooks/pre-commit" root))
+          (config (expand-file-name ".git/config" root))
+          (asked 0))
+      (efrit-sandbox-grant 'write root 'session)
+      (should (efrit-sandbox-allowed-p 'read config))
+      (should (efrit-sandbox-allowed-p 'write (expand-file-name "sub/code.el" root)))
+      ;; the directory, what is under it, and the .git file of a
+      ;; worktree or a submodule, which names the git directory
+      (dolist (name (list hook config
+                          (expand-file-name ".git" root)
+                          (expand-file-name ".git/" root)
+                          (expand-file-name "sub/.git" root)))
+        (message "write %s: %S" name (efrit-sandbox-allowed-p 'write name))
+        (should-not (efrit-sandbox-allowed-p 'write name)))
+      ;; a name that only starts with or ends in .git is not the entry
+      (dolist (name '(".gitignore" ".github/workflows/ci.yml" "project.git/notes"))
+        (should (efrit-sandbox-allowed-p 'write (expand-file-name name root))))
+      (let ((efrit-sandbox-request-function (lambda (_req) (cl-incf asked) 'session)))
+        (should-error (efrit-sandbox-check 'write hook "create_file")
+                      :type 'efrit-sandbox-denied)
+        (should (= 0 asked))))))
+
 ;;;; Grant history after `a' (any command)
 
 (ert-deftest test-adversarial-int-widened-shell-answer-leaves-no-narrow-history ()

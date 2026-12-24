@@ -97,6 +97,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finds no API key. `EFRIT_TUI_SCRATCH` names the directory,
   `EFRIT_TUI_API=real` leaves the key reachable, and
   `EFRIT_TUI_INIT=user` isolates nothing.
+- A write under the `.git` entry of a work tree is denied whatever the
+  grants say: the `.git` directory, everything under it, and the
+  `.git` file of a worktree or a submodule
+  (`efrit-sandbox-always-deny-write`). git runs the programs in
+  `.git/hooks` and obeys `.git/config`. A read is allowed as before. A
+  command line is not a path, and the shell capability decides it. A
+  customized value of the option does not get the new entry.
 
 ### Fixed
 - An answer that was cut inside a tool call does not end the turn.

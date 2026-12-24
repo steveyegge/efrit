@@ -97,10 +97,19 @@ model-writable."
   :group 'efrit-sandbox)
 
 (defcustom efrit-sandbox-always-deny-write
-  '("\\.dir-locals\\(?:-2\\)?\\.el\\'")
+  '("\\.dir-locals\\(?:-2\\)?\\.el\\'" "/\\.git\\(?:/\\|\\'\\)")
   "Regexps matched against any path a write names; a match is denied regardless of grants.
 `.dir-locals.el' is code Emacs applies to every file under it: the
-model may read one, never plant or change one."
+model may read one, never plant or change one.
+
+The `.git' entry of a work tree is the same kind of place: git runs
+the programs in `.git/hooks' and obeys `.git/config', so a write there
+is code that runs later, outside the sandbox.  The regexp matches the
+`.git' directory, everything under it, and the `.git' file of a
+worktree or a submodule.  The model may read them.  efrit's own VC
+tools run git as a program and write no file there themselves, so the
+list does not stop them.  A command line is not a path: the shell
+capability decides it, and this list does not see it."
   :type '(repeat regexp)
   :group 'efrit-sandbox)
 
