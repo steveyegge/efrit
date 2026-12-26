@@ -12,7 +12,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import * as fs from 'fs/promises';
 import { mkdirSync } from 'fs';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import * as path from 'path';
 import * as os from 'os';
 import { fileURLToPath } from 'url';
@@ -388,43 +388,38 @@ export class EfritMcpServer {
         try {
           this.logger.info(`Executing beads command: ${params.command}`);
 
-          let cmdLine = `bd ${params.command}`;
-          
-          // Build command-specific arguments
+          const cliArgs: string[] = [params.command];
+
+          // Build command-specific arguments as an argv array (prevents CWE-78)
           if (params.args) {
             for (const [key, value] of Object.entries(params.args)) {
               if (value === undefined || value === null) continue;
-              
-              // Handle different value types
+              if (!/^[a-zA-Z0-9_-]+$/.test(key)) {
+                throw new Error(`Invalid beads argument name: ${key}`);
+              }
+
+              // Handle different value types without shell interpolation
               if (typeof value === 'boolean') {
-                // Boolean flags like --fix
                 if (value) {
-                  cmdLine += ` --${key}`;
+                  cliArgs.push(`--${key}`);
                 }
               } else if (typeof value === 'string') {
-                // String values - quote if contains spaces
-                const needsQuote = value.includes(' ') || value.includes('"');
-                const quotedValue = needsQuote ? `"${value.replace(/"/g, '\\"')}"` : value;
-                cmdLine += ` --${key} ${quotedValue}`;
+                cliArgs.push(`--${key}`, value);
               } else if (typeof value === 'number') {
-                // Number values
-                cmdLine += ` --${key} ${value}`;
+                cliArgs.push(`--${key}`, String(value));
               } else if (Array.isArray(value)) {
-                // Array values - repeat flag or comma-separate
                 for (const item of value) {
-                  cmdLine += ` --${key} "${item}"`;
+                  cliArgs.push(`--${key}`, String(item));
                 }
               } else if (value && typeof value === 'object') {
-                // Object values - convert to JSON string
-                const json = JSON.stringify(value).replace(/"/g, '\\"');
-                cmdLine += ` --${key} "${json}"`;
+                cliArgs.push(`--${key}`, JSON.stringify(value));
               }
             }
           }
 
-          // Execute the command
+          // Execute without a shell to prevent OS command injection (CWE-78)
           try {
-            const result = execSync(cmdLine, {
+            const result = execFileSync('bd', cliArgs, {
               encoding: 'utf-8',
               cwd: params.cwd || process.env['HOME'] || '/tmp',
               maxBuffer: 10 * 1024 * 1024 // 10MB buffer for large outputs
